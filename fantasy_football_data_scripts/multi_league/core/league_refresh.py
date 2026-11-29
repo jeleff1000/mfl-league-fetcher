@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -1485,17 +1486,94 @@ def _rebind_captured_schedule_opponents(
     return rebound
 
 
-def _separate_multi_team_owners(
-    by_team_key: dict[str, str], published: Mapping[str, str] | None,
-) -> dict[str, str]:
-    """Split team keys that share one provider-native franchise using published ids."""
-    if not published or not by_team_key:
-        return by_team_key
-    published_map = {
+_BLANK_IDS = {"", "None", "nan", "<NA>"}
+
+
+def _clean_id_map(values: Mapping[str, str] | None) -> dict[str, str]:
+    return {
         str(key).strip(): str(value).strip()
-        for key, value in published.items()
-        if key is not None and value is not None and str(value).strip() not in {"", "None", "nan", "<NA>"}
+        for key, value in (values or {}).items()
+        if key is not None and value is not None and str(value).strip() not in _BLANK_IDS
     }
+
+
+def _shared_owner_rule_franchises(local_db: Any, by_team_key: Mapping[str, str]) -> dict[str, str]:
+    """Final franchise per team key for owners running several teams, by the import's own rules.
+
+    Layer 1 is the shared-GUID split (``_disambiguate_simultaneous_multi_team_franchise_ids``):
+    each Yahoo team slot of an owner is a persisted ``team_slot:N`` branch in
+    ``franchise_identity_registry``. Layer 2 is the league's saved franchise
+    merges (Settings). Enrichment applies exactly these two layers later in the
+    same run, so binding the schedule with them yields the ids it publishes
+    (the_road_to_glory_232a: t.4 -> pat_1 -> merged into pat_4; t.5 -> pat_2).
+    """
+    keys_by_native: dict[str, list[str]] = {}
+    for key, native in by_team_key.items():
+        keys_by_native.setdefault(native, []).append(key)
+    shared = {native: keys for native, keys in keys_by_native.items() if len(keys) > 1}
+    if not shared or not local_db.table_exists("franchise_identity_registry"):
+        return {}
+    registry = local_db.read_table("franchise_identity_registry")
+    if registry is None or registry.empty or not {
+        "base_franchise_id", "branch_key", "resolved_franchise_id",
+    } <= set(registry.columns):
+        return {}
+    branches: dict[tuple[str, str], set[str]] = {}
+    for base, branch, resolved in registry[["base_franchise_id", "branch_key", "resolved_franchise_id"]].itertuples(index=False):
+        if pd.isna(base) or pd.isna(branch) or pd.isna(resolved):
+            continue
+        branches.setdefault((str(base).strip(), str(branch).strip()), set()).add(str(resolved).strip())
+    merges: dict[str, str] = {}
+    if local_db.table_exists("league_context"):
+        context = local_db.read_table("league_context")
+        if context is not None and not context.empty and "franchise_merges_json" in context.columns:
+            raw = context["franchise_merges_json"].dropna()
+            try:
+                entries = json.loads(str(raw.iloc[0])) if not raw.empty else []
+            except (TypeError, ValueError):
+                entries = []
+            for entry in entries if isinstance(entries, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                into = str(entry.get("into_franchise_id") or "").strip()
+                if not into:
+                    continue
+                for source in [entry.get("from_franchise_id"), *(entry.get("franchise_ids") or [])]:
+                    source = str(source or "").strip()
+                    if source and source != into:
+                        merges[source] = into
+    resolved: dict[str, str] = {}
+    for native, keys in shared.items():
+        for key in keys:
+            slot = re.search(r"\.t\.(\d+)$", str(key))
+            candidates = branches.get((native, f"team_slot:{slot.group(1)}"), set()) if slot else set()
+            if len(candidates) != 1:
+                continue
+            franchise = next(iter(candidates))
+            seen: set[str] = set()
+            while franchise in merges and franchise not in seen:
+                seen.add(franchise)
+                franchise = merges[franchise]
+            resolved[key] = franchise
+    return resolved
+
+
+def _separate_multi_team_owners(
+    by_team_key: dict[str, str],
+    rule_franchises: Mapping[str, str] | None,
+    published: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Split team keys that share one provider-native franchise (one owner, several teams).
+
+    The import's rules (registry branch + saved merges) decide first; the
+    published map, itself produced by those rules at the last publish, is the
+    fallback only for an owner the registry does not cover yet. A split must
+    give every team its own id that no other team holds, or nothing changes and
+    the inventory check fails closed.
+    """
+    sources = [_clean_id_map(rule_franchises), _clean_id_map(published)]
+    if not by_team_key or not any(sources):
+        return by_team_key
     keys_by_native: dict[str, list[str]] = {}
     for key, native in by_team_key.items():
         keys_by_native.setdefault(native, []).append(key)
@@ -1504,13 +1582,15 @@ def _separate_multi_team_owners(
     for native, keys in keys_by_native.items():
         if len(keys) < 2:
             continue
-        split = [published_map.get(key) for key in keys]
-        if any(value is None for value in split) or len(set(split)) != len(keys):
-            continue  # unprovable: leave conflated so the inventory check fails closed
-        if any(value in other_ids - {native} for value in split):
-            continue  # a published id already belongs to another team this season
-        for key, value in zip(keys, split):
-            resolved[key] = value
+        for source in sources:
+            split = [source.get(key) for key in keys]
+            if any(value is None for value in split) or len(set(split)) != len(keys):
+                continue
+            if any(value in other_ids - {native} for value in split):
+                continue
+            for key, value in zip(keys, split):
+                resolved[key] = value
+            break
     return resolved
 
 
@@ -1546,14 +1626,14 @@ def resolve_active_schedule_franchise_ids(
     the primary witness (exactly what a full-season run sees) and hydrated rows
     only fill teams the fetched weeks do not cover.
 
-    ``published_team_franchises`` is the active season's team_key -> franchise
-    map as published BEFORE this run's provider rows replaced it. A provider
-    franchise id is the owner's manager GUID, so one owner running two teams
-    gives both team keys the same native id (the_road_to_glory_232a 2026:
-    Pat's t.4/t.5 are both ``yh-nick-pat``; enrichment later splits them into
-    ``_4``/``_2``). Only for such a shared native id, and only when the
-    published map gives each of those team keys its own distinct franchise,
-    the published franchise is used instead. Anything else still fails closed.
+    A provider franchise id is the owner's manager GUID, so one owner running
+    two teams gives both team keys the same native id (the_road_to_glory_232a
+    2026: Pat's t.4/t.5 are both ``yh-nick-pat``). Such shared ids are split by
+    the import's own rules - the registry's ``team_slot`` branch, then the
+    league's saved franchise merges - exactly as enrichment will later in this
+    run. ``published_team_franchises`` (the map as published before provider
+    rows replaced it) is only the fallback for an owner the registry does not
+    cover yet. Anything unprovable still fails closed.
     """
     future_weeks = tuple(sorted({int(week) for week in future_weeks}))
     fetched = {int(week) for week in fetched_weeks}
@@ -1659,7 +1739,9 @@ def resolve_active_schedule_franchise_ids(
         return resolved
 
     by_team_key = unique_map("team_key")
-    by_team_key = _separate_multi_team_owners(by_team_key, published_team_franchises)
+    by_team_key = _separate_multi_team_owners(
+        by_team_key, _shared_owner_rule_franchises(local_db, by_team_key), published_team_franchises,
+    )
     by_guid = unique_map("manager_guid")
     by_team_name = unique_map("team_name")
     # Yahoo redacts both GUID and team key on some future schedule rows.  A

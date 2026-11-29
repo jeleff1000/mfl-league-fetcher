@@ -244,3 +244,47 @@ def test_multi_team_owner_split_needs_a_complete_distinct_published_map(publishe
             expected_team_keys=("t4", "t5", "t9"), fetched_weeks=(1,),
             published_team_franchises=published,
         )
+
+
+class MultiTeamOwnerRulesDB(MultiTeamOwnerDB):
+    """Same owner, Yahoo team keys, with the import's registry branches + saved merges."""
+
+    def table_exists(self, name):
+        return name in {"matchup", "franchise_identity_registry", "league_context"}
+
+    def read_table(self, name, year=None):
+        if name == "franchise_identity_registry":
+            return pd.DataFrame({
+                "base_franchise_id": ["pat", "pat"], "branch_key": ["team_slot:4", "team_slot:5"],
+                "resolved_franchise_id": ["pat_1", "pat_2"],
+            })
+        if name == "league_context":
+            import json
+            return pd.DataFrame({"franchise_merges_json": [json.dumps([
+                {"from_franchise_id": "pat_1", "into_franchise_id": "pat_4", "franchise_ids": ["pat_4", "pat_1"]},
+            ])]})
+        frame = super().read_table(name, year)
+        frame["team_key"] = ["470.l.1.t.4", "470.l.1.t.5", "470.l.1.t.9"]
+        return frame
+
+
+def _future_yahoo(week=14):
+    frame = _future(week)
+    frame["team_key"] = ["470.l.1.t.4", "470.l.1.t.5", "470.l.1.t.9"]
+    frame["opponent_team_key"] = ["470.l.1.t.9", "", "470.l.1.t.4"]
+    return frame
+
+
+def test_multi_team_owner_follows_the_import_rules_registry_branch_then_saved_merge():
+    """the_road_to_glory_232a: t.4 -> registry pat_1 -> saved merge into pat_4; t.5 -> pat_2.
+    The rules win over a stale published map (Settings may have changed since)."""
+    keys = ("470.l.1.t.4", "470.l.1.t.5", "470.l.1.t.9")
+    out = resolve_active_schedule_franchise_ids(
+        MultiTeamOwnerRulesDB(), _future_yahoo(), active_year=2026, future_weeks=(14,),
+        expected_team_keys=keys, fetched_weeks=(1,),
+        published_team_franchises={"470.l.1.t.4": "stale_a", "470.l.1.t.5": "stale_b", "470.l.1.t.9": "ryan"},
+    )
+    week = out.loc[out["week"].eq(14)].set_index("team_key")
+    assert week.loc["470.l.1.t.4", "franchise_id"] == "pat_4"
+    assert week.loc["470.l.1.t.5", "franchise_id"] == "pat_2"
+    assert week.loc["470.l.1.t.9", "opponent_franchise_id"] == "pat_4"

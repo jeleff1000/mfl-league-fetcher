@@ -184,3 +184,63 @@ def test_scoped_run_binds_future_schedule_like_a_full_run_from_fetched_weeks():
     )
     assert scoped.franchise_id.tolist() == ["g-a", "g-b"]
     pd.testing.assert_frame_equal(scoped.reset_index(drop=True), full.reset_index(drop=True))
+
+
+class MultiTeamOwnerDB(LocalDB):
+    """Full rebuild: every row is provider-native, so one owner's two teams share an id
+    (the_road_to_glory_232a 2026: Pat's t.4/t.5 both ``yh-nick-pat``)."""
+
+    def table_exists(self, name):
+        return name == "matchup"
+
+    def read_table(self, name, year=None):
+        return pd.DataFrame({
+            "year": [2026] * 3, "week": [1, 1, 1], "team_key": ["t4", "t5", "t9"],
+            "manager_guid": ["pat", "pat", "ryan"], "manager": ["Pat", "Pat", "Ryan"],
+            "team_name": ["Dumpster Fire", "Oops All Saints", "Maniacs"],
+            "franchise_id": ["pat", "pat", "ryan"],
+        })
+
+
+def _future(week=14):
+    return pd.DataFrame({
+        "year": [2026] * 3, "week": [week] * 3, "platform": ["yahoo"] * 3,
+        "manager": ["Pat", "Pat", "Ryan"], "opponent": ["Ryan", "TBD", "Pat"],
+        "team_key": ["t4", "t5", "t9"], "opponent_team_key": ["t9", "", "t4"],
+        "manager_guid": ["pat", "pat", "ryan"],
+    })
+
+
+def test_multi_team_owner_fails_closed_without_published_identity():
+    with pytest.raises(RefreshScopeError, match="conflated"):
+        resolve_active_schedule_franchise_ids(
+            MultiTeamOwnerDB(), _future(), active_year=2026, future_weeks=(14,),
+            expected_team_keys=("t4", "t5", "t9"), fetched_weeks=(1,),
+        )
+
+
+def test_multi_team_owner_is_split_by_the_published_team_franchises():
+    out = resolve_active_schedule_franchise_ids(
+        MultiTeamOwnerDB(), _future(), active_year=2026, future_weeks=(14,),
+        expected_team_keys=("t4", "t5", "t9"), fetched_weeks=(1,),
+        published_team_franchises={"t4": "pat_4", "t5": "pat_2", "t9": "ryan"},
+    )
+    week = out.loc[out["week"].eq(14)].set_index("team_key")
+    assert week.loc["t4", "franchise_id"] == "pat_4"
+    assert week.loc["t5", "franchise_id"] == "pat_2"
+    assert week.loc["t4", "opponent_franchise_id"] == "ryan"
+    assert week.loc["t9", "opponent_franchise_id"] == "pat_4"
+
+
+@pytest.mark.parametrize("published", [
+    {"t4": "pat_4"},                                  # one team missing
+    {"t4": "pat_x", "t5": "pat_x", "t9": "ryan"},     # published ids not distinct
+    {"t4": "ryan", "t5": "pat_2", "t9": "ryan"},      # collides with another franchise
+])
+def test_multi_team_owner_split_needs_a_complete_distinct_published_map(published):
+    with pytest.raises(RefreshScopeError, match="conflated"):
+        resolve_active_schedule_franchise_ids(
+            MultiTeamOwnerDB(), _future(), active_year=2026, future_weeks=(14,),
+            expected_team_keys=("t4", "t5", "t9"), fetched_weeks=(1,),
+            published_team_franchises=published,
+        )

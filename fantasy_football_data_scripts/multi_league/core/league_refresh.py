@@ -1485,6 +1485,35 @@ def _rebind_captured_schedule_opponents(
     return rebound
 
 
+def _separate_multi_team_owners(
+    by_team_key: dict[str, str], published: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Split team keys that share one provider-native franchise using published ids."""
+    if not published or not by_team_key:
+        return by_team_key
+    published_map = {
+        str(key).strip(): str(value).strip()
+        for key, value in published.items()
+        if key is not None and value is not None and str(value).strip() not in {"", "None", "nan", "<NA>"}
+    }
+    keys_by_native: dict[str, list[str]] = {}
+    for key, native in by_team_key.items():
+        keys_by_native.setdefault(native, []).append(key)
+    resolved = dict(by_team_key)
+    other_ids = set(by_team_key.values())
+    for native, keys in keys_by_native.items():
+        if len(keys) < 2:
+            continue
+        split = [published_map.get(key) for key in keys]
+        if any(value is None for value in split) or len(set(split)) != len(keys):
+            continue  # unprovable: leave conflated so the inventory check fails closed
+        if any(value in other_ids - {native} for value in split):
+            continue  # a published id already belongs to another team this season
+        for key, value in zip(keys, split):
+            resolved[key] = value
+    return resolved
+
+
 def resolve_active_schedule_franchise_ids(
     local_db: Any,
     schedule: pd.DataFrame,
@@ -1496,6 +1525,7 @@ def resolve_active_schedule_franchise_ids(
     provider_identities: pd.DataFrame | None = None,
     rebind_captured_opponents: bool = False,
     fetched_weeks: Iterable[int] = (),
+    published_team_franchises: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
     """Bind a provider's future schedule to the league's canonical franchises.
 
@@ -1515,6 +1545,15 @@ def resolve_active_schedule_franchise_ids(
     the two makes every re-identified team look ambiguous, so fetched rows are
     the primary witness (exactly what a full-season run sees) and hydrated rows
     only fill teams the fetched weeks do not cover.
+
+    ``published_team_franchises`` is the active season's team_key -> franchise
+    map as published BEFORE this run's provider rows replaced it. A provider
+    franchise id is the owner's manager GUID, so one owner running two teams
+    gives both team keys the same native id (the_road_to_glory_232a 2026:
+    Pat's t.4/t.5 are both ``yh-nick-pat``; enrichment later splits them into
+    ``_4``/``_2``). Only for such a shared native id, and only when the
+    published map gives each of those team keys its own distinct franchise,
+    the published franchise is used instead. Anything else still fails closed.
     """
     future_weeks = tuple(sorted({int(week) for week in future_weeks}))
     fetched = {int(week) for week in fetched_weeks}
@@ -1620,6 +1659,7 @@ def resolve_active_schedule_franchise_ids(
         return resolved
 
     by_team_key = unique_map("team_key")
+    by_team_key = _separate_multi_team_owners(by_team_key, published_team_franchises)
     by_guid = unique_map("manager_guid")
     by_team_name = unique_map("team_name")
     # Yahoo redacts both GUID and team key on some future schedule rows.  A

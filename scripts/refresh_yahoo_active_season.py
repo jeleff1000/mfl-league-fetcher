@@ -1602,6 +1602,20 @@ def _yahoo_future_schedule_weeks(raw_settings: dict[str, Any], *, regular_season
 YAHOO_REFRESH_CONCURRENT_ROSTER_WEEKS = 4
 
 
+def _published_team_franchises(local_db: Any, *, year: int) -> dict[str, str]:
+    """The hydrated (published) active-season team_key -> franchise_id map, unique keys only."""
+    if not local_db.table_exists("matchup"):
+        return {}
+    frame = local_db.read_table("matchup", year=int(year))
+    if frame is None or frame.empty or not {"team_key", "franchise_id"} <= set(frame.columns):
+        return {}
+    pairs = frame[["team_key", "franchise_id"]].astype("string")
+    pairs = pairs.apply(lambda column: column.str.strip()).dropna()
+    pairs = pairs.loc[~pairs["franchise_id"].isin({"", "None", "nan", "<NA>"})].drop_duplicates()
+    unique = pairs.loc[~pairs["team_key"].duplicated(keep=False)]
+    return dict(zip(unique["team_key"], unique["franchise_id"]))
+
+
 def _merge_refresh_payloads(
     *,
     ctx: Any,
@@ -1614,6 +1628,9 @@ def _merge_refresh_payloads(
     persisted_plan: Any = None,
 ) -> dict[str, int]:
     """Fetch provider state and merge only safe active-season rows locally."""
+    # Snapshot the published team -> franchise map before provider rows
+    # replace it: provider ids cannot tell apart two teams run by one owner.
+    published_team_franchises = _published_team_franchises(local_db, year=year)
     from multi_league.core.canonical_settings import flatten_settings
     from multi_league.core.league_update_validation import (
         validate_active_roster_frame,
@@ -1788,6 +1805,7 @@ def _merge_refresh_payloads(
         local_db, schedule, active_year=year,
         future_weeks=() if is_guillotine else future_schedule_weeks, expected_team_keys=expected_team_keys,
         fetched_weeks=refresh_weeks,
+        published_team_franchises=published_team_franchises,
     )
     merge_provider_refresh_table(
         local_db,

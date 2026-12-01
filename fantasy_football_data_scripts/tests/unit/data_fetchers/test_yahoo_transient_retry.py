@@ -13,6 +13,9 @@ def test_empty_body_runtime_error_is_transient():
     # 2026-11-21 scheduled refresh died on exactly this.
     assert is_transient_yahoo_service_error(RuntimeError(b""))
     assert is_transient_yahoo_service_error(RuntimeError("udb validation unavailable"))
+    assert is_transient_yahoo_service_error(
+        RuntimeError(b"upstream connect error or disconnect/reset before headers. reset reason: connection termination")
+    )
 
 
 def test_auth_and_other_errors_are_not_transient():

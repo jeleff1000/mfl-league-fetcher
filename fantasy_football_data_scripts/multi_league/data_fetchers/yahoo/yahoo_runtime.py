@@ -29,7 +29,14 @@ _EMPTY_YAHOO_ERROR_BODIES = {"b''", 'b""', ""}
 def is_transient_yahoo_service_error(error: Exception) -> bool:
     """True for Yahoo outages that are not OAuth revocations or bad requests."""
     text = str(error).strip()
-    if "udb validation unavailable" in text.lower():
+    normalized = text.lower()
+    if "udb validation unavailable" in normalized:
+        return True
+    # yahoo_fantasy_api surfaces a Yahoo edge/proxy disconnect as a RuntimeError
+    # containing the upstream response body. The request did not reach a
+    # credential or league validation boundary, so retry it under the same
+    # bounded service-outage policy as an empty response.
+    if isinstance(error, RuntimeError) and "upstream connect error or disconnect/reset before headers" in normalized:
         return True
     return isinstance(error, RuntimeError) and text in _EMPTY_YAHOO_ERROR_BODIES
 

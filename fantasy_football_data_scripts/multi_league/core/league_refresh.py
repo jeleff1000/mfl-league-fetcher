@@ -1921,8 +1921,9 @@ def resolve_active_schedule_franchise_ids(
         result = pd.concat([retained, *future_frames], ignore_index=True, sort=False)
     unassigned = pd.Series(False, index=result.index)
     if {"opponent", "opponent_franchise_id"} <= set(result.columns):
+        opponent_labels = result["opponent"].astype("string").str.strip().str.upper()
         unassigned = (
-            result["opponent"].eq("TBD") & result["opponent_franchise_id"].isna()
+            opponent_labels.isin({"TBD", "BYE"}) & result["opponent_franchise_id"].isna()
         )
         result.loc[unassigned, "opponent_franchise_id"] = pd.NA
     missing_team = int(result["franchise_id"].isna().sum())

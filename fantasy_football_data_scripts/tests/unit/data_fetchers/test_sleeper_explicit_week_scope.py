@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from multi_league.data_fetchers.sleeper.sleeper_matchups import SleeperMatchupFetcher
+from multi_league.data_fetchers.sleeper.sleeper_rosters import SleeperRosterFetcher
 from multi_league.data_fetchers.sleeper.sleeper_schedules import SleeperScheduleFetcher
 
 
@@ -42,6 +43,47 @@ def test_explicit_matchup_scope_propagates_failed_week_request(monkeypatch):
 
     with pytest.raises(RuntimeError, match="provider timeout"):
         fetcher.fetch_matchups_for_year(2025, weeks=[15, 16, 17])
+
+
+def test_historical_matchup_scan_reaches_scored_week_after_zero_score_opening(monkeypatch):
+    """A migrated Sleeper league may preserve zero-score placeholder weeks."""
+    fetcher = SleeperMatchupFetcher(_context(), client=object())
+    monkeypatch.setattr(fetcher, "_get_roster_mappings", lambda league_id: {})
+    monkeypatch.setattr(fetcher, "_get_season_week_bounds", lambda league_id, year: (1, 7))
+    monkeypatch.setattr(fetcher, "_calculate_derived_metrics", lambda frame: frame)
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_matchups_for_week",
+        lambda league_id, year, week, roster_map: [
+            {"year": year, "week": week, "manager": "A", "team_key": "1", "team_points": 100.0 if week == 7 else 0.0}
+        ],
+    )
+
+    result = fetcher.fetch_matchups_for_year(2021)
+
+    assert result["week"].tolist() == [7]
+
+
+def test_historical_roster_scan_reaches_scored_week_after_zero_score_opening(monkeypatch):
+    """Roster extraction must use the same zero-score rule as matchup extraction."""
+    fetcher = SleeperRosterFetcher(
+        _context(),
+        client=SimpleNamespace(get_league_rosters=lambda _league_id: []),
+        player_cache=SimpleNamespace(refresh_if_stale=lambda _client: None),
+    )
+    monkeypatch.setattr(fetcher, "_get_league_settings", lambda league_id: {})
+    monkeypatch.setattr(fetcher, "_get_roster_mappings", lambda league_id, year, db=None: {})
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_week_rosters",
+        lambda league_id, year, week, roster_map, roster_positions, taxi_by_roster, reserve_by_roster: [
+            {"year": year, "week": week, "manager": "A", "sleeper_player_id": "p1", "points": 100.0 if week == 7 else 0.0}
+        ] if week <= 7 else [],
+    )
+
+    result = fetcher.fetch_season_rosters(2021)
+
+    assert result["week"].tolist() == [7]
 
 
 def test_explicit_schedule_scope_reaches_later_week_after_three_empty_responses(monkeypatch):

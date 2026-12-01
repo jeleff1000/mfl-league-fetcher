@@ -511,7 +511,9 @@ class SleeperRosterFetcher:
                     reserve_by_roster=reserve_by_roster,
                 )
 
-                # Skip phantom weeks (no data or all points are 0)
+                # A blank provider response can end a season. Zero-score
+                # rows cannot: migrated Sleeper leagues may start scoring
+                # after several retained zero-score weeks.
                 if not week_data:
                     consecutive_empty_weeks += 1
                     if consecutive_empty_weeks >= 3:
@@ -522,11 +524,6 @@ class SleeperRosterFetcher:
 
                 total_points = sum(entry.get("points", 0) for entry in week_data)
                 if total_points == 0:
-                    consecutive_empty_weeks += 1
-                    if consecutive_empty_weeks >= 3:
-                        if _verbose:
-                            log("    3+ consecutive empty weeks - stopping")
-                        break
                     continue
 
                 consecutive_empty_weeks = 0  # Reset on valid week

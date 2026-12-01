@@ -39,6 +39,36 @@ def test_unassigned_schedule_resolves_saved_team_identity_without_inventing_oppo
     assert result.manager.tolist() == ["Preferred A", "Preferred B"]
 
 
+def test_verified_schedule_bye_does_not_require_an_opponent_franchise():
+    from multi_league.core.league_refresh import resolve_active_schedule_franchise_ids
+
+    class LocalDB:
+        league_name = "league_a"
+
+        @staticmethod
+        def table_exists(name):
+            return name == "matchup"
+
+        @staticmethod
+        def read_table(_name, year=None):
+            return pd.DataFrame({
+                "year": [2026], "week": [1], "team_key": ["1"],
+                "manager_guid": ["guid-a"], "franchise_id": ["saved-a"],
+            })
+
+    bye = pd.DataFrame({
+        "year": [2026], "week": [2], "team_key": ["1"],
+        "manager_guid": ["guid-a"], "manager": ["A"],
+        "opponent": ["BYE"], "opponent_guid": [None],
+        "opponent_franchise_id": [None], "is_bye_week": [True],
+    })
+
+    result = resolve_active_schedule_franchise_ids(LocalDB(), bye, active_year=2026)
+
+    assert result["franchise_id"].tolist() == ["saved-a"]
+    assert result["opponent_franchise_id"].isna().all()
+
+
 def test_future_schedule_uses_existing_canonical_team_identity():
     from multi_league.core.league_refresh import resolve_active_schedule_franchise_ids
 

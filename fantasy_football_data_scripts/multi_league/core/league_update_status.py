@@ -162,24 +162,25 @@ def start_league_update_execution(
     Direct/local execute calls may not have a dispatch token.  They still pass
     the paid entitlement gate but do not create lifecycle state.
     """
-    assert_league_update_entitled(reader, database_name=database_name)
     normalized_token = str(dispatch_token or "").strip()
-    if not normalized_token:
+    if normalized_token:
+        if writer is None:
+            raise RuntimeError("A claimed league update requires a Fly writer")
+        claimed = record_league_update_status(
+            writer,
+            database_name=database_name,
+            platform=platform,
+            status="running",
+            dispatch_token=normalized_token,
+            attempt_id=attempt_id,
+            claim_version=claim_version,
+            workflow_run_id=workflow_run_id,
+        )
+        if not claimed:
+            raise RuntimeError("Worker no longer owns this league update claim")
         return True
-    if writer is None:
-        raise RuntimeError("A claimed league update requires a Fly writer")
-    claimed = record_league_update_status(
-        writer,
-        database_name=database_name,
-        platform=platform,
-        status="running",
-        dispatch_token=normalized_token,
-        attempt_id=attempt_id,
-        claim_version=claim_version,
-        workflow_run_id=workflow_run_id,
-    )
-    if not claimed:
-        raise RuntimeError("Worker no longer owns this league update claim")
+
+    assert_league_update_entitled(reader, database_name=database_name)
     return True
 
 

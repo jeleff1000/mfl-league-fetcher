@@ -82,6 +82,24 @@ def test_start_execution_combines_entitlement_and_running_claim():
     assert "workflow_run_id = COALESCE(workflow_run_id, 42)" in writer.sql
 
 
+def test_tokened_execution_claims_without_a_second_entitlement_read():
+    class UnavailableReader:
+        def query_scalar(self, *_args, **_kwargs):
+            raise TimeoutError("Fly reader timed out")
+
+    writer = Writer()
+    assert start_league_update_execution(
+        UnavailableReader(),
+        writer,
+        database_name="the_league",
+        platform="yahoo",
+        dispatch_token="already-claimed",
+        attempt_id="attempt",
+    )
+    assert "status = 'running'" in writer.sql
+    assert "dispatch_token = 'already-claimed'" in writer.sql
+
+
 def test_league_update_status_hot_path_is_dml_only():
     writer = Writer()
 

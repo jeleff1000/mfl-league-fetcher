@@ -1224,7 +1224,10 @@ class SleeperMatchupFetcher:
                     league_id=league_id, year=year, week=week, roster_map=roster_map
                 )
 
-                # Skip phantom weeks (no data or all points are 0)
+                # Truly absent provider weeks mark the end of a historical
+                # schedule. Zero-score rows do not: imported/migrated Sleeper
+                # leagues can retain several zero-score opening weeks before
+                # real scored matchups begin later in the same season.
                 if not week_data:
                     consecutive_empty_weeks += 1
                     skipped_weeks.append(week)
@@ -1235,11 +1238,7 @@ class SleeperMatchupFetcher:
 
                 total_points = sum(entry.get("team_points", 0) for entry in week_data)
                 if total_points == 0:
-                    consecutive_empty_weeks += 1
                     skipped_weeks.append(week)
-                    if not explicit_week_scope and consecutive_empty_weeks >= 3:
-                        logger.debug(f"3+ consecutive phantom weeks at week {week} - stopping")
-                        break
                     continue
 
                 consecutive_empty_weeks = 0  # Reset on valid week

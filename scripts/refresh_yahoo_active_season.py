@@ -251,6 +251,21 @@ def derive_yahoo_active_franchise_merges(
         if _identity_text(target)
     }
 
+    # One owner running several teams gives every team the same synthetic id
+    # (the_road_to_glory_232a 2026: Pat's t.4 and t.5 are both yh-nick-pat).
+    # Such an id names no single franchise: the registry's team_slot split
+    # owns it. Merging it into one team's franchise folded both teams together
+    # and the split then re-suffixed them (pat_2_4_1 / pat_2_4_2).
+    teams_by_synthetic: dict[str, set[str]] = {}
+    for _, row in active.iterrows():
+        raw_guid = _identity_text(row.get("manager_guid"))
+        raw_fid = _identity_text(row.get("franchise_id"))
+        synthetic = raw_guid if raw_guid.lower().startswith("yh-") else raw_fid
+        team = _identity_text(row.get("team_key")) or _identity_text(row.get("_canonical_manager")).casefold()
+        if synthetic.lower().startswith("yh-") and team:
+            teams_by_synthetic.setdefault(synthetic, set()).add(team)
+    shared_synthetic = {synthetic for synthetic, teams in teams_by_synthetic.items() if len(teams) > 1}
+
     candidates: dict[str, dict[str, set[str]]] = {}
     for _, row in active.iterrows():
         manager = _identity_text(row.get("_canonical_manager"))
@@ -262,6 +277,7 @@ def derive_yahoo_active_franchise_merges(
             or manager.casefold() not in configured_manager_names
             or not synthetic.lower().startswith("yh-")
             or synthetic in existing_members
+            or synthetic in shared_synthetic
         ):
             continue
         bucket = candidates.setdefault(manager.casefold(), {"names": set(), "synthetic": set()})

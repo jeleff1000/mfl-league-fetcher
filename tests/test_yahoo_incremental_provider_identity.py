@@ -196,3 +196,27 @@ def test_identity_repair_replays_only_latest_finalized_week_within_ceiling() -> 
         finalized_weeks=[1, 2, 3],
         through_week=2,
     ) is None
+
+
+def test_active_identity_reconciliation_never_merges_one_owners_shared_synthetic_id() -> None:
+    """the_road_to_glory_232a 2026: Pat runs t.4 and t.5, both under yh-nick-pat.
+    Merging that id into either team's franchise folded both teams together."""
+    active = pd.DataFrame(
+        {
+            "manager": ["Pat - Dumpster Fire", "Pat - Oops All Saints"],
+            "manager_guid": ["yh-nick-pat", "yh-nick-pat"],
+            "franchise_id": ["yh-nick-pat", "yh-nick-pat"],
+            "team_key": ["470.l.751539.t.4", "470.l.751539.t.5"],
+            "year": [2026, 2026],
+        }
+    )
+    historical = pd.DataFrame(
+        {
+            "manager": ["Pat - Dumpster Fire", "Pat - Oops All Saints"],
+            "franchise_id": ["yh-nick-pat_4", "yh-nick-pat_2"],
+            "last_year": [2025, 2025],
+        }
+    )
+    overrides = {"Pat - Dumpster Fire": "Pat - Dumpster Fire", "Pat - Oops All Saints": "Pat - Oops All Saints"}
+
+    assert derive_yahoo_active_franchise_merges(active, historical, manager_name_overrides=overrides) == []

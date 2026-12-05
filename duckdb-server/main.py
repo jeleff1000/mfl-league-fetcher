@@ -38,6 +38,7 @@ import db
 from auth import get_bearer_token, validate_read_token, validate_admin_token, AuthError
 from swap import atomic_swap, verify_checksum, startup_recovery, SwapError
 import fleet_merge
+import publish_diff_stats
 from storage_guard import (
     RuntimeContract,
     StorageHealth,
@@ -4042,6 +4043,11 @@ def _merge_delta_bundle(leagues_path: Path, manifest: dict, extract_dir: Path) -
 
         merged: dict[str, int] = {}
         timings: dict[str, dict[str, float]] = {}
+        # Measure-only (never alters the write; fail-open): pre-image on a
+        # separate cursor before the transaction starts.
+        diff_probe = publish_diff_stats.begin(
+            conn, [db_name], lane="delta", bundle_id=str(manifest["bundle_id"])
+        )
         total_start = time.perf_counter()
         try:
             _interrupting_execute(conn, "BEGIN TRANSACTION", step=f"begin delta {db_name}")
@@ -4173,8 +4179,10 @@ def _merge_delta_bundle(leagues_path: Path, manifest: dict, extract_dir: Path) -
                 reason=f"delta merge {db_name}",
                 hard_exit_timer=hard_exit_timer,
             )
+            publish_diff_stats.finish(diff_probe)
             return result
         except Exception as exc:
+            publish_diff_stats.abandon(diff_probe)
             if hard_exit_timer is not None:
                 hard_exit_timer.cancel()
             if in_transaction:
@@ -4237,6 +4245,14 @@ def _merge_fleet_bundle(
 
         _delta_upsert_state(conn, manifest, "RECEIVED")
         _delta_upsert_state(conn, manifest, "VALIDATED")
+        # Measure-only (never alters the write; fail-open): pre-image on a
+        # separate cursor before the transaction starts.
+        diff_probe = publish_diff_stats.begin(
+            conn,
+            list(manifest.get("db_names") or []),
+            lane="fleet",
+            bundle_id=str(manifest["bundle_id"]),
+        )
 
         def execute_step(step_conn, sql, params=None, *, step: str = ""):
             return _interrupting_execute(
@@ -4285,8 +4301,10 @@ def _merge_fleet_bundle(
                 reason="fleet partition merge",
                 hard_exit_timer=hard_exit_timer,
             )
+            publish_diff_stats.finish(diff_probe)
             return result
         except Exception as exc:
+            publish_diff_stats.abandon(diff_probe)
             if hard_exit_timer is not None:
                 hard_exit_timer.cancel()
             if in_transaction:

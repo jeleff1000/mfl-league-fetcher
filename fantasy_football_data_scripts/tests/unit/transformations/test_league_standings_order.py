@@ -76,3 +76,17 @@ def test_odds_sim_breaks_ties_by_h2h_from_real_and_simulated_games():
     )
     assert seeds[0].tolist()[:2] == [0, 1]
     assert seeds[1].tolist()[:2] == [1, 0]
+
+
+def test_odds_job_loads_the_league_rule_inputs():
+    """The odds job selects a fixed column list; without platform/division_id the sim
+    never saw ESPN divisions or tiebreaks (7e0aea3 passed tests but never ran in prod)."""
+    import inspect
+    import re
+
+    from multi_league.transformations.matchup import playoff_odds_import as poi
+
+    source = inspect.getsource(poi)
+    block = re.search(r"_needed_matchup = \[(.*?)\]", source, re.S).group(1)
+    for column in ("platform", "division_id", "opponent_points", "opponent_franchise_id", "tie"):
+        assert f'"{column}"' in block, column

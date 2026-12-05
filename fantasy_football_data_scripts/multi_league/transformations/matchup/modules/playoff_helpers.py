@@ -367,9 +367,13 @@ def seed_indices_from_totals(
             sim_h2h = base
             if A is not None and len(set(np.round(wins_row, 6))) < n_teams:
                 sim_h2h = dict(base)
-                a_row = A[sim_idx] if A.ndim == 2 else A
-                b_row = B[sim_idx] if B.ndim == 2 else B
-                w_row = A_WINS[sim_idx] if A_WINS.ndim == 2 else A_WINS
+                # A shared fixed schedule is one row broadcast to every simulation.
+                def _sim_row(values):
+                    if values.ndim == 1:
+                        return values
+                    return values[sim_idx] if values.shape[0] > 1 else values[0]
+
+                a_row, b_row, w_row = _sim_row(A), _sim_row(B), _sim_row(A_WINS)
                 for a, b, aw in zip(a_row.tolist(), b_row.tolist(), w_row.tolist()):
                     wa, ga = sim_h2h.get((a, b), (0.0, 0))
                     wb, gb = sim_h2h.get((b, a), (0.0, 0))

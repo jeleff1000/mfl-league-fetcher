@@ -2915,6 +2915,11 @@ def process_parquet_files(
         "playoff_round",
         "consolation_round",
         "season_result",
+        # League seeding rule inputs: the platform selects ESPN's tiebreak +
+        # division-winner seeding; without these the sim silently fell back to
+        # plain record seeding (always_sunny_in_emmitsburg 2026).
+        "platform",
+        "division_id",
     ]
     matchup_sql = matchup_table(conn)
     _avail = {r[0] for r in conn.execute(f"DESCRIBE {matchup_sql}").fetchall()}

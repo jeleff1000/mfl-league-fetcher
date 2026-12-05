@@ -168,30 +168,71 @@ def normalize_playoff_seeding_rule(
     return RECORD_FIRST_SEEDING
 
 
-# Platforms whose playoff seeding puts every division winner ahead of the
-# wildcards. ESPN: each division's best team (record, then the league's
-# tiebreaker) takes the top seeds, ordered among themselves the same way; the
-# rest follow by record (espn_api League.standings_weekly mirrors this).
-# Observed in ESPN's own brackets, e.g. puro_chile_mx 2021 (9-win division
-# winner seeded #2 over a 10-win wildcard). Other platforms stay record-first
-# until their rule is proven from provider-sourced seeds.
-DIVISION_WINNER_SEEDING_PLATFORMS = {"espn"}
+# ---------------------------------------------------------------------------
+# When divisions matter for playoff seeding. Every platform can have divisions;
+# whether they change the seeds is a platform rule or a league choice:
+#   winners_first   - every division winner qualifies and takes the top seeds,
+#                     ordered among themselves by record; wildcards follow.
+#   winners_qualify - every division winner qualifies, but the field is seeded
+#                     by overall record.
+#   ignored         - divisions only label teams; seeds are overall record.
+# ESPN: always winners_first (support article "Playoff seeding"; matches ESPN's
+#   own playoffSeed on all 50 multi-division seasons we hold).
+# Sleeper: always winners_first (support article "How do playoff teams get
+#   determined?"; 2025 brackets: byes follow division winners in 54 leagues
+#   where that differs from overall record, 4 contrary = commissioner seeding).
+# Yahoo: the commissioner picks one of the three ("Playoff seeding options",
+#   help SLN6528); the API does not expose the choice, so it is read from the
+#   league's own past playoff fields and byes (infer_division_seeding_mode).
+# A team's division is only used when every team has exactly one and there are
+# at least two divisions; anything partial reads as no divisions.
+# ---------------------------------------------------------------------------
+DIVISION_WINNERS_FIRST = "winners_first"
+DIVISION_WINNERS_QUALIFY = "winners_qualify"
+DIVISIONS_IGNORED = "ignored"
+DIVISION_SEEDING_MODES = (DIVISION_WINNERS_FIRST, DIVISION_WINNERS_QUALIFY, DIVISIONS_IGNORED)
+PLATFORM_DIVISION_SEEDING = {"espn": DIVISION_WINNERS_FIRST, "sleeper": DIVISION_WINNERS_FIRST}
+LEAGUE_CHOSEN_DIVISION_SEEDING_PLATFORMS = {"yahoo"}
+# Kept for callers that ask which platforms always seed division winners first.
+DIVISION_WINNER_SEEDING_PLATFORMS = set(PLATFORM_DIVISION_SEEDING)
 
 
-def seeding_divisions(frame: pd.DataFrame | None, identity_col: str = "franchise_id") -> dict | None:
-    """Return {team identity: division} when division-winner seeding applies, else None.
+def _norm_platform(platform) -> str:
+    return str(platform or "").strip().lower()
 
-    Applies only on a division-winner platform, when every team in the season
-    has exactly one non-empty division and there are at least two divisions.
-    Anything partial or contradictory returns None (plain record seeding)
-    rather than inventing a division.
-    """
+
+def frame_platform(frame: pd.DataFrame | None) -> str | None:
+    """The single platform named in ``frame`` (None when absent or mixed)."""
+    if frame is None or frame.empty or "platform" not in frame.columns:
+        return None
+    platforms = {_norm_platform(p) for p in frame["platform"].dropna().unique()} - {""}
+    return next(iter(platforms)) if len(platforms) == 1 else None
+
+
+def division_seeding_mode(platform, history: pd.DataFrame | None = None, year=None,
+                          identity_col: str = "franchise_id") -> str:
+    """How divisions affect this league-season's seeds (one of DIVISION_SEEDING_MODES)."""
+    key = _norm_platform(platform)
+    if key in PLATFORM_DIVISION_SEEDING:
+        return PLATFORM_DIVISION_SEEDING[key]
+    if key in LEAGUE_CHOSEN_DIVISION_SEEDING_PLATFORMS:
+        return infer_division_seeding_mode(_same_platform_seasons(history, key), year, identity_col)
+    return DIVISIONS_IGNORED
+
+
+def _same_platform_seasons(history: pd.DataFrame | None, platform: str) -> pd.DataFrame | None:
+    """Seasons played on ``platform`` only (a league can move platforms, e.g. the_league ESPN->Sleeper->Yahoo)."""
+    if history is None or history.empty or "platform" not in history.columns or "year" not in history.columns:
+        return history
+    named = history[history["platform"].notna()]
+    per_year = named.groupby("year")["platform"].agg(lambda v: {_norm_platform(p) for p in v})
+    keep = [year for year, platforms in per_year.items() if platforms == {platform}]
+    return history[history["year"].isin(keep)]
+
+
+def _division_map(frame: pd.DataFrame | None, identity_col: str) -> dict | None:
+    """{team: division} when every team has exactly one division and there are 2+."""
     if frame is None or frame.empty or "division_id" not in frame.columns or identity_col not in frame.columns:
-        return None
-    if "platform" not in frame.columns:
-        return None
-    platforms = {str(p).strip().lower() for p in frame["platform"].dropna().unique()}
-    if not platforms or not platforms <= DIVISION_WINNER_SEEDING_PLATFORMS:
         return None
     rows = frame[[identity_col, "division_id"]].copy()
     rows = rows[rows[identity_col].notna() & (rows[identity_col].astype(str).str.strip() != "")]
@@ -205,6 +246,72 @@ def seeding_divisions(frame: pd.DataFrame | None, identity_col: str = "franchise
         return None
     mapping = dict(zip(known[identity_col], known["division_id"]))
     return mapping if len(set(mapping.values())) > 1 else None
+
+
+def seeding_divisions(frame: pd.DataFrame | None, identity_col: str = "franchise_id",
+                      mode: str | None = None) -> dict | None:
+    """Return {team identity: division} when divisions change this season's seeds, else None.
+
+    ``mode`` is the league-season's division seeding mode; when omitted the
+    platform rule applies (ESPN/Sleeper winners_first; a league-chosen platform
+    such as Yahoo needs its inferred mode passed in, so it reads as ignored).
+    """
+    if mode is None:
+        mode = PLATFORM_DIVISION_SEEDING.get(frame_platform(frame) or "", DIVISIONS_IGNORED)
+    if mode not in (DIVISION_WINNERS_FIRST, DIVISION_WINNERS_QUALIFY):
+        return None
+    return _division_map(frame, identity_col)
+
+
+def _winners_qualify(order: list, winners: set, playoff_slots) -> list:
+    """Overall ``order`` with every division winner moved into the playoff field.
+
+    Each winner outside the field replaces the lowest non-winner inside it; the
+    field stays in overall order (Yahoo "Division winners advance, but seeded by
+    overall standings").
+    """
+    try:
+        slots = int(playoff_slots or 0)
+    except (TypeError, ValueError):
+        slots = 0
+    if slots <= 0:
+        return list(order)
+    field = list(order[:slots])
+    missing = [t for t in order[slots:] if t in winners]
+    if not missing:
+        return list(order)
+    drop: set = set()
+    for team in reversed(field):
+        if len(drop) == len(missing):
+            break
+        if team not in winners:
+            drop.add(team)
+    keep = (set(field) - drop) | set(missing[: len(drop)])
+    new_field = [t for t in order if t in keep]
+    return new_field + [t for t in order if t not in keep]
+
+
+def division_winners_qualify(order: list, divisions: dict | None, playoff_slots) -> list:
+    """Guarantee each division's first-listed (best) team a playoff spot; seeds stay overall."""
+    if not divisions:
+        return list(order)
+    seen: set = set()
+    winners = set()
+    for team in order:
+        division = divisions.get(team)
+        if division is not None and division not in seen:
+            seen.add(division)
+            winners.add(team)
+    return _winners_qualify(list(order), winners, playoff_slots)
+
+
+def apply_division_seeding(order: list, divisions: dict | None, mode: str | None, playoff_slots=None) -> list:
+    """Re-seed an overall standings ``order`` by the league's division mode."""
+    if not divisions or mode in (None, DIVISIONS_IGNORED):
+        return list(order)
+    if mode == DIVISION_WINNERS_QUALIFY:
+        return division_winners_qualify(order, divisions, playoff_slots)
+    return division_winners_first(order, divisions)
 
 
 def division_winners_first(order: list, divisions: dict | None) -> list:
@@ -288,10 +395,11 @@ def _ordered_by_keys(group: list, keys: tuple, win_pct, points, h2h) -> list:
 
 def league_standings_order(
     teams, *, win_pct, points, h2h=None, keys=DEFAULT_STANDINGS_KEYS, divisions=None,
+    division_mode: str | None = DIVISION_WINNERS_FIRST, playoff_slots=None,
 ) -> list:
     """Seed order for ``teams`` (input order is the final, deterministic tiebreak)."""
     teams = list(teams)
-    if divisions:
+    if divisions and division_mode in (DIVISION_WINNERS_FIRST, DIVISION_WINNERS_QUALIFY):
         by_division: dict = {}
         for team in teams:
             by_division.setdefault(divisions.get(team), []).append(team)
@@ -301,12 +409,116 @@ def league_standings_order(
                 for members in by_division.values()
             ]
             winner_set = set(winners)
+            if division_mode == DIVISION_WINNERS_QUALIFY:
+                return _winners_qualify(_ordered_by_keys(teams, keys, win_pct, points, h2h), winner_set, playoff_slots)
             rest = [t for t in teams if t not in winner_set]
             return (
                 _ordered_by_keys(winners, keys, win_pct, points, h2h)
                 + _ordered_by_keys(rest, keys, win_pct, points, h2h)
             )
     return _ordered_by_keys(teams, keys, win_pct, points, h2h)
+
+
+def _season_standings(season: pd.DataFrame, identity_col: str):
+    """(teams, win %, points) from a season's played rows (ties count half)."""
+    played = season[season["team_points"].notna() & season["opponent_points"].notna()]
+    if "opponent_franchise_id" in played.columns and identity_col == "franchise_id":
+        played = played[played["opponent_franchise_id"].notna()]
+    if played.empty:
+        return [], {}, {}
+    tp = pd.to_numeric(played["team_points"], errors="coerce")
+    op = pd.to_numeric(played["opponent_points"], errors="coerce")
+    result = np.where(tp > op, 1.0, np.where(tp == op, 0.5, 0.0))
+    frame = pd.DataFrame({"team": played[identity_col].astype(str).values, "r": result, "pf": tp.values})
+    grouped = frame.groupby("team").agg(w=("r", "sum"), g=("r", "size"), pf=("pf", "sum"))
+    teams = sorted(grouped.index)
+    win_pct = {t: float(grouped.at[t, "w"]) / max(int(grouped.at[t, "g"]), 1) for t in teams}
+    points = {t: float(grouped.at[t, "pf"]) for t in teams}
+    return teams, win_pct, points
+
+
+def season_division_evidence(season: pd.DataFrame | None, identity_col: str = "franchise_id") -> frozenset:
+    """Division seeding modes consistent with one finished season's real playoffs.
+
+    Uses only what was played: the regular season before the first playoff
+    week, which teams played championship-bracket games (is_playoffs), and
+    which of them skipped the first playoff week (byes). A season that cannot
+    tell the modes apart, or that no mode explains (custom seeding, median
+    wins), returns every mode.
+    """
+    every = frozenset(DIVISION_SEEDING_MODES)
+    needed = {"week", identity_col, "team_points", "opponent_points", "division_id", "is_playoffs"}
+    if season is None or season.empty or not needed <= set(season.columns):
+        return every
+    flags = pd.to_numeric(season["is_playoffs"], errors="coerce").fillna(0).astype(int) == 1
+    weeks = pd.to_numeric(season["week"], errors="coerce")
+    if not flags.any():
+        return every
+    first_week = weeks[flags].min()
+    regular = season[weeks < first_week]
+    divisions = _division_map(regular, identity_col)
+    if not divisions:
+        return every
+    teams, win_pct, points = _season_standings(regular, identity_col)
+    divisions = {str(k): v for k, v in divisions.items()}
+    if not teams or set(teams) != set(divisions):
+        return every
+    overall = _ordered_by_keys(teams, DEFAULT_STANDINGS_KEYS, win_pct, points, None)
+    playoff_rows = season[flags]
+    field = set(playoff_rows[identity_col].astype(str)) & set(teams)
+    if len(field) < 2:
+        return every
+    first_round = set(playoff_rows.loc[weeks[flags] == first_week, identity_col].astype(str))
+    byes = field - first_round
+    n, k = len(field), len(byes)
+    first = division_winners_first(overall, divisions)
+    qualify = division_winners_qualify(overall, divisions, n)
+    allowed = set(every)
+    if field != set(overall[:n]):
+        allowed.discard(DIVISIONS_IGNORED)
+    if field != set(first[:n]):
+        allowed -= {DIVISION_WINNERS_FIRST, DIVISION_WINNERS_QUALIFY}
+    if k:
+        if byes != set(first[:k]):
+            allowed.discard(DIVISION_WINNERS_FIRST)
+        if byes != set(qualify[:k]):
+            allowed.discard(DIVISION_WINNERS_QUALIFY)
+        if byes != set(overall[:k]):
+            allowed.discard(DIVISIONS_IGNORED)
+    return frozenset(allowed) if allowed else every
+
+
+# Preference when a league's seasons never told the modes apart (the seeds came
+# out the same either way). winners_first is the mode most Yahoo division
+# leagues show (30+ leagues vs ~10 seeding by overall record).
+_UNDECIDED_PREFERENCE = (DIVISION_WINNERS_FIRST, DIVISION_WINNERS_QUALIFY, DIVISIONS_IGNORED)
+
+
+def infer_division_seeding_mode(history: pd.DataFrame | None, year=None,
+                                identity_col: str = "franchise_id") -> str:
+    """A league-chosen division seeding mode, read from the league's own seasons.
+
+    Walks seasons nearest ``year`` first (earlier before later at equal
+    distance), narrowing the modes each finished season allows, and stops where
+    a season contradicts the rest (the league changed its setting).
+    """
+    candidates = frozenset(DIVISION_SEEDING_MODES)
+    if history is not None and not history.empty and "year" in history.columns:
+        years = sorted({int(y) for y in pd.to_numeric(history["year"], errors="coerce").dropna()})
+        target = int(year) if year is not None and not pd.isna(year) else (years[-1] if years else 0)
+        year_values = pd.to_numeric(history["year"], errors="coerce")
+        for season_year in sorted(years, key=lambda y: (abs(y - target), y > target)):
+            evidence = season_division_evidence(history[year_values == season_year], identity_col)
+            narrowed = candidates & evidence
+            if not narrowed:
+                break
+            candidates = narrowed
+            if len(candidates) == 1:
+                break
+    for mode in _UNDECIDED_PREFERENCE:
+        if mode in candidates:
+            return mode
+    return DIVISIONS_IGNORED
 
 
 def h2h_records(frame: pd.DataFrame, team_col: str, opp_col: str) -> dict:
@@ -325,6 +537,7 @@ def h2h_records(frame: pd.DataFrame, team_col: str, opp_col: str) -> dict:
 def seed_indices_from_totals(
     wins_matrix: np.ndarray, points_matrix: np.ndarray, seeding_rule=None, divisions=None,
     *, tiebreak_keys=None, games=None, h2h_base=None, future_games=None,
+    division_mode: str | None = DIVISION_WINNERS_FIRST, playoff_slots=None,
 ) -> np.ndarray:
     """Return team indices ordered by simulated final seed for each row.
 
@@ -381,7 +594,7 @@ def seed_indices_from_totals(
                     sim_h2h[(b, a)] = (wb + (1.0 - aw), gb + 1)
             seeds_idx[sim_idx] = league_standings_order(
                 teams, win_pct=pct, points=pts, h2h=sim_h2h, keys=tuple(tiebreak_keys),
-                divisions=division_codes,
+                divisions=division_codes, division_mode=division_mode, playoff_slots=playoff_slots,
             )
         return seeds_idx
 
@@ -391,7 +604,7 @@ def seed_indices_from_totals(
         else:
             order = np.lexsort((identity_order, -points_matrix[sim_idx], -wins_matrix[sim_idx]))
             if division_codes is not None:
-                order = np.asarray(division_winners_first(order.tolist(), division_codes))
+                order = np.asarray(apply_division_seeding(order.tolist(), division_codes, division_mode, playoff_slots))
             seeds_idx[sim_idx] = order
 
     return seeds_idx
@@ -685,6 +898,7 @@ def rank_and_seed(
     tiebreaker_order: list[str] | None = None,
     seeding_rule: str | None = None,
     tiebreak_rule: str | None = None,
+    division_mode: str | None = None,
 ) -> pd.DataFrame:
     """
     Rank managers and determine playoff seeding.
@@ -761,10 +975,15 @@ def rank_and_seed(
                 points={m: float(pf.loc[m]) for m in managers},
                 h2h=h2h_records(played_raw, team_col, opp_col),
                 keys=standings_tiebreak_keys("espn", tiebreak_rule),
-                divisions=seeding_divisions(played_raw),
+                divisions=seeding_divisions(played_raw, mode=division_mode),
+                division_mode=division_mode or DIVISION_WINNERS_FIRST,
+                playoff_slots=playoff_slots,
             )
         else:
-            sorted_managers = division_winners_first(sorted_managers, seeding_divisions(played_raw))
+            mode = division_mode or PLATFORM_DIVISION_SEEDING.get(_norm_platform(platform), DIVISIONS_IGNORED)
+            sorted_managers = apply_division_seeding(
+                sorted_managers, seeding_divisions(played_raw, mode=mode), mode, playoff_slots,
+            )
 
     table = pd.DataFrame(
         {
@@ -869,7 +1088,10 @@ def history_snapshots(all_games: pd.DataFrame, playoff_slots: int, use_median: b
         display_lookup = _display_name_lookup(reg)
         # Final standings for this season
         wins_f, pts_f = wins_points_to_date(reg, use_median=use_median)
-        final_table = rank_and_seed(wins_f, pts_f, playoff_slots, 2, played_raw=reg)
+        final_table = rank_and_seed(
+            wins_f, pts_f, playoff_slots, 2, played_raw=reg,
+            division_mode=division_seeding_mode(frame_platform(reg), history=all_games, year=yr),
+        )
         final_id_col = "franchise_id"
         final_seed_map = dict(zip(final_table[final_id_col], final_table["seed"]))
         made = set(final_table.loc[final_table["made_playoffs"], final_id_col])

@@ -31,7 +31,11 @@ import logging
 from multi_league.transformations.matchup.modules.playoff_config import round_weeks as _round_weeks
 from multi_league.transformations.matchup.modules.playoff_helpers import (
     POINTS_FIRST_SEEDING,
+    apply_division_seeding,
+    division_seeding_mode,
+    frame_platform,
     normalize_playoff_seeding_rule,
+    seeding_divisions,
 )
 
 logger = logging.getLogger(__name__)
@@ -235,6 +239,10 @@ def trace_championship_bracket_sql(
     )
     if len(seeds) < 2:
         return _empty_result()
+    if normalize_playoff_seeding_rule(
+        settings.get("playoff_seeding_rule"), settings.get("playoff_seeding_rule_by")
+    ) != POINTS_FIRST_SEEDING:
+        seeds = _division_seeds(conn, table, year, id_col, seeds, playoff_teams, playoff_start, db_filter)
 
     # -- Round structure -----------------------------------------------------
     rounds = _round_weeks(playoff_teams, playoff_start, end_week, prt)
@@ -1084,6 +1092,36 @@ def _sql_seeds(
     )
     rows = conn.execute(sql).fetchall()
     return {str(r[0]): int(r[5]) for r in rows}
+
+
+def _division_seeds(conn, table, year, id_col, seeds, playoff_teams, playoff_start, db_filter="1=1") -> dict[str, int]:
+    """Re-seed by the league's division rule where divisions matter (shared playoff_helpers rule).
+
+    ESPN/Sleeper seed every division winner first; Yahoo uses the league's own
+    choice, read from its past playoff fields and byes. Seasons without real
+    divisions keep the record order unchanged.
+    """
+    try:
+        cols = {row[0] for row in conn.execute(f"DESCRIBE {table}").fetchall()}
+        if not {"division_id", "platform", id_col, "is_playoffs"} <= cols:
+            return seeds
+        history = conn.execute(
+            f"SELECT year, week, {id_col}, team_points, opponent_points, division_id, is_playoffs, platform "
+            f"FROM {table} WHERE {db_filter}"
+        ).fetchdf()
+    except Exception as exc:  # seeds stay record-ordered; never block the bracket
+        logger.warning("division seeding skipped for %s: %s", year, exc)
+        return seeds
+    if history.empty:
+        return seeds
+    season = history[(history["year"] == year) & (history["week"] < playoff_start)]
+    season = season[season[id_col].astype(str).isin(seeds)]
+    mode = division_seeding_mode(frame_platform(season), history=history, year=year, identity_col=id_col)
+    divisions = seeding_divisions(season.assign(**{id_col: season[id_col].astype(str)}), id_col, mode=mode)
+    if not divisions or set(divisions) != set(seeds):
+        return seeds
+    order = apply_division_seeding(sorted(seeds, key=seeds.get), divisions, mode, playoff_teams)
+    return {team: rank for rank, team in enumerate(order, start=1)}
 
 
 def _sql_pairs(conn, table, year, wk_start, wk_end, id_col, opp_col, db_filter="1=1") -> list[tuple[str, str]]:

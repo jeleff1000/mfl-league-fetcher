@@ -6440,18 +6440,22 @@ class MatchupEnrichmentsMixin:
     # =========================================================================
 
     def _apply_league_rule_weekly_seeds(self, matchup_table: str, matchup_cols: set) -> int:
-        """Re-rank ESPN weekly standings with the shared league rule.
+        """Re-rank weekly standings with the shared league rule where it differs from the SQL pass.
 
-        The SQL pass orders by win % (ties = 1/2) then points, which is right
-        for platforms seeded that way. ESPN breaks ties by the league's
-        playoffSeedingRule (H2H_RECORD = head-to-head first) and seeds every
-        division winner first (always_sunny_in_emmitsburg 2026). This uses the
-        same league_standings_order as rank_and_seed and the odds simulation.
+        The SQL pass orders by win % (ties = 1/2) then points. ESPN breaks ties
+        by the league's playoffSeedingRule (H2H_RECORD = head-to-head first).
+        Divisions re-seed only where they matter for that league-season
+        (division_seeding_mode: ESPN/Sleeper division winners first; Yahoo the
+        league's own choice). This uses the same league_standings_order as
+        rank_and_seed and the odds simulation.
         """
         needed = {"platform", "opponent_franchise_id", "opponent_points", "losses_to_date", "ties_to_date"}
         if not needed <= matchup_cols:
             return 0
         from multi_league.transformations.matchup.modules.playoff_helpers import (
+            LEAGUE_CHOSEN_DIVISION_SEEDING_PLATFORMS,
+            division_seeding_mode,
+            frame_platform,
             league_standings_order,
             seeding_divisions,
             standings_tiebreak_keys,
@@ -6466,7 +6470,6 @@ class MatchupEnrichmentsMixin:
                    {division_select}, platform
             FROM {matchup_table}
             WHERE franchise_id IS NOT NULL
-              AND LOWER(TRIM(CAST(platform AS VARCHAR))) = 'espn'
               AND COALESCE(CAST(is_playoffs AS INT), 0) != 1
               {"AND COALESCE(is_consolation, 0) != 1" if has_consolation else ""}
               AND {self._db_filter()}
@@ -6474,16 +6477,34 @@ class MatchupEnrichmentsMixin:
         if frame.empty:
             return 0
         rules: dict[int, object] = {}
-        if self._table_exists("league_settings") and "playoff_seeding_rule" in self._get_table_columns("league_settings"):
-            for year, rule in conn.execute(
-                f"SELECT year, playoff_seeding_rule FROM {self._qualified_name('league_settings')} "
+        slots: dict[int, object] = {}
+        settings_cols = self._get_table_columns("league_settings") if self._table_exists("league_settings") else set()
+        if "playoff_seeding_rule" in settings_cols or "playoff_teams" in settings_cols:
+            rule_select = "playoff_seeding_rule" if "playoff_seeding_rule" in settings_cols else "NULL"
+            slot_select = "playoff_teams" if "playoff_teams" in settings_cols else "NULL"
+            for year, rule, slot in conn.execute(
+                f"SELECT year, {rule_select}, {slot_select} FROM {self._qualified_name('league_settings')} "
                 f"WHERE {self._db_filter()}"
             ).fetchall():
                 rules[int(year)] = rule
+                slots[int(year)] = slot
+        history = None
         seeds = []
         for year, season in frame.groupby("year"):
-            keys = standings_tiebreak_keys("espn", rules.get(int(year)))
-            divisions = seeding_divisions(season)
+            platform = frame_platform(season)
+            if platform in LEAGUE_CHOSEN_DIVISION_SEEDING_PLATFORMS and history is None and "division_id" in matchup_cols:
+                # The league's own past playoff fields/byes say how it seeds divisions.
+                history = conn.execute(f"""
+                    SELECT year, week, franchise_id, opponent_franchise_id, team_points, opponent_points,
+                           division_id, is_playoffs, platform
+                    FROM {matchup_table}
+                    WHERE franchise_id IS NOT NULL AND {self._db_filter()}
+                """).fetchdf()
+            mode = division_seeding_mode(platform, history=history, year=int(year))
+            divisions = seeding_divisions(season, mode=mode)
+            if platform != "espn" and not divisions:
+                continue  # the SQL pass already seeded this season by its rule
+            keys = standings_tiebreak_keys(platform, rules.get(int(year)))
             h2h: dict = {}
             for week, rows in season.sort_values("week").groupby("week", sort=True):
                 for team, opp, pf, pa in rows[["franchise_id", "opponent_franchise_id", "team_points", "opponent_points"]].itertuples(index=False):
@@ -6506,6 +6527,7 @@ class MatchupEnrichmentsMixin:
                     teams, win_pct=win_pct, points=points,
                     h2h={(str(a), str(b)): v for (a, b), v in h2h.items()},
                     keys=keys, divisions={str(k): v for k, v in divisions.items()} if divisions else None,
+                    division_mode=mode, playoff_slots=slots.get(int(year)),
                 )
                 seeds.extend((int(year), int(week), team, rank) for rank, team in enumerate(order, start=1))
         if not seeds:
@@ -6520,7 +6542,7 @@ class MatchupEnrichmentsMixin:
                   AND CAST(m.franchise_id AS VARCHAR) = s.franchise_id
                   AND COALESCE(CAST(m.is_playoffs AS INT), 0) != 1
                   AND {self._db_filter("m")}
-            """, "cumulative_records: ESPN league-rule weekly seeds")
+            """, "cumulative_records: league-rule weekly seeds")
         finally:
             conn.unregister("_league_rule_weekly_seeds")
         return len(seed_frame)

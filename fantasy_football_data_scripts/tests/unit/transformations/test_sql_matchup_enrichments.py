@@ -5233,3 +5233,66 @@ def test_weekly_seeds_follow_the_espn_league_rule(tmp_path):
     # After week 2: brian 2-0, kevin 1-1 (more points), maurice 1-1, tyler 0-2.
     # Division winners first: brian (A), maurice (B, beat tyler); then kevin, tyler.
     assert seeds == {"brian": 1, "maurice": 2, "kevin": 3, "tyler": 4}
+
+
+def test_weekly_seeds_put_sleeper_division_winners_first(tmp_path):
+    """Sleeper seeds every division winner ahead of the wildcards; a Yahoo league
+    whose own seasons never show division seeding keeps the record order."""
+    def build(db_name, platform):
+        conn = duckdb.connect(str(tmp_path / f"{db_name}.duckdb"))
+        conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+        conn.execute("""
+            CREATE TABLE public.matchup (
+                db_name VARCHAR, year INTEGER, week INTEGER, franchise_id VARCHAR, opponent_franchise_id VARCHAR,
+                team_points DOUBLE, opponent_points DOUBLE, win INTEGER, loss INTEGER, tie INTEGER,
+                wins_to_date DOUBLE, losses_to_date DOUBLE, ties_to_date DOUBLE, points_scored_to_date DOUBLE,
+                division_id VARCHAR, platform VARCHAR, is_playoffs INTEGER, is_consolation INTEGER,
+                playoff_seed_to_date INTEGER
+            )
+        """)
+        rows = [
+            (1, "kevin", "tyler", 150, 90), (1, "tyler", "kevin", 90, 150),
+            (1, "brian", "maurice", 110, 100), (1, "maurice", "brian", 100, 110),
+            (2, "brian", "kevin", 120, 100), (2, "kevin", "brian", 100, 120),
+            (2, "maurice", "tyler", 95, 80), (2, "tyler", "maurice", 80, 95),
+        ]
+        division = {"kevin": "1", "brian": "1", "maurice": "2", "tyler": "2"}
+        record: dict = {}
+        for week, team, opp, pf, pa in rows:
+            w, l, p = record.get(team, (0, 0, 0.0))
+            w, l, p = w + int(pf > pa), l + int(pf < pa), p + pf
+            record[team] = (w, l, p)
+            conn.execute(
+                "INSERT INTO public.matchup VALUES (?,2026,?,?,?,?,?,?,?,0,?,?,0,?,?,?,0,0,NULL)",
+                [db_name, week, team, opp, pf, pa, int(pf > pa), int(pf < pa), w, l, p, division[team], platform],
+            )
+        if platform == "yahoo":
+            # 2025: maurice won division 2 with the worst record and missed the 2-team field.
+            for team, won in {"brian": 2, "kevin": 2, "tyler": 1, "maurice": 0}.items():
+                for week in (1, 2):
+                    pf = 100 if week <= won else 80
+                    conn.execute(
+                        "INSERT INTO public.matchup VALUES (?,2025,?,?,'x',?,90,?,?,0,NULL,NULL,NULL,NULL,?,?,0,0,NULL)",
+                        [db_name, week, team, pf, int(pf > 90), int(pf < 90), division[team], platform],
+                    )
+            for team in ("brian", "kevin"):
+                conn.execute(
+                    "INSERT INTO public.matchup VALUES (?,2025,3,?,'x',100,90,1,0,0,NULL,NULL,NULL,NULL,?,?,1,0,NULL)",
+                    [db_name, team, division[team], platform],
+                )
+        conn.close()
+        runner = _MatchupRunner(db_name=db_name, data_dir=str(tmp_path))
+        try:
+            cols = runner._get_table_columns("matchup")
+            runner._apply_league_rule_weekly_seeds(runner._qualified_name("matchup"), cols)
+            return dict(runner._get_connection().execute(
+                "SELECT franchise_id, playoff_seed_to_date FROM public.matchup WHERE year = 2026 AND week = 2"
+            ).fetchall())
+        finally:
+            if runner._conn is not None:
+                runner._conn.close()
+
+    # After week 2: brian 2-0, kevin 1-1 (250), maurice 1-1 (195), tyler 0-2.
+    assert build("sleeper_division_seeds", "sleeper") == {"brian": 1, "maurice": 2, "kevin": 3, "tyler": 4}
+    # Untouched by the league-rule pass (the SQL pass owns record seeding).
+    assert build("yahoo_overall_seeds", "yahoo") == {"brian": None, "maurice": None, "kevin": None, "tyler": None}

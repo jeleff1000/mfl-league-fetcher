@@ -34,6 +34,8 @@ from transformations.matchup.modules.playoff_helpers import (
     seed_indices_from_totals,
     seeding_divisions,
     standings_tiebreak_keys,
+    division_seeding_mode,
+    frame_platform,
 )
 from transformations.matchup.modules.playoff_bracket import (
     load_league_settings,
@@ -527,6 +529,21 @@ def _future_schedule_indices(future, *, manager_to_index, rng, n_sims):
 # -------------------------
 # Vectorized regular and bracket sim
 # -------------------------
+_DIVISION_MODE_CACHE: dict = {}
+
+
+def _season_division_mode(season_rows: pd.DataFrame, division_history: pd.DataFrame | None, season) -> str:
+    """The league-season's division seeding mode (platform rule, or Yahoo's league choice from its history)."""
+    platform = frame_platform(season_rows)
+    history = division_history if division_history is not None else season_rows
+    key = (id(history), len(history), platform, int(season))
+    if key not in _DIVISION_MODE_CACHE:
+        if len(_DIVISION_MODE_CACHE) > 256:
+            _DIVISION_MODE_CACHE.clear()
+        _DIVISION_MODE_CACHE[key] = division_seeding_mode(platform, history=history, year=season)
+    return _DIVISION_MODE_CACHE[key]
+
+
 def _vectorized_regular_and_bracket(
     reg_to_date,
     future_canon,
@@ -542,6 +559,7 @@ def _vectorized_regular_and_bracket(
     use_median=False,
     seeding_rule=None,
     tiebreak_rule=None,
+    division_mode=None,
 ):
     t0 = time.time()
     rng = get_rng(season, week)
@@ -689,7 +707,7 @@ def _vectorized_regular_and_bracket(
 
             W_all = W_add + WTD
 
-    team_divisions = seeding_divisions(reg_to_date, _mgr_col)
+    team_divisions = seeding_divisions(reg_to_date, _mgr_col, mode=division_mode)
     _platform = (
         str(reg_to_date["platform"].dropna().iloc[0])
         if "platform" in reg_to_date.columns and reg_to_date["platform"].notna().any() else None
@@ -718,6 +736,7 @@ def _vectorized_regular_and_bracket(
         divisions=[team_divisions.get(m) for m in managers] if team_divisions else None,
         tiebreak_keys=_tiebreak_keys, games=_games,
         h2h_base=_h2h if _tiebreak_keys else None, future_games=_future,
+        division_mode=division_mode or "winners_first", playoff_slots=_playoff_slots,
     )
 
     inv_seed = np.full((N_SIMS, n), n - 1, dtype=int)
@@ -1301,6 +1320,7 @@ def calc_regular_week_outputs(
     season_stats=None,
     data_directory=None,
     settings_by_year=None,
+    division_history=None,
 ):
     df_to_date = df_season[df_season["week"] <= week].copy()
     # Filter to regular season only (exclude both playoffs AND consolation bracket)
@@ -1373,6 +1393,7 @@ def calc_regular_week_outputs(
         use_median=use_median,
         seeding_rule=seeding_rule,
         tiebreak_rule=settings.get("playoff_seeding_rule"),
+        division_mode=_season_division_mode(df_season, division_history, season),
     )
 
     # Handle empty results (no teams found for simulation)
@@ -1740,6 +1761,7 @@ def calc_playoff_week_outputs(
     season_stats=None,
     data_directory=None,
     settings_by_year=None,
+    division_history=None,
 ):
     """
     Calculate playoff odds using DYNAMIC, GENERIC, SCALABLE simulation.
@@ -1840,6 +1862,7 @@ def calc_playoff_week_outputs(
         played_raw=seed_input,
         seeding_rule=seeding_rule,
         tiebreak_rule=settings.get("playoff_seeding_rule"),
+        division_mode=_season_division_mode(df_season, division_history, season),
     )
     seeds, authoritative_seed_source = apply_authoritative_playoff_seeds(
         seeds,
@@ -3157,6 +3180,7 @@ def process_parquet_files(
                 season_stat,
                 data_directory=ctx.data_directory,
                 settings_by_year=settings_by_year,
+                division_history=df_all,
             )
 
             odds_index = set(odds_df.index) if not odds_df.empty else set()
@@ -3180,6 +3204,7 @@ def process_parquet_files(
                 season_stat,
                 data_directory=ctx.data_directory,
                 settings_by_year=settings_by_year,
+                division_history=df_all,
             )
 
             # Build mask for playoff rows including bye teams using helper function

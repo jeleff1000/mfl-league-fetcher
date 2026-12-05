@@ -48,6 +48,27 @@ from .playoff_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _sleeper_division_id(roster: dict, league_divisions) -> str | None:
+    """Sleeper's division for this roster (roster.settings.division), as text.
+
+    Sleeper seeds every division winner ahead of the wildcards when a league has
+    divisions (support article "How do playoff teams get determined?"), so the
+    seeding rule needs each team's division. Only the league setting says
+    whether divisions are on: rosters keep their old division number after a
+    league turns divisions off (50 of 320 sampled 2025 leagues with
+    settings.divisions = 0), so those read as no division.
+    """
+    try:
+        if int(league_divisions or 0) < 2:
+            return None
+    except (TypeError, ValueError):
+        return None
+    value = ((roster or {}).get("settings") or {}).get("division")
+    if value is None or str(value).strip() in {"", "0", "None"}:
+        return None
+    return str(value).strip()
+
+
 def log(msg: str):
     """Simple logging function matching Yahoo script pattern."""
     logger.info(msg)
@@ -601,6 +622,7 @@ class SleeperMatchupFetcher:
         """
         rosters = self.client.get_league_rosters(league_id)
         users = self.client.get_league_users(league_id)
+        league_divisions = ((self.client.get_league(league_id) or {}).get("settings") or {}).get("divisions")
 
         # Build user_id -> user info mapping
         user_info = {}
@@ -646,6 +668,7 @@ class SleeperMatchupFetcher:
                     "manager_name": manager_name,
                     "manager_guid": manager_guid,
                     "team_name": info.get("team_name", manager_name),
+                    "division_id": _sleeper_division_id(roster, league_divisions),
                 }
 
         return roster_map
@@ -1082,6 +1105,7 @@ class SleeperMatchupFetcher:
                         "manager_guid": guid_1,
                         "team_name": team_name_1,
                         "team_key": str(roster_id_1),
+                        "division_id": info_1.get("division_id"),
                         "team_points": round(points_1, 2),
                         "opponent": manager_2,
                         "opponent_guid": guid_2,
@@ -1115,6 +1139,7 @@ class SleeperMatchupFetcher:
                         "manager_guid": guid_2,
                         "team_name": team_name_2,
                         "team_key": str(roster_id_2),
+                        "division_id": info_2.get("division_id"),
                         "team_points": round(points_2, 2),
                         "opponent": manager_1,
                         "opponent_guid": guid_1,
@@ -1150,6 +1175,7 @@ class SleeperMatchupFetcher:
                         "manager_guid": guid_1,
                         "team_name": team_name_1,
                         "team_key": str(roster_id_1),
+                        "division_id": info_1.get("division_id"),
                         "team_points": round(points_1, 2),
                         "opponent": "BYE",
                         "opponent_guid": None,

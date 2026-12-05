@@ -129,10 +129,14 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "requirements-weekly-update-yahoo.txt"
+          # Keep downloaded wheels: the default prune left nothing for the
+          # offline install, so every refresh re-downloaded everything.
+          prune-cache: false
 
       - name: Install dependencies
         run: |
           uv pip install --system --quiet --offline -r requirements-weekly-update-yahoo.txt || \
+            timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-yahoo.txt || \
             timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-yahoo.txt
 
       - name: Validate cache-only recovery request

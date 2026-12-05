@@ -56,3 +56,15 @@ def test_two_team_owner_pairings_resolve_from_the_other_side():
         (2, "darryl"): "lail-bhpb", (2, "lail-bhpb"): "darryl",
         (2, "turk"): "lail-vj", (2, "lail-vj"): "turk",
     }
+
+
+def test_one_owner_whose_two_teams_meet_is_paired_with_itself_not_a_self_edge():
+    """Weeks 3/12: Vigilante Justice's label "Lail" resolves to itself; BHPB's is an old name."""
+    schedule = pd.DataFrame([
+        _row(3, "t.2", "Bonnie"), _row(3, "t.3", "Turk"), _row(3, "t.1", "TBD"),
+        _row(3, "t.10", "Jimmy", manager="Lail"), _row(3, "t.9", "Lail"),
+    ])
+    result = resolve_active_schedule_franchise_ids(LocalDB(), schedule, active_year=2026)
+    got = dict(zip(result.franchise_id, result.opponent_franchise_id))
+    assert got["lail-vj"] == "lail-bhpb" and got["lail-bhpb"] == "lail-vj"
+    assert got["turk"] == "bonnie" and pd.isna(got["darryl"])

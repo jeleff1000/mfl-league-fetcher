@@ -1599,10 +1599,15 @@ def _reciprocal_opponent_ids(result: pd.DataFrame, opponent_ids: pd.Series) -> p
 
     One owner with two teams shares a display name across both rows
     (dharma_initiative_ffl 2026: Lail's "Vigilante Justice" and "BHPB"), so a
-    name can resolve to the wrong team or to none. Pairs whose rows name each
-    other are confirmed. A resolution pointing at a team confirmed with someone
-    else is wrong and is dropped; a missing opponent is the one unconfirmed team
-    whose row says it played A. Anything not unique stays unresolved.
+    name can resolve to the wrong team, to the team itself, or to none.
+    - A team never plays itself: a self-resolution is dropped.
+    - Pairs whose rows name each other are confirmed. A resolution pointing at
+      a team confirmed with someone else is wrong and is dropped.
+    - A missing opponent is the one unconfirmed team whose row says it played A.
+    - When exactly two teams of a week are left unpaired and one's opponent
+      label is the other's manager, they played each other (weeks 3/12: Lail's
+      two teams meet; Yahoo labels one side "Lail", the other an old name).
+    Anything not unique stays unresolved.
     """
     if not {"year", "week", "franchise_id"} <= set(result.columns):
         return opponent_ids
@@ -1615,6 +1620,7 @@ def _reciprocal_opponent_ids(result: pd.DataFrame, opponent_ids: pd.Series) -> p
         },
         index=result.index,
     )
+    frame.loc[frame["opp"].eq(frame["fid"]).fillna(False).astype(bool), "opp"] = pd.NA
     keyed = frame.dropna(subset=["year", "week", "fid"])
     team_rows = keyed.groupby(["year", "week", "fid"]).size()
     single = set(team_rows.loc[team_rows.eq(1)].index)
@@ -1644,6 +1650,28 @@ def _reciprocal_opponent_ids(result: pd.DataFrame, opponent_ids: pd.Series) -> p
         claimants = claims.get((year, week, fid), set())
         if len(claimants) == 1 and fid not in claimants:
             opp.at[index] = next(iter(claimants))
+    if {"manager", "opponent"} <= set(result.columns):
+        managers = result["manager"].astype("string").str.strip().tolist()
+        labels = result["opponent"].astype("string").str.strip().tolist()
+        fids = frame["fid"].tolist()
+        opp_values = opp.tolist()
+        open_positions: dict[tuple, list[int]] = {}
+        for position, (year, week) in enumerate(zip(frame["year"], frame["week"])):
+            label = labels[position]
+            if (
+                pd.isna(opp_values[position]) and pd.notna(fids[position]) and pd.notna(week)
+                and not (isinstance(label, str) and label.upper() in {"TBD", "BYE"})
+            ):
+                open_positions.setdefault((year, week), []).append(position)
+        for positions in open_positions.values():
+            if len(positions) != 2:
+                continue
+            a, b = positions
+            if fids[a] == fids[b]:
+                continue
+            if labels[a] == managers[b] or labels[b] == managers[a]:
+                opp_values[a], opp_values[b] = fids[b], fids[a]
+        opp = pd.Series(opp_values, index=opp.index, dtype="string")
     return opp.astype("string")
 
 

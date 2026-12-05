@@ -5180,3 +5180,56 @@ def test_invariant_no_phantom_row_has_postseason_flags_after_enforce(tmp_path):
         "phantom-row policy violation: rows where the team did not play must "
         f"never have postseason flags set. Offenders: {violations}"
     )
+
+
+def test_weekly_seeds_follow_the_espn_league_rule(tmp_path):
+    """always_sunny_in_emmitsburg 2026: weekly seeds ranked wins-then-points, ignoring
+    ties, the H2H_RECORD tiebreaker and divisions. They now use the shared rule."""
+    db_name = "espn_weekly_seed_rule"
+    conn = duckdb.connect(str(tmp_path / f"{db_name}.duckdb"))
+    conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+    conn.execute("""
+        CREATE TABLE public.matchup (
+            db_name VARCHAR, year INTEGER, week INTEGER, franchise_id VARCHAR, opponent_franchise_id VARCHAR,
+            team_points DOUBLE, opponent_points DOUBLE, win INTEGER, loss INTEGER, tie INTEGER,
+            wins_to_date DOUBLE, losses_to_date DOUBLE, ties_to_date DOUBLE, points_scored_to_date DOUBLE,
+            division_id VARCHAR, platform VARCHAR, is_playoffs INTEGER, is_consolation INTEGER,
+            playoff_seed_to_date INTEGER
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE public.league_settings (db_name VARCHAR, year INTEGER, playoff_seeding_rule VARCHAR)
+    """)
+    conn.execute(f"INSERT INTO public.league_settings VALUES ('{db_name}', 2026, 'H2H_RECORD')")
+    # Week 1: kevin beats tyler, brian beats maurice. Week 2: brian beats kevin, maurice beats tyler.
+    rows = [
+        (1, "kevin", "tyler", 150, 90), (1, "tyler", "kevin", 90, 150),
+        (1, "brian", "maurice", 110, 100), (1, "maurice", "brian", 100, 110),
+        (2, "brian", "kevin", 120, 100), (2, "kevin", "brian", 100, 120),
+        (2, "maurice", "tyler", 95, 80), (2, "tyler", "maurice", 80, 95),
+    ]
+    division = {"kevin": "A", "brian": "A", "maurice": "B", "tyler": "B"}
+    record: dict = {}
+    for week, team, opp, pf, pa in rows:
+        w, l, p = record.get(team, (0, 0, 0.0))
+        w, l, p = w + int(pf > pa), l + int(pf < pa), p + pf
+        record[team] = (w, l, p)
+        conn.execute(
+            "INSERT INTO public.matchup VALUES (?,2026,?,?,?,?,?,?,?,0,?,?,0,?,?, 'espn',0,0,NULL)",
+            [db_name, week, team, opp, pf, pa, int(pf > pa), int(pf < pa), w, l, p, division[team]],
+        )
+    conn.close()
+
+    runner = _MatchupRunner(db_name=db_name, data_dir=str(tmp_path))
+    try:
+        cols = runner._get_table_columns("matchup")
+        assert runner._apply_league_rule_weekly_seeds(runner._qualified_name("matchup"), cols) > 0
+        seeds = dict(runner._get_connection().execute(
+            "SELECT franchise_id, playoff_seed_to_date FROM public.matchup WHERE week = 2"
+        ).fetchall())
+    finally:
+        if runner._conn is not None:
+            runner._conn.close()
+    # After week 2: brian 2-0, kevin 1-1 (more points), maurice 1-1, tyler 0-2.
+    # Division winners first: brian (A), maurice (B, beat tyler); then kevin, tyler.
+    assert seeds == {"brian": 1, "maurice": 2, "kevin": 3, "tyler": 4}

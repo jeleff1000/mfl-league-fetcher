@@ -223,8 +223,108 @@ def division_winners_first(order: list, divisions: dict | None) -> list:
     return winners + rest
 
 
+# ---------------------------------------------------------------------------
+# Shared league standings order (one rule for weekly seeds, rank_and_seed and
+# every odds simulation).
+#
+# ESPN, as espn_api's League.standings_weekly reproduces it:
+#   win % = (W + T/2) / games; then the league's playoffSeedingRule tiebreaker:
+#     H2H_RECORD          -> head-to-head among the tied teams, then points
+#     TOTAL_POINTS_SCORED -> points, then head-to-head
+#   head-to-head with 3+ tied teams counts only if every pair met equally often.
+#   Division winners (same order within each division) take the top seeds.
+# Other platforms: win % then points (ties count half), no divisions.
+# ---------------------------------------------------------------------------
+ESPN_H2H_FIRST_KEYS = ("win_pct", "h2h", "points")
+ESPN_POINTS_FIRST_KEYS = ("win_pct", "points", "h2h")
+DEFAULT_STANDINGS_KEYS = ("win_pct", "points")
+
+
+def standings_tiebreak_keys(platform=None, seeding_rule=None) -> tuple[str, ...]:
+    """Tiebreak hierarchy for a league's standings."""
+    if str(platform or "").strip().lower() == "espn":
+        if _normalize_seeding_token(seeding_rule) == "h2h_record":
+            return ESPN_H2H_FIRST_KEYS
+        return ESPN_POINTS_FIRST_KEYS
+    return DEFAULT_STANDINGS_KEYS
+
+
+def _h2h_scores(group: list, h2h) -> dict | None:
+    """Head-to-head wins of each team against the rest of ``group`` (None = tiebreaker invalid)."""
+    def pair(a, b):
+        value = h2h(a, b) if callable(h2h) else (h2h or {}).get((a, b))
+        return value if value else (0.0, 0)
+
+    if len(group) == 2:
+        a, b = group
+        return {a: pair(a, b)[0], b: pair(b, a)[0]}
+    counts = {pair(a, b)[1] for a in group for b in group if a != b}
+    if len(counts) != 1:
+        return None
+    return {a: sum(pair(a, b)[0] for b in group if b != a) for a in group}
+
+
+def _ordered_by_keys(group: list, keys: tuple, win_pct, points, h2h) -> list:
+    if len(group) <= 1 or not keys:
+        return list(group)
+    key, rest = keys[0], keys[1:]
+    if key == "win_pct":
+        values = {t: round(float(win_pct.get(t, 0.0)), 9) for t in group}
+    elif key == "points":
+        values = {t: round(float(points.get(t, 0.0)), 6) for t in group}
+    elif key == "h2h":
+        scores = _h2h_scores(group, h2h)
+        if scores is None:
+            return _ordered_by_keys(group, rest, win_pct, points, h2h)
+        values = {t: round(float(scores[t]), 6) for t in group}
+    else:
+        return _ordered_by_keys(group, rest, win_pct, points, h2h)
+    ordered = []
+    for value in sorted(set(values.values()), reverse=True):
+        bucket = [t for t in group if values[t] == value]
+        ordered.extend(_ordered_by_keys(bucket, rest, win_pct, points, h2h))
+    return ordered
+
+
+def league_standings_order(
+    teams, *, win_pct, points, h2h=None, keys=DEFAULT_STANDINGS_KEYS, divisions=None,
+) -> list:
+    """Seed order for ``teams`` (input order is the final, deterministic tiebreak)."""
+    teams = list(teams)
+    if divisions:
+        by_division: dict = {}
+        for team in teams:
+            by_division.setdefault(divisions.get(team), []).append(team)
+        if None not in by_division and len(by_division) > 1:
+            winners = [
+                _ordered_by_keys(members, keys, win_pct, points, h2h)[0]
+                for members in by_division.values()
+            ]
+            winner_set = set(winners)
+            rest = [t for t in teams if t not in winner_set]
+            return (
+                _ordered_by_keys(winners, keys, win_pct, points, h2h)
+                + _ordered_by_keys(rest, keys, win_pct, points, h2h)
+            )
+    return _ordered_by_keys(teams, keys, win_pct, points, h2h)
+
+
+def h2h_records(frame: pd.DataFrame, team_col: str, opp_col: str) -> dict:
+    """{(team, opponent): (wins incl. half ties, games)} from played matchup rows."""
+    records: dict = {}
+    if frame is None or frame.empty or "team_points" not in frame or "opponent_points" not in frame:
+        return records
+    rows = frame[[team_col, opp_col, "team_points", "opponent_points"]].dropna()
+    for team, opp, pf, pa in rows.itertuples(index=False):
+        wins, games = records.get((team, opp), (0.0, 0))
+        result = 1.0 if pf > pa else 0.5 if pf == pa else 0.0
+        records[(team, opp)] = (wins + result, games + 1)
+    return records
+
+
 def seed_indices_from_totals(
     wins_matrix: np.ndarray, points_matrix: np.ndarray, seeding_rule=None, divisions=None,
+    *, tiebreak_keys=None, games=None, h2h_base=None, future_games=None,
 ) -> np.ndarray:
     """Return team indices ordered by simulated final seed for each row.
 
@@ -245,6 +345,41 @@ def seed_indices_from_totals(
         codes = list(divisions)
         if len(codes) == wins_matrix.shape[1] and all(code is not None for code in codes) and len(set(codes)) > 1:
             division_codes = {index: code for index, code in enumerate(codes)}
+
+    if tiebreak_keys and rule != POINTS_FIRST_SEEDING:
+        # League rule per simulation: win % (ties = 1/2), the league's
+        # tiebreaker incl. head-to-head from real + this simulation's games,
+        # division winners first.
+        n_teams = wins_matrix.shape[1]
+        games_matrix = np.broadcast_to(
+            np.asarray(games if games is not None else np.ones(n_teams), dtype=float), wins_matrix.shape,
+        )
+        base = dict(h2h_base or {})
+        A = B = A_WINS = None
+        if future_games is not None:
+            A, B, A_WINS = (np.asarray(x) for x in future_games)
+        teams = list(range(n_teams))
+        for sim_idx in range(wins_matrix.shape[0]):
+            wins_row = wins_matrix[sim_idx]
+            denom = np.where(games_matrix[sim_idx] > 0, games_matrix[sim_idx], 1.0)
+            pct = {t: float(wins_row[t] / denom[t]) for t in teams}
+            pts = {t: float(points_matrix[sim_idx][t]) for t in teams}
+            sim_h2h = base
+            if A is not None and len(set(np.round(wins_row, 6))) < n_teams:
+                sim_h2h = dict(base)
+                a_row = A[sim_idx] if A.ndim == 2 else A
+                b_row = B[sim_idx] if B.ndim == 2 else B
+                w_row = A_WINS[sim_idx] if A_WINS.ndim == 2 else A_WINS
+                for a, b, aw in zip(a_row.tolist(), b_row.tolist(), w_row.tolist()):
+                    wa, ga = sim_h2h.get((a, b), (0.0, 0))
+                    wb, gb = sim_h2h.get((b, a), (0.0, 0))
+                    sim_h2h[(a, b)] = (wa + aw, ga + 1)
+                    sim_h2h[(b, a)] = (wb + (1.0 - aw), gb + 1)
+            seeds_idx[sim_idx] = league_standings_order(
+                teams, win_pct=pct, points=pts, h2h=sim_h2h, keys=tuple(tiebreak_keys),
+                divisions=division_codes,
+            )
+        return seeds_idx
 
     for sim_idx in range(wins_matrix.shape[0]):
         if rule == POINTS_FIRST_SEEDING:
@@ -545,6 +680,7 @@ def rank_and_seed(
     played_raw: pd.DataFrame,
     tiebreaker_order: list[str] | None = None,
     seeding_rule: str | None = None,
+    tiebreak_rule: str | None = None,
 ) -> pd.DataFrame:
     """
     Rank managers and determine playoff seeding.
@@ -608,7 +744,23 @@ def rank_and_seed(
                 # Resolve ties using tiebreaker system
                 resolved = resolve_tiebreaker(tied_teams, played_raw, stats_df, tiebreaker_order)
                 sorted_managers.extend(resolved)
-        sorted_managers = division_winners_first(sorted_managers, seeding_divisions(played_raw))
+        platform = None
+        if "platform" in played_raw.columns and played_raw["platform"].notna().any():
+            platform = str(played_raw["platform"].dropna().iloc[0])
+        if str(platform or "").strip().lower() == "espn":
+            # ESPN: shared league rule (win %, league tiebreaker, divisions).
+            team_col, opp_col = _identity_columns(played_raw)
+            games = games_played.reindex(managers).fillna(0)
+            sorted_managers = league_standings_order(
+                sorted(managers, key=str),
+                win_pct={m: (float(w.loc[m]) / float(games.loc[m])) if games.loc[m] else 0.0 for m in managers},
+                points={m: float(pf.loc[m]) for m in managers},
+                h2h=h2h_records(played_raw, team_col, opp_col),
+                keys=standings_tiebreak_keys("espn", tiebreak_rule),
+                divisions=seeding_divisions(played_raw),
+            )
+        else:
+            sorted_managers = division_winners_first(sorted_managers, seeding_divisions(played_raw))
 
     table = pd.DataFrame(
         {

@@ -6439,6 +6439,92 @@ class MatchupEnrichmentsMixin:
     # Cumulative matchup enrichments (replaces cumulative_stats.py)
     # =========================================================================
 
+    def _apply_league_rule_weekly_seeds(self, matchup_table: str, matchup_cols: set) -> int:
+        """Re-rank ESPN weekly standings with the shared league rule.
+
+        The SQL pass orders by win % (ties = 1/2) then points, which is right
+        for platforms seeded that way. ESPN breaks ties by the league's
+        playoffSeedingRule (H2H_RECORD = head-to-head first) and seeds every
+        division winner first (always_sunny_in_emmitsburg 2026). This uses the
+        same league_standings_order as rank_and_seed and the odds simulation.
+        """
+        needed = {"platform", "opponent_franchise_id", "opponent_points", "losses_to_date", "ties_to_date"}
+        if not needed <= matchup_cols:
+            return 0
+        from multi_league.transformations.matchup.modules.playoff_helpers import (
+            league_standings_order,
+            seeding_divisions,
+            standings_tiebreak_keys,
+        )
+
+        conn = self._get_connection()
+        has_consolation = "is_consolation" in matchup_cols
+        division_select = "division_id" if "division_id" in matchup_cols else "CAST(NULL AS VARCHAR) AS division_id"
+        frame = conn.execute(f"""
+            SELECT year, week, franchise_id, opponent_franchise_id, team_points, opponent_points,
+                   wins_to_date, losses_to_date, ties_to_date, points_scored_to_date,
+                   {division_select}, platform
+            FROM {matchup_table}
+            WHERE franchise_id IS NOT NULL
+              AND LOWER(TRIM(CAST(platform AS VARCHAR))) = 'espn'
+              AND COALESCE(CAST(is_playoffs AS INT), 0) != 1
+              {"AND COALESCE(is_consolation, 0) != 1" if has_consolation else ""}
+              AND {self._db_filter()}
+        """).fetchdf()
+        if frame.empty:
+            return 0
+        rules: dict[int, object] = {}
+        if self._table_exists("league_settings") and "playoff_seeding_rule" in self._get_table_columns("league_settings"):
+            for year, rule in conn.execute(
+                f"SELECT year, playoff_seeding_rule FROM {self._qualified_name('league_settings')} "
+                f"WHERE {self._db_filter()}"
+            ).fetchall():
+                rules[int(year)] = rule
+        seeds = []
+        for year, season in frame.groupby("year"):
+            keys = standings_tiebreak_keys("espn", rules.get(int(year)))
+            divisions = seeding_divisions(season)
+            h2h: dict = {}
+            for week, rows in season.sort_values("week").groupby("week", sort=True):
+                for team, opp, pf, pa in rows[["franchise_id", "opponent_franchise_id", "team_points", "opponent_points"]].itertuples(index=False):
+                    if pd.isna(opp) or pd.isna(pf) or pd.isna(pa) or str(opp).strip() == "":
+                        continue
+                    wins, games = h2h.get((team, opp), (0.0, 0))
+                    h2h[(team, opp)] = (wins + (1.0 if pf > pa else 0.5 if pf == pa else 0.0), games + 1)
+                rows = rows.drop_duplicates("franchise_id")
+                wins = pd.to_numeric(rows["wins_to_date"], errors="coerce").fillna(0)
+                losses = pd.to_numeric(rows["losses_to_date"], errors="coerce").fillna(0)
+                ties = pd.to_numeric(rows["ties_to_date"], errors="coerce").fillna(0)
+                games = (wins + losses + ties).where(lambda g: g > 0, 1)
+                teams = sorted(rows["franchise_id"].astype(str))
+                win_pct = dict(zip(rows["franchise_id"].astype(str), (wins + 0.5 * ties) / games))
+                points = dict(zip(
+                    rows["franchise_id"].astype(str),
+                    pd.to_numeric(rows["points_scored_to_date"], errors="coerce").fillna(0),
+                ))
+                order = league_standings_order(
+                    teams, win_pct=win_pct, points=points,
+                    h2h={(str(a), str(b)): v for (a, b), v in h2h.items()},
+                    keys=keys, divisions={str(k): v for k, v in divisions.items()} if divisions else None,
+                )
+                seeds.extend((int(year), int(week), team, rank) for rank, team in enumerate(order, start=1))
+        if not seeds:
+            return 0
+        seed_frame = pd.DataFrame(seeds, columns=["year", "week", "franchise_id", "seed"])
+        conn.register("_league_rule_weekly_seeds", seed_frame)
+        try:
+            self._execute(f"""
+                UPDATE {matchup_table} m SET playoff_seed_to_date = s.seed
+                FROM _league_rule_weekly_seeds s
+                WHERE m.year = s.year AND m.week = s.week
+                  AND CAST(m.franchise_id AS VARCHAR) = s.franchise_id
+                  AND COALESCE(CAST(m.is_playoffs AS INT), 0) != 1
+                  AND {self._db_filter("m")}
+            """, "cumulative_records: ESPN league-rule weekly seeds")
+        finally:
+            conn.unregister("_league_rule_weekly_seeds")
+        return len(seed_frame)
+
     def cumulative_records(self) -> int:
         """Calculate cumulative win/loss records and streaks.
 
@@ -6639,9 +6725,11 @@ class MatchupEnrichmentsMixin:
                     SELECT year, week, franchise_id,
                         ROW_NUMBER() OVER (
                             PARTITION BY year, week
-                            ORDER BY wins_to_date DESC,
-                                     ties_to_date DESC,
-                                     points_scored_to_date DESC
+                            ORDER BY (COALESCE(wins_to_date, 0) + 0.5 * COALESCE(ties_to_date, 0))
+                                         / GREATEST(COALESCE(wins_to_date, 0) + COALESCE(losses_to_date, 0)
+                                                    + COALESCE(ties_to_date, 0), 1) DESC,
+                                     points_scored_to_date DESC,
+                                     franchise_id
                         ) AS seed
                 FROM {matchup_table}
                 WHERE franchise_id IS NOT NULL
@@ -6653,6 +6741,7 @@ class MatchupEnrichmentsMixin:
                   AND {self._db_filter("m")}
             """
             total += self._execute(sql_seed, "cumulative_records: Playoff seed to date")
+            total += self._apply_league_rule_weekly_seeds(matchup_table, matchup_cols)
 
             # Carry forward playoff_seed_to_date into postseason weeks.
             # The RANK above only covers regular season (is_playoffs != 1).

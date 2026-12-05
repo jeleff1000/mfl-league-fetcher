@@ -30,8 +30,10 @@ from transformations.matchup.modules.playoff_helpers import (
     p_playoffs_from_seeds,
     p_bye_from_seeds,
     normalize_playoff_seeding_rule,
+    h2h_records,
     seed_indices_from_totals,
     seeding_divisions,
+    standings_tiebreak_keys,
 )
 from transformations.matchup.modules.playoff_bracket import (
     load_league_settings,
@@ -539,6 +541,7 @@ def _vectorized_regular_and_bracket(
     num_teams=None,
     use_median=False,
     seeding_rule=None,
+    tiebreak_rule=None,
 ):
     t0 = time.time()
     rng = get_rng(season, week)
@@ -687,9 +690,34 @@ def _vectorized_regular_and_bracket(
             W_all = W_add + WTD
 
     team_divisions = seeding_divisions(reg_to_date, _mgr_col)
+    _platform = (
+        str(reg_to_date["platform"].dropna().iloc[0])
+        if "platform" in reg_to_date.columns and reg_to_date["platform"].notna().any() else None
+    )
+    _tiebreak_keys = standings_tiebreak_keys(_platform, tiebreak_rule) if str(_platform or "").lower() == "espn" else None
+    _future = None
+    _games = None
+    if _tiebreak_keys:
+        _played = reg_to_date[reg_to_date[_opp_col].notna()] if _opp_col in reg_to_date.columns else reg_to_date
+        _gtd = np.zeros(n, dtype=float)
+        for m, count in _played.groupby(_mgr_col).size().items():
+            if m in mgr2idx:
+                _gtd[mgr2idx[m]] = count
+        _games = np.tile(_gtd, (N_SIMS, 1))
+        if future_canon is not None and not future_canon.empty and "A_indices" in locals() and G:
+            np.add.at(_games, (np.arange(N_SIMS)[:, None], A_indices), 1)
+            np.add.at(_games, (np.arange(N_SIMS)[:, None], B_indices), 1)
+            _future = (A_indices, B_indices, a_wins)
+        _h2h = {
+            (mgr2idx[a], mgr2idx[b]): value
+            for (a, b), value in h2h_records(_played, _mgr_col, _opp_col).items()
+            if a in mgr2idx and b in mgr2idx
+        }
     seeds_idx = seed_indices_from_totals(
         W_all, PF_all, _seeding_rule,
         divisions=[team_divisions.get(m) for m in managers] if team_divisions else None,
+        tiebreak_keys=_tiebreak_keys, games=_games,
+        h2h_base=_h2h if _tiebreak_keys else None, future_games=_future,
     )
 
     inv_seed = np.full((N_SIMS, n), n - 1, dtype=int)
@@ -1344,6 +1372,7 @@ def calc_regular_week_outputs(
         num_teams=num_teams,
         use_median=use_median,
         seeding_rule=seeding_rule,
+        tiebreak_rule=settings.get("playoff_seeding_rule"),
     )
 
     # Handle empty results (no teams found for simulation)
@@ -1810,6 +1839,7 @@ def calc_playoff_week_outputs(
         bye_teams,
         played_raw=seed_input,
         seeding_rule=seeding_rule,
+        tiebreak_rule=settings.get("playoff_seeding_rule"),
     )
     seeds, authoritative_seed_source = apply_authoritative_playoff_seeds(
         seeds,

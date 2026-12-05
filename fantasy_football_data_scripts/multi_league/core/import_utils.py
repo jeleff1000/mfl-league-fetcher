@@ -127,6 +127,10 @@ def _ensure_import_ops_weeks(path: Path, year: int) -> bool:
             season_type == "off" and state.get("league_season") is not None
             and league_season == str(year) and season.isdecimal()
             and 0 < int(season) <= year
+        ) or (
+            # A league created for next season (Sleeper opens year+1 leagues
+            # mid-season): the NFL has not played that season yet.
+            season.isdecimal() and 0 < int(season) < year
         )
         if unplayed and not local_keys():
             log(f"[TRACK 1] Verified unplayed NFL season {year}; no OPS weeks to hydrate")

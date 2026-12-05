@@ -697,6 +697,28 @@ def season_has_matchup_data(client: "SleeperAPIClient", league_id: str) -> bool:
         return True
 
 
+def _abandoned_past_season(client: "SleeperAPIClient", league: dict, league_id: str) -> bool:
+    """A renewal the NFL already played past without the league drafting or playing.
+
+    Sleeper marks such a league "complete" when the season ends, so the proof
+    is its drafts: none ever ran. Any doubt (API error, unknown NFL season)
+    keeps the season.
+    """
+    try:
+        state = client.get_nfl_state()
+        nfl_season = int(str((state or {}).get("season") or ""))
+        if int(league["season"]) >= nfl_season:
+            return False
+        if client.get_league_matchups(league_id, week=1):
+            return False
+        drafts = client.get_league_drafts(league_id)
+        if not isinstance(drafts, list):
+            return False
+        return all(isinstance(d, dict) and str(d.get("status") or "") == "pre_draft" for d in drafts)
+    except Exception:
+        return False
+
+
 def discover_league_history(
     client: "SleeperAPIClient", league_id: str, skip_empty_seasons: bool = True,
     *, latest_only: bool = False,
@@ -755,7 +777,12 @@ def discover_league_history(
             else:
                 league_ids[str(season)] = current_id
 
-        if latest_only:
+        if latest_only and _abandoned_past_season(client, league, current_id):
+            # e.g. xbox: a 2025 renewal nobody drafted. The league's latest
+            # real season is the one before it.
+            print(f"  [HISTORY] Skipping abandoned season {season} (league_id={current_id}) - never drafted, no matchups")
+            league_ids.pop(str(season), None)
+        elif latest_only:
             break
 
         # Follow the chain backwards

@@ -107,6 +107,64 @@ def test_drafted_midseason_sleeper_league_is_verified_as_unplayed():
     assert verify(_DraftedUnplayedSleeperClient(), year=2026, league_id="league-2026") is True
 
 
+class _NextSeasonClient(_DraftedUnplayedSleeperClient):
+    """the_real_bush_league: a drafted 2027 league created during the 2026 season."""
+
+    def get_league(self, league_id):
+        league = super().get_league(league_id)
+        league["season"] = "2027"
+        league["settings"]["start_week"] = 1
+        return league
+
+    def get_nfl_state(self):
+        return {"season": "2026", "week": 13, "season_type": "regular", "league_create_season": "2027"}
+
+    def get_league_drafts(self, _league_id):
+        return [{**super().get_league_drafts(_league_id)[0], "season": "2027"}]
+
+
+def test_next_season_sleeper_league_is_verified_as_unplayed():
+    assert sleeper_initial_import._sleeper_has_verified_unplayed_shell(
+        _NextSeasonClient(), year=2027, league_id="league-2027"
+    ) is True
+    # A past season can never be an unplayed shell.
+    assert sleeper_initial_import._sleeper_has_verified_unplayed_shell(
+        _DraftedUnplayedSleeperClient(), year=2025, league_id="league-2025"
+    ) is False
+
+
+def test_drafted_league_with_unmanaged_teams_says_why_it_cannot_import():
+    class OneMemberClient(_NextSeasonClient):
+        def get_league_rosters(self, league_id):
+            rosters = super().get_league_rosters(league_id)
+            for roster in rosters[1:]:
+                roster["owner_id"] = None
+            return rosters
+
+    ctx = SimpleNamespace(import_mode="quick", league_id="league-2027", get_league_id_for_year=lambda y: "league-2027")
+    with pytest.raises(RuntimeError, match="9 of 10 teams without a manager"):
+        sleeper_initial_import._validate_sleeper_quick_source(ctx, OneMemberClient(), _LocalShellDb(), [2027])
+
+
+def test_next_season_needs_no_nfl_weeks(monkeypatch, tmp_path):
+    import duckdb
+    import pandas as pd
+    from multi_league.core import date_utils, import_utils, ops_cache
+
+    cache = tmp_path / "ops.duckdb"
+    with duckdb.connect(str(cache)) as con:
+        con.execute("CREATE SCHEMA nfl_historical")
+        con.execute("CREATE TABLE nfl_historical.nfl_player_stats_all (year INT, week INT, season_type VARCHAR, "
+                    "NFL_player_id VARCHAR, nfl_team VARCHAR, opponent_nfl_team VARCHAR)")
+    monkeypatch.setattr(ops_cache, "_finalized_ops", lambda *a, **k: pd.DataFrame())
+    monkeypatch.setattr("multi_league.core.db_reader.get_reader", lambda: None)
+    monkeypatch.setattr(date_utils, "get_nfl_state", lambda: {"season": "2026", "season_type": "regular"})
+    assert import_utils._ensure_import_ops_weeks(cache, 2027) is False
+    # The current season with no finalized weeks is still an error.
+    with pytest.raises(RuntimeError, match="No finalized Fly OPS inputs"):
+        import_utils._ensure_import_ops_weeks(cache, 2026)
+
+
 def test_malformed_sleeper_shell_is_rejected():
     class MissingRostersClient(_DraftedUnplayedSleeperClient):
         def get_league_rosters(self, _league_id):

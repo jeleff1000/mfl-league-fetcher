@@ -184,6 +184,32 @@ def test_latest_quick_discovery_does_not_read_any_predecessor():
         discover_league_history(Client(), "2026", skip_empty_seasons=False)
 
 
+def test_latest_quick_discovery_skips_an_abandoned_past_renewal():
+    """xbox: the 2025 renewal was never drafted; its real latest season is 2024."""
+    class Client:
+        def __init__(self, nfl_season="2026"):
+            self.nfl_season = nfl_season
+
+        def get_league(self, league_id):
+            year = int(league_id)
+            return {"league_id": league_id, "season": str(year), "sport": "nfl",
+                    "status": "complete",  # Sleeper closes it out undrafted
+                    "previous_league_id": str(year - 1)}
+
+        def get_nfl_state(self):
+            return {"season": self.nfl_season}
+
+        def get_league_drafts(self, league_id):
+            return [{"status": "pre_draft" if league_id == "2025" else "complete"}]
+
+        def get_league_matchups(self, league_id, week):
+            return [] if league_id == "2025" else [{"roster_id": 1}]
+
+    assert discover_league_history(Client(), "2025", latest_only=True) == {"2024": "2024"}
+    # During the 2025 season the same pre-draft league is the current shell.
+    assert discover_league_history(Client("2025"), "2025", latest_only=True) == {"2025": "2025"}
+
+
 def test_latest_quick_discovery_still_rejects_missing_requested_head():
     class Client:
         def get_league(self, league_id):

@@ -242,10 +242,14 @@ def _sleeper_has_verified_unplayed_shell(client, *, year: int, league_id: str) -
             return (_to_int_or_none(settings.get("last_scored_leg")) or 0) == 0
 
         nfl_state = client.get_nfl_state()
-        if not isinstance(nfl_state, dict) or _to_int_or_none(nfl_state.get("season")) != year:
+        nfl_season = _to_int_or_none(nfl_state.get("season")) if isinstance(nfl_state, dict) else None
+        if nfl_season is None or nfl_season > year:
             return False
+        # A league for a season the NFL has not reached yet is unplayed by
+        # definition once its draft checks out; no week of it can have scored.
+        future_season = nfl_season < year
         current_week = _to_int_or_none(nfl_state.get("week"))
-        if current_week is None or current_week < 0:
+        if not future_season and (current_week is None or current_week < 0):
             return False
 
         drafts = client.get_league_drafts(league_id)
@@ -279,7 +283,7 @@ def _sleeper_has_verified_unplayed_shell(client, *, year: int, league_id: str) -
 
         # A future configured start week proves why all prior matchup endpoints
         # are empty. Otherwise require complete zero-score roster coverage.
-        if start_week > current_week:
+        if future_season or start_week > current_week:
             return True
         if current_week < 1:
             return False
@@ -325,6 +329,16 @@ def _validate_sleeper_quick_source(ctx, client, db, years) -> bool:
     year = normalized_years[-1]
     league_id = ctx.get_league_id_for_year(year) if hasattr(ctx, "get_league_id_for_year") else ctx.league_id
     if not league_id or not _sleeper_has_verified_unplayed_shell(client, year=year, league_id=str(league_id)):
+        try:
+            rosters = client.get_league_rosters(str(league_id)) if league_id else []
+            ownerless = sum(1 for r in rosters or [] if isinstance(r, dict) and r.get("owner_id") is None)
+        except Exception:
+            ownerless = 0
+        if ownerless:
+            raise RuntimeError(
+                f"Sleeper league for {year} has {ownerless} of {len(rosters)} teams without a manager; "
+                "it can be imported once every team has one"
+            )
         raise RuntimeError(
             f"Quick import could not verify an unplayed Sleeper league for {year}; refusing partial publication"
         )

@@ -701,11 +701,12 @@ def assert_active_season_simulation_health(
             + ", ".join(str(int(week)) for week in missing_schedule_weeks) + ")" + schedule_filter,
             [str(db_name), int(year)],
         ).fetchall()
+        first_week = missing_schedule_weeks[0]
         suspects = sorted(
             f"w{week}:{franchise}->{opponent}" + (f" x{count}" if count > 1 else "")
             for week, franchise, opponent, count in detail_rows
-            if count > 1 or not franchise or not opponent
-        )[:20]
+            if count > 1 or not franchise or not opponent or week == first_week
+        )[:30]
         raise IncompleteSourceError(
             f"schedule must cover every team through regular-season week {regular_season_end}; "
             f"missing or incomplete weeks={missing_schedule_weeks} (expected {expected_teams} teams; "

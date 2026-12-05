@@ -1594,6 +1594,59 @@ def _separate_multi_team_owners(
     return resolved
 
 
+def _reciprocal_opponent_ids(result: pd.DataFrame, opponent_ids: pd.Series) -> pd.Series:
+    """Make each week's pairings agree from both sides, by franchise.
+
+    One owner with two teams shares a display name across both rows
+    (dharma_initiative_ffl 2026: Lail's "Vigilante Justice" and "BHPB"), so a
+    name can resolve to the wrong team or to none. Pairs whose rows name each
+    other are confirmed. A resolution pointing at a team confirmed with someone
+    else is wrong and is dropped; a missing opponent is the one unconfirmed team
+    whose row says it played A. Anything not unique stays unresolved.
+    """
+    if not {"year", "week", "franchise_id"} <= set(result.columns):
+        return opponent_ids
+    frame = pd.DataFrame(
+        {
+            "year": pd.to_numeric(result["year"], errors="coerce"),
+            "week": pd.to_numeric(result["week"], errors="coerce"),
+            "fid": result["franchise_id"].astype("string").str.strip(),
+            "opp": opponent_ids.astype("string").str.strip(),
+        },
+        index=result.index,
+    )
+    keyed = frame.dropna(subset=["year", "week", "fid"])
+    team_rows = keyed.groupby(["year", "week", "fid"]).size()
+    single = set(team_rows.loc[team_rows.eq(1)].index)
+    own_opp = {
+        (y, w, f): (o if isinstance(o, str) else None)
+        for y, w, f, o in keyed[["year", "week", "fid", "opp"]].itertuples(index=False)
+        if (y, w, f) in single
+    }
+    confirmed = {
+        key for key, theirs in own_opp.items()
+        if isinstance(theirs, str) and theirs != key[2] and own_opp.get((key[0], key[1], theirs)) is not None
+        and str(own_opp.get((key[0], key[1], theirs))) == key[2]
+    }
+    opp = frame["opp"].copy()
+    for index, (year, week, fid, current) in frame.iterrows():
+        if pd.isna(current) or pd.isna(fid) or (year, week, fid) in confirmed:
+            continue
+        if (year, week, current) in confirmed:
+            opp.at[index] = pd.NA
+    claims: dict[tuple, set] = {}
+    for index, (year, week, fid, current) in frame.assign(opp=opp).iterrows():
+        if pd.notna(current) and pd.notna(fid) and (year, week, fid) not in confirmed:
+            claims.setdefault((year, week, current), set()).add(fid)
+    for index, (year, week, fid, current) in frame.assign(opp=opp).iterrows():
+        if pd.notna(current) or pd.isna(fid):
+            continue
+        claimants = claims.get((year, week, fid), set())
+        if len(claimants) == 1 and fid not in claimants:
+            opp.at[index] = next(iter(claimants))
+    return opp.astype("string")
+
+
 def resolve_active_schedule_franchise_ids(
     local_db: Any,
     schedule: pd.DataFrame,
@@ -1858,6 +1911,7 @@ def resolve_active_schedule_franchise_ids(
         opponent_names = result["opponent"].astype("string").str.strip()
         opponent_ids = opponent_ids.fillna(opponent_names.map(by_manager).astype("string"))
     opponent_ids = apply_active_registry(opponent_ids)
+    opponent_ids = _reciprocal_opponent_ids(result, opponent_ids)
     if rebind_captured_opponents and opponent_ids.isna().any():
         opponent_ids = opponent_ids.fillna(_rebind_captured_schedule_opponents(
             schedule, result, opponent_ids, active_year=active_year,

@@ -515,6 +515,12 @@ class SleeperRosterFetcher:
                 # rows cannot: migrated Sleeper leagues may start scoring
                 # after several retained zero-score weeks.
                 if not week_data:
+                    # Rows without players are not the end of a season
+                    # (stumblin_bumblin_and_fumblin 2021: weeks 1-6 carry
+                    # player-less rows, real lineups start week 7). Only a
+                    # blank provider response counts toward stopping.
+                    if self.client.get_league_matchups(league_id, week):
+                        continue
                     consecutive_empty_weeks += 1
                     if consecutive_empty_weeks >= 3:
                         if _verbose:

@@ -86,6 +86,29 @@ def test_historical_roster_scan_reaches_scored_week_after_zero_score_opening(mon
     assert result["week"].tolist() == [7]
 
 
+def test_historical_roster_scan_reaches_week_7_after_playerless_opening_weeks(monkeypatch):
+    """stumblin_bumblin_and_fumblin 2021: weeks 1-6 are provider rows with no players."""
+    fetcher = SleeperRosterFetcher(
+        _context(),
+        client=SimpleNamespace(
+            get_league_rosters=lambda _league_id: [],
+            get_league_matchups=lambda _league_id, week: [{"roster_id": 1, "players": None}] if week <= 7 else [],
+        ),
+        player_cache=SimpleNamespace(refresh_if_stale=lambda _client: None),
+    )
+    monkeypatch.setattr(fetcher, "_get_league_settings", lambda league_id: {})
+    monkeypatch.setattr(fetcher, "_get_roster_mappings", lambda league_id, year, db=None: {})
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_week_rosters",
+        lambda league_id, year, week, roster_map, roster_positions, taxi_by_roster, reserve_by_roster: [
+            {"year": year, "week": week, "manager": "A", "sleeper_player_id": "p1", "points": 100.0}
+        ] if week == 7 else [],
+    )
+
+    assert fetcher.fetch_season_rosters(2021)["week"].tolist() == [7]
+
+
 def test_explicit_schedule_scope_reaches_later_week_after_three_empty_responses(monkeypatch):
     fetcher = SleeperScheduleFetcher(_context(), client=object())
     monkeypatch.setattr(fetcher, "_get_roster_mappings", lambda league_id: {})

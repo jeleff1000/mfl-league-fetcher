@@ -689,9 +689,27 @@ def assert_active_season_simulation_health(
         required_weeks.update(int(row[0]) for row in schedule_rows)
     missing_schedule_weeks = sorted(required_weeks - complete_weeks)
     if missing_schedule_weeks:
+        observed = {
+            int(week): f"rows={row_count} teams={franchise_count} opponents={opponent_count} byes={byes}"
+            for week, row_count, franchise_count, opponent_count, byes, _ in schedule_rows
+            if int(week) in missing_schedule_weeks
+        }
+        detail_rows = conn.execute(
+            "SELECT CAST(week AS INTEGER), CAST(franchise_id AS VARCHAR), CAST(opponent_franchise_id AS VARCHAR), "
+            "COUNT(*) OVER (PARTITION BY week, franchise_id) "
+            "FROM public.schedule WHERE db_name = ? AND year = ? AND week IN ("
+            + ", ".join(str(int(week)) for week in missing_schedule_weeks) + ")" + schedule_filter,
+            [str(db_name), int(year)],
+        ).fetchall()
+        suspects = sorted(
+            f"w{week}:{franchise}->{opponent}" + (f" x{count}" if count > 1 else "")
+            for week, franchise, opponent, count in detail_rows
+            if count > 1 or not franchise or not opponent
+        )[:20]
         raise IncompleteSourceError(
             f"schedule must cover every team through regular-season week {regular_season_end}; "
-            f"missing or incomplete weeks={missing_schedule_weeks}"
+            f"missing or incomplete weeks={missing_schedule_weeks} (expected {expected_teams} teams; "
+            f"observed {observed}; suspect rows {suspects})"
         )
     if latest_week is None:
         return {

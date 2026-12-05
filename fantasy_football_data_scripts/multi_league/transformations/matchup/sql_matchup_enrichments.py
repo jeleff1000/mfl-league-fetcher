@@ -1262,6 +1262,19 @@ class MatchupEnrichmentsMixin:
             WHERE s.year = lkp.year
               AND s.week = lkp.week
               AND LOWER(TRIM(COALESCE(s.opponent, ''))) = lkp.manager_norm
+              AND lkp.franchise_id IS DISTINCT FROM s.franchise_id
+              -- A name only fills a missing or stale opponent. It never
+              -- overrides a pairing already keyed to a team playing that week:
+              -- one owner's two teams share a name (dharma_initiative_ffl
+              -- Lail), so the label can point at the wrong team or itself.
+              AND (
+                  NULLIF(TRIM(COALESCE(CAST(s.opponent_franchise_id AS VARCHAR), '')), '') IS NULL
+                  OR s.opponent_franchise_id NOT IN (
+                      SELECT w.franchise_id FROM {schedule_table} w
+                      WHERE w.year = s.year AND w.week = s.week AND w.franchise_id IS NOT NULL
+                        AND {self._identity_scope_filter('w', season_years=season_years)}
+                  )
+              )
               AND {self._identity_scope_filter('s', season_years=season_years)}
         """
         return self._execute(sql, "resolve_managers: schedule opponent identity")

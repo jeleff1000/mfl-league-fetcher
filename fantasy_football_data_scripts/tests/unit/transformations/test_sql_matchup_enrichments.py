@@ -5296,3 +5296,36 @@ def test_weekly_seeds_put_sleeper_division_winners_first(tmp_path):
     assert build("sleeper_division_seeds", "sleeper") == {"brian": 1, "maurice": 2, "kevin": 3, "tyler": 4}
     # Untouched by the league-rule pass (the SQL pass owns record seeding).
     assert build("yahoo_overall_seeds", "yahoo") == {"brian": None, "maurice": None, "kevin": None, "tyler": None}
+
+
+def test_schedule_name_link_fills_missing_opponents_but_never_overrides_a_pairing(tmp_path):
+    """dharma_initiative_ffl 2026: Lail runs Vigilante Justice and BHPB.
+
+    The schedule built from matchup already pairs every played week by id. The
+    name pass after a provider restore used to re-link every row by opponent
+    label, sending Turk to the wrong Lail team and Vigilante Justice to itself.
+    """
+    conn = duckdb.connect(str(tmp_path / "dharma.duckdb"))
+    conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+    conn.execute("""CREATE TABLE public.schedule (db_name VARCHAR, year INTEGER, week INTEGER, manager VARCHAR,
+                    franchise_id VARCHAR, opponent VARCHAR, opponent_franchise_id VARCHAR)""")
+    rows = [
+        (1, "Turk", "turk", "Lail", "bhpb"), (1, "Lail - BHPB", "bhpb", "Turk", "turk"),
+        (3, "Lail", "vj", "Lail", "bhpb"), (3, "Lail - BHPB", "bhpb", "Jimmy", "vj"),
+        (13, "Turk", "turk", "Darryl", None), (13, "Darryl", "darryl", "Turk", None),
+    ]
+    for week, manager, fid, opponent, opp_fid in rows:
+        conn.execute("INSERT INTO public.schedule VALUES ('dharma', 2026, ?, ?, ?, ?, ?)",
+                     [week, manager, fid, opponent, opp_fid])
+    conn.execute("INSERT INTO public.schedule VALUES ('dharma', 2026, 1, 'Lail', 'vj', 'Bonnie', 'bonnie')")
+    conn.close()
+    runner = _MatchupRunner(db_name="dharma", data_dir=str(tmp_path))
+    try:
+        runner._link_schedule_opponent_identities()
+        got = dict(((w, f), o) for w, f, o in runner._get_connection().execute(
+            "SELECT week, franchise_id, opponent_franchise_id FROM public.schedule").fetchall())
+    finally:
+        if runner._conn is not None:
+            runner._conn.close()
+    assert got[(1, "turk")] == "bhpb" and got[(3, "vj")] == "bhpb" and got[(3, "bhpb")] == "vj"
+    assert got[(13, "turk")] == "darryl" and got[(13, "darryl")] == "turk"

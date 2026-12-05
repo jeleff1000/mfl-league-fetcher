@@ -1983,9 +1983,15 @@ def resolve_active_schedule_franchise_ids(
     missing_team = int(result["franchise_id"].isna().sum())
     missing_opponent = int((result["opponent_franchise_id"].isna() & ~unassigned).sum())
     if missing_team or missing_opponent:
+        unresolved = result["franchise_id"].isna() | (result["opponent_franchise_id"].isna() & ~unassigned)
+        columns = [c for c in ("week", "manager", "team_name", "team_key", "franchise_id", "opponent",
+                               "opponent_team_key", "opponent_franchise_id") if c in result.columns]
+        weeks = set(result.loc[unresolved, "week"]) if "week" in result.columns else set()
+        context = result.loc[result["week"].isin(weeks), columns] if weeks else result.loc[unresolved, columns]
         raise RefreshScopeError(
             "unresolved canonical schedule identities "
-            f"(teams={missing_team}, opponents={missing_opponent})"
+            f"(teams={missing_team}, opponents={missing_opponent}); unresolved weeks: "
+            + chr(10) + context.head(40).to_string(index=False)
         )
     return result
 

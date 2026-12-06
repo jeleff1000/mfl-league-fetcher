@@ -17,7 +17,12 @@ on:
         description: Epochs per seed
         required: false
         type: string
-        default: "8"
+        default: "4"
+      synth_epochs:
+        description: Synthetic warm-start epochs
+        required: false
+        type: string
+        default: "6"
 
 permissions:
   contents: read
@@ -67,7 +72,7 @@ jobs:
       - name: Train
         run: |
           python scripts/pfra/names_weak_train.py --bundle bundle/names_bundle.npz --seed ${{ matrix.seed }} \
-            --epochs ${{ inputs.epochs }} --threads "$(nproc)" --out out
+            --epochs ${{ inputs.epochs }} --synth-epochs ${{ inputs.synth_epochs }} --threads "$(nproc)" --out out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

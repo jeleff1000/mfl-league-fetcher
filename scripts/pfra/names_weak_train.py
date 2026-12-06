@@ -76,6 +76,7 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--synth-epochs", type=int, default=3)
+    ap.add_argument("--weak-lr", type=float, default=3e-4)
     a = ap.parse_args()
     torch.set_num_threads(a.threads); torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
@@ -99,13 +100,12 @@ def main() -> int:
         o = torch.tensor(owner)
         T = lp.shape[0]
         l = F.ctc_loss(lp[:, o, :], torch.cat(tg), torch.full((len(o),), T, dtype=torch.long), torch.tensor(tl),
-                       reduction="none", zero_infinity=True)
-        return o, -l
+                       reduction="none", zero_infinity=False)
+        # a candidate that cannot align (inf loss) is IMPOSSIBLE, not free: zero_infinity=True turned it into the
+        # best score and collapsed v2's weak phase to 0% (2026-12-06)
+        return o, torch.where(torch.isfinite(l), -l, torch.full_like(l, -1e4))
 
     net = NCRNN()
-    opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-4)
-    steps = a.epochs * ((len(tr) + a.bs - 1) // a.bs)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=steps, pct_start=0.1)
 
     def evaluate():
         net.eval(); ok = []
@@ -138,6 +138,11 @@ def main() -> int:
             hist.append({"phase": "synth", "epoch": e, "loss": round(L / ((len(idx) + 63) // 64), 3), "test_top1": evaluate(),
                          "sec": round(time.time() - t0)})
             print(hist[-1], flush=True)
+        torch.save(net.state_dict(), out / "model_synth.pt")
+    weak_lr = 2e-3 if not ("SX" in z.files and a.synth_epochs) else a.weak_lr   # warm-started: gentle fine-tune
+    opt = torch.optim.AdamW(net.parameters(), weak_lr / 2, weight_decay=1e-4)
+    steps = a.epochs * ((len(tr) + a.bs - 1) // a.bs)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, weak_lr, total_steps=steps, pct_start=0.1)
     for e in range(a.epochs):
         idx = rng.permutation(tr); L = 0.0; nb = 0
         for bi in range(0, len(idx), a.bs):

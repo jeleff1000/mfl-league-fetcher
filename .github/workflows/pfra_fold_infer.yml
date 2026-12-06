@@ -13,6 +13,11 @@ on:
         required: true
         type: string
         default: pfra-infer-bundle-v1
+      shards:
+        description: JSON list of shards to run
+        required: false
+        type: string
+        default: "[0,1,2,3,4,5,6,7,8,9]"
 
 permissions:
   contents: read
@@ -32,7 +37,7 @@ jobs:
       fail-fast: false
       max-parallel: 7
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: ${{ fromJSON(inputs.shards) }}
     steps:
       - name: Refuse during the Tuesday batch
         run: |
@@ -48,13 +53,12 @@ jobs:
           python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
           python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0
       - name: Download shard (read-only)
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          for i in 1 2 3 4 5 6; do  # release lookups intermittently 404 under concurrent jobs: retry with backoff
-            gh release download "${{ inputs.bundle_tag }}" --repo "${{ github.repository }}" --pattern 'cells_${{ matrix.shard }}.tar' --pattern 'fold_models.tar' --pattern 'games.json' --pattern 'infer_bundle.json' --dir bundle && break
-            [ $i = 6 ] && exit 1; sleep $((i * 20))
-          done
+          mkdir -p bundle  # public release assets by URL (gh release lookups 404'd intermittently under concurrent jobs)
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/cells_${{ matrix.shard }}.tar" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/cells_${{ matrix.shard }}.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/fold_models.tar" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/fold_models.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/games.json" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/games.json"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/infer_bundle.json" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/infer_bundle.json"
           python - <<'PY'
           import hashlib, json
           info = json.load(open("bundle/infer_bundle.json"))

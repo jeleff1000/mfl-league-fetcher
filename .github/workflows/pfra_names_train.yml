@@ -53,13 +53,10 @@ jobs:
           python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
           python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84
       - name: Download bundle (read-only)
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          for i in 1 2 3 4 5 6; do  # release lookups intermittently 404 under concurrent jobs: retry with backoff
-            gh release download "${{ inputs.bundle_tag }}" --repo "${{ github.repository }}" --pattern 'names_bundle.npz' --pattern 'names_bundle.json' --dir bundle && break
-            [ $i = 6 ] && exit 1; sleep $((i * 20))
-          done
+          mkdir -p bundle  # public release assets by URL (gh release lookups 404'd intermittently under concurrent jobs)
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/names_bundle.npz" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/names_bundle.npz"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/names_bundle.json" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/names_bundle.json"
           python - <<'EOF'
           import hashlib, json
           info = json.load(open("bundle/names_bundle.json"))

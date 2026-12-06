@@ -1,0 +1,385 @@
+"""PFRA handwritten NFL Final Individual Statistics form (grid editions a/b): the per-page worker (pfra_grid_pages.yml).
+
+One job = one shard of pages. Per page, everything that needs pixels:
+  1. render the single-page PDF at 300 dpi (rotation from the manifest), find the two panels, register each panel to
+     the reference form (x/y line-profile init + ECC affine), choose the print edition by line-mask correlation;
+  2. cut every number cell (48x160) and read it with the main digit model  -> pred/<key>.parquet + cells/<key>.npz;
+  3. two held-out reads: the partition-a and partition-b fold models that never trained on the page's game
+     (fold = sha256('<partition>|<game>') % 5)                              -> fold_reads/<key>.parquet;
+  4. cut every player-name cell (48x384)                                    -> names/<key>.parquet + names/<key>.npz;
+  5. score each inked name crop against every written form of both team-game rosters with each name model
+     (CTC log-likelihood, best form per player)                             -> name_scores/<tag>/<key>.parquet.
+Identity, checks and landing stay in the private repo (cheap, need v26). Code is a port of the private repo's
+scripts/pfra_extract/fis_grid (reg.py, dataset.py, spec.py, crnn.py, names_bulk.py, names_match.py); outputs keep
+those schemas so the private landing reads them unchanged.
+
+Inputs: --pages <shard>.tar (<occ16>pNNN.pdf + pages.json: key -> {rot, game, rosters: {team: [[nid, player], ..]}})
+        --models <dir> (crnn_ed0.pt, fold/<a0..b4>.pt, names/<tag>.pt, ref.png, tpl_rows_{a,b}.json, tpl_full_{a,b}.npy)
+    python scripts/pfra/grid_worker.py --pages shard_00.tar --models models --out out
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import re
+import tarfile
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# ---------------------------------------------------------------- rendering + registration (reg.py, cell_grid.py)
+DPI, DS = 300, 4
+ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def render(pdf: bytes, rot: int) -> np.ndarray:
+    import fitz
+    pg = fitz.open(stream=pdf, filetype="pdf")[0]
+    pix = pg.get_pixmap(matrix=fitz.Matrix(DPI / 72, DPI / 72), colorspace=fitz.csGRAY)
+    a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+    return cv2.rotate(a, ROT[rot]) if rot else a.copy()
+
+
+def binar(g):
+    return (cv2.adaptiveThreshold(g, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 12) | (g < 110)).astype(np.uint8)
+
+
+def panels(g):
+    H, W = g.shape
+    b = cv2.morphologyEx(binar(g), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1)))
+    h = cv2.morphologyEx(b, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (W // 10, 1)))
+    prof = h.sum(0).astype(float)
+    if prof.max() == 0:
+        return []
+    on = prof > 0.35 * prof.max()
+    runs, s = [], None
+    for x, f in enumerate(np.append(on, False)):
+        if f and s is None:
+            s = x
+        elif not f and s is not None:
+            runs.append((s, x - 1)); s = None
+    runs = sorted(sorted(runs, key=lambda r: r[0] - r[1])[:2])
+    if len(runs) < 2 or min(r[1] - r[0] for r in runs) < 0.3 * W:
+        return []
+    return runs
+
+
+def linemask(g):
+    b = binar(g)
+    h = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1))), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (121, 1)))
+    v = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45)))
+    return (h | v).astype(np.uint8)
+
+
+def small(m):
+    s = cv2.resize(m.astype(np.float32), None, fx=1 / DS, fy=1 / DS, interpolation=cv2.INTER_AREA)
+    return cv2.GaussianBlur(s, (0, 0), 1.5)
+
+
+def _best_profile(rp, pp, scales):
+    best = (scales[len(scales) // 2], 0.0, -9.0)
+    a = (rp - rp.mean()) / (rp.std() + 1e-9)
+    for s in scales:
+        n = max(8, int(round(len(pp) / s)))
+        b = cv2.resize(pp.reshape(-1, 1).astype(np.float32), (1, n), interpolation=cv2.INTER_AREA).ravel()
+        b = (b - b.mean()) / (b.std() + 1e-9)
+        c = np.correlate(np.pad(b, (len(a), len(a))), a, "valid") / len(a)
+        k = int(np.argmax(c))
+        if c[k] > best[2]:
+            best = (s, (k - len(a)) * s, c[k])
+    return best
+
+
+def align(ref_s, pan_s, s0):
+    sc = s0 * np.linspace(0.90, 1.10, 41)
+    sy, dy, _ = _best_profile(ref_s.sum(1), pan_s.sum(1), sc)
+    sx, dx, _ = _best_profile(ref_s.sum(0), pan_s.sum(0), sc)
+    M = np.array([[sx, 0, dx], [0, sy, dy]], np.float32)
+    try:
+        _, M = cv2.findTransformECC(cv2.GaussianBlur(ref_s, (0, 0), 3), cv2.GaussianBlur(pan_s, (0, 0), 3), M, cv2.MOTION_AFFINE,
+                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), None, 5)
+    except cv2.error:
+        pass
+    try:
+        cc, M = cv2.findTransformECC(ref_s, pan_s, M, cv2.MOTION_AFFINE, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-6), None, 5)
+    except cv2.error:
+        cc = -1
+    return M, cc
+
+
+def warp_full(img, M, shape):
+    Fm = M.copy().astype(np.float64); Fm[:, 2] *= DS
+    return cv2.warpAffine(img, Fm, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
+
+
+# ---------------------------------------------------------------- form spec (spec.py)
+SECS = {
+    "a": [("RUSHING", 279, 5), ("PASSING", 960, 7), ("PASS RECEIVING", 1306, 4), ("INTERCEPTIONS", 2122, 4),
+          ("PUNT RETURNS", 2812, 5), ("KICKOFF RETURNS", 3157, 4)],
+    "b": [("RUSHING", 278, 5), ("PASSING", 961, 7), ("PASS RECEIVING", 1307, 4), ("INTERCEPTIONS", 2055, 4),
+          ("PUNT RETURNS", 2812, 5), ("KICKOFF RETURNS", 3156, 4), ("FUMBLES", 3568, 8)],
+}
+BAND = (1290, 2560)
+
+
+def build_spec(rows, secs):
+    ys = [r[0] for r in rows]; spec = {}
+    for s, h, n in secs:
+        i = ys.index(h); j = i + 1; body = []
+        while j < len(rows) and rows[j][1] - rows[j][0] < 72:
+            body.append(j); j += 1
+        tot = body.pop()
+        clean = [rows[k][2] for k in body if len(rows[k][2]) == n + 2]
+        L = np.median(np.array(clean), 0)
+        spec[s] = dict(n=n, rows=[tuple(rows[k][:2]) for k in body], total=tuple(rows[tot][:2]), lines=[float(v) for v in L])
+    return spec
+
+
+class Form:
+    def __init__(self, md: Path):
+        self.ref = cv2.imread(str(md / "ref.png"), 0)
+        self.ref_s = small(linemask(self.ref)); self.w0 = self.ref.shape[1]
+        self.specs = {e: build_spec(json.load(open(md / f"tpl_rows_{e}.json")), SECS[e]) for e in SECS}
+        self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in SECS}
+
+    def edition(self, lm):
+        x = lm[BAND[0]:BAND[1]].astype(np.float32)
+        sc = {e: float(np.corrcoef(t[:, ::2].ravel(), x[:, ::2].ravel())[0, 1]) for e, t in self.tpl.items()}
+        return max(sc, key=sc.get), sc
+
+    def warped_panels(self, g):
+        P = panels(g); out = []
+        if len(P) != 2:
+            return out
+        for side, (a, b) in zip("VH", P):
+            a2 = max(0, a - 30); b2 = min(g.shape[1], b + 30); pimg = g[:, a2:b2]
+            M, cc = align(self.ref_s, small(linemask(pimg)), pimg.shape[1] / self.w0)
+            out.append((side, float(cc), warp_full(pimg, M, self.ref.shape)))
+        return out
+
+
+# ---------------------------------------------------------------- cells (dataset.py, names_bulk.py)
+CH, CW, PADX, INY = 48, 160, 8, 4
+NH, NW = 48, 384
+
+
+def norm_cell(c):
+    h, w = c.shape; s = CH / h; c = cv2.resize(c, (max(1, int(w * s)), CH), interpolation=cv2.INTER_AREA)
+    if c.shape[1] > CW:
+        c = cv2.resize(c, (CW, CH), interpolation=cv2.INTER_AREA)
+    out = np.full((CH, CW), 255, np.uint8); x = (CW - c.shape[1]) // 2; out[:, x:x + c.shape[1]] = c
+    return out
+
+
+def norm_name(c):
+    h, w = c.shape; s = NH / h; c = cv2.resize(c, (min(NW, max(1, int(w * s))), NH), interpolation=cv2.INTER_AREA)
+    out = np.full((NH, NW), 255, np.uint8); out[:, :c.shape[1]] = c
+    return out
+
+
+def number_cells(w, spec):
+    res = []
+    for s, v in spec.items():
+        L = v["lines"]
+        for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
+            for c in range(v["n"]):
+                x0, x1 = int(L[c + 1]), int(L[c + 2])
+                crop = w[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
+                inner = w[y0 + 10:y1 - 8, x0 + 8:x1 - 8]
+                res.append((s, k, c, norm_cell(crop), float((inner < 130).mean()) if inner.size else 0.0))
+    return res
+
+
+def name_cells(w, spec):
+    res = []
+    for s, v in spec.items():
+        L = v["lines"]
+        for k, (y0, y1) in enumerate(v["rows"]):
+            crop = w[y0 + 3:y1 - 2, int(L[0]) + 4:int(L[1]) + 4]
+            inner = w[y0 + 8:y1 - 6, int(L[0]) + 8:int(L[1]) - 4]
+            res.append((s, k, norm_name(crop), float((inner < 130).mean()) if inner.size else 0.0))
+    return res
+
+
+# ---------------------------------------------------------------- models (crnn.py, train_names.py NCRNN)
+VOC = "0123456789.-/"
+NV = "ABCDEFGHIJKLMNOPQRSTUVWXYZ .'-,"
+N2I = {c: i + 1 for i, c in enumerate(NV)}
+
+
+def _blk(i, o, p):
+    return [nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU()] + ([nn.MaxPool2d(p)] if p else [])
+
+
+class CRNN(nn.Module):
+    def __init__(s):
+        super().__init__()
+        s.cnn = nn.Sequential(*_blk(1, 32, 2), *_blk(32, 64, 2), *_blk(64, 128, (2, 1)), *_blk(128, 128, (2, 1)), *_blk(128, 128, (3, 1)))
+        s.rnn = nn.GRU(128, 96, bidirectional=True, batch_first=True)
+        s.fc = nn.Linear(192, len(VOC) + 1)
+
+    def forward(s, x):
+        o, _ = s.rnn(s.cnn(x).squeeze(2).permute(0, 2, 1)); return s.fc(o)
+
+
+class NCRNN(nn.Module):
+    def __init__(s):
+        super().__init__()
+        s.cnn = nn.Sequential(*_blk(1, 32, 2), *_blk(32, 64, 2), *_blk(64, 128, (2, 1)), *_blk(128, 128, (2, 1)), *_blk(128, 128, (3, 1)))
+        s.rnn = nn.GRU(128, 128, bidirectional=True, batch_first=True, num_layers=2)
+        s.fc = nn.Linear(256, len(NV) + 1)
+
+    def forward(s, x):
+        o, _ = s.rnn(s.cnn(x).squeeze(2).permute(0, 2, 1)); return s.fc(o)
+
+
+def to_tensor(imgs):
+    return torch.from_numpy(1 - np.stack(imgs).astype(np.float32) / 255.)[:, None]
+
+
+def decode(lp):
+    out = []
+    for seq in lp.argmax(-1).tolist():
+        s, p = [], 0
+        for k in seq:
+            if k != p and k:
+                s.append(VOC[k - 1])
+            p = k
+        out.append("".join(s))
+    return out
+
+
+def read(net, imgs, bs=512):
+    P, C = [], []
+    with torch.no_grad():
+        for i in range(0, len(imgs), bs):
+            lp = net(to_tensor(imgs[i:i + bs])).log_softmax(-1)
+            P += decode(lp); C += lp.exp().max(-1).values.min(1).values.tolist()
+    return P, C
+
+
+def fold_of(partition: str, game: str) -> int:
+    return int(hashlib.sha256(f"{partition}|{game}".encode()).hexdigest(), 16) % 5
+
+
+SUFFIX = {"JR", "SR", "II", "III", "IV", "V"}
+
+
+def forms(player: str) -> list[str]:
+    """Written forms of a roster name (names_match.forms: team-defense rows never; typed 'B. Griese' forms included)."""
+    toks = [t for t in re.findall(r"[A-Za-z'.-]+", str(player).upper()) if t.strip(".") not in SUFFIX]
+    if not toks or toks[-1] == "DST":
+        return []
+    last = toks[-1].replace(".", ""); out = {last}
+    if len(toks) > 1:
+        i = toks[0][0]; first = toks[0].replace(".", "")
+        out |= {f"{i} {last}", f"{i}. {last}", f"{i}.{last}", f"{first} {last}"}
+    return [s for s in out if s and all(c in NV for c in s)]
+
+
+def ctc_scores(lp, cands):
+    if not cands:
+        return np.array([])
+    T = lp.shape[0]
+    tg = [torch.tensor([N2I[c] for c in s]) for s in cands]
+    l = F.ctc_loss(lp[:, None, :].expand(T, len(cands), lp.shape[1]), torch.cat(tg), torch.full((len(cands),), T, dtype=torch.long),
+                   torch.tensor([len(t) for t in tg]), reduction="none", zero_infinity=False)
+    return torch.where(torch.isfinite(l), -l, torch.full_like(l, -1e4)).numpy()
+
+
+NAME_INK = 0.004
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
+    a = ap.parse_args()
+    torch.set_num_threads(a.threads)
+    md, out = Path(a.models), Path(a.out)
+    for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
+        (out / d).mkdir(parents=True, exist_ok=True)
+    form = Form(md)
+    main_net = CRNN(); main_net.load_state_dict(torch.load(md / "crnn_ed0.pt", map_location="cpu")); main_net.eval()
+    folds = {}
+    for p in sorted((md / "fold").glob("*.pt")):
+        n = CRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); folds[p.stem] = n
+    assert len(folds) == 10, sorted(folds)
+    names = {}
+    for p in sorted((md / "names").glob("*.pt")):
+        n = NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); names[p.stem] = n
+    for t in names:
+        (out / "name_scores" / t).mkdir(exist_ok=True)
+    tally, t0 = {}, time.time()
+    with tarfile.open(a.pages) as tf:
+        meta = json.load(tf.extractfile("pages.json"))
+        keys = sorted(meta)[: a.limit or None]
+        for n_, key in enumerate(keys, 1):
+            m = meta[key]
+            occ16, page = key[:16], int(key[17:])
+            try:
+                g = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
+                rows, imgs, nrows, nimgs = [], [], [], []
+                for side, cc, w in form.warped_panels(g):
+                    ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
+                    for s, k, c, img, ink in number_cells(w, spec):
+                        rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, ed_margin=abs(sc["a"] - sc["b"]),
+                                         sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)
+                    for s, k, img, ink in name_cells(w, spec):
+                        nrows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, sec=s, row=str(k), ink=ink)); nimgs.append(img)
+                if not rows:
+                    pd.DataFrame([dict(occ16=occ16, page=page, side="", cc=-9.0, sec="NOPANELS", row="", col=-1, ink=0.0, p="", pconf=0.0)]).to_parquet(out / "pred" / f"{key}.parquet")
+                    tally["nopanels"] = tally.get("nopanels", 0) + 1
+                    continue
+                d = pd.DataFrame(rows); d["p"], d["pconf"] = read(main_net, imgs)
+                d.to_parquet(out / "pred" / f"{key}.parquet")
+                np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
+                game = m.get("game") or f"page:{key}"
+                ma, mb = f"a{fold_of('a', game)}", f"b{fold_of('b', game)}"
+                pa, _ = read(folds[ma], imgs); pb, _ = read(folds[mb], imgs)
+                pd.DataFrame({"idx": np.arange(len(imgs)), "pa": pa, "pb": pb, "model_a": ma, "model_b": mb}).to_parquet(out / "fold_reads" / f"{key}.parquet", index=False)
+                nd = pd.DataFrame(nrows)
+                nd.to_parquet(out / "names" / f"{key}.parquet")
+                np.savez_compressed(out / "names" / f"{key}.npz", imgs=np.stack(nimgs))
+                ros = m.get("rosters") or {}
+                cand = {t: [(nid, pl, f) for nid, pl in rs for f in forms(pl)] for t, rs in ros.items()}
+                inked = [i for i, r in enumerate(nrows) if r["ink"] >= NAME_INK]
+                if inked and cand:
+                    X = [cv2.resize(nimgs[i], (192, 48), interpolation=cv2.INTER_AREA) for i in inked]
+                    for tag, net in names.items():
+                        with torch.no_grad():
+                            LP = torch.cat([net(to_tensor(X[i:i + 256])).log_softmax(-1) for i in range(0, len(X), 256)])
+                        recs = []
+                        for j, i in enumerate(inked):
+                            r = nrows[i]
+                            for team, cs in cand.items():
+                                if not cs:
+                                    continue
+                                s = ctc_scores(LP[j], [c[2] for c in cs]); best = {}
+                                for (nid, pl, f), v in zip(cs, s):
+                                    if nid not in best or v > best[nid][0]:
+                                        best[nid] = (float(v), pl, f)
+                                for nid, (v, pl, f) in best.items():
+                                    recs.append((occ16, page, r["side"], r["sec"], r["row"], r["ink"], m.get("game"), team, nid, pl, v, f))
+                        pd.DataFrame(recs, columns=["occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team",
+                                                    "NFL_player_id", "player", "ll", "form"]).to_parquet(out / "name_scores" / tag / f"{key}.parquet", index=False)
+                tally["ok"] = tally.get("ok", 0) + 1
+            except Exception as e:  # one bad page never sinks the shard; the private side sees it as missing
+                tally["error"] = tally.get("error", 0) + 1
+                print("ERROR", key, repr(e)[:200], flush=True)
+            if n_ % 10 == 0 or n_ == len(keys):
+                print(n_, len(keys), tally, f"{time.time() - t0:.0f}s", flush=True)
+    json.dump(dict(tally=tally, pages=len(keys), sec=round(time.time() - t0)), open(out / "report.json", "w"), indent=1)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

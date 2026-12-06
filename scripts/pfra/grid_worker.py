@@ -128,6 +128,27 @@ SECS = {
           ("PUNT RETURNS", 2812, 5), ("KICKOFF RETURNS", 3156, 4), ("FUMBLES", 3568, 8)],
 }
 BAND = (1290, 2560)
+# edition c = the 'Rev. 1988' form: own reference panel (ref_c.png), explicit section map (rows are uniform, headers
+# not taller), full PUNTING table. Mirrors the private spec.py C_MAP.
+C_MAP = {
+    "RUSHING": ([550, 609, 667, 725, 784, 841, 900, 958], 1016, [46, 550, 700, 849, 999, 1148, 1243]),
+    "PASSING": ([1149, 1207, 1265], 1323, [46, 417, 549, 698, 848, 997, 1064, 1146, 1241]),
+    "PASS RECEIVING": ([1439, 1497, 1556, 1613, 1672, 1730, 1789, 1847, 1904], 1963, [46, 697, 847, 997, 1146, 1240]),
+    "INTERCEPTIONS": ([2079, 2137, 2195, 2253, 2311], 2369, [46, 695, 845, 995, 1145, 1239]),
+    "PUNTING": ([2486, 2544], 2603, [46, 415, 540, 695, 844, 939, 1088, 1238]),
+    "PUNT RETURNS": ([2718, 2777, 2835], 2893, [46, 540, 694, 843, 988, 1137, 1238]),
+    "KICKOFF RETURNS": ([3009, 3068, 3126], 3184, [46, 693, 843, 988, 1137, 1237]),
+    "FUMBLES": ([3300, 3358, 3416, 3473, 3531], 3590, [46, 613, 693, 763, 842, 912, 988, 1062, 1137, 1236]),
+}
+CC_SKIP = 0.30   # a page whose best panel registers below this is not this form: no cells cut (saves the read)
+
+
+def build_map(rows, cmap):
+    nxt = {r[0]: r[1] for r in rows}
+
+    def span(y):
+        k = min(nxt, key=lambda a: abs(a - y)); assert abs(k - y) <= 6, (y, k); return (k, nxt[k])
+    return {s: dict(n=len(L) - 2, rows=[span(y) for y in body], total=span(t), lines=[float(v) for v in L]) for s, (body, t, L) in cmap.items()}
 
 
 def build_spec(rows, secs):
@@ -146,13 +167,17 @@ def build_spec(rows, secs):
 class Form:
     def __init__(self, md: Path):
         self.ref = cv2.imread(str(md / "ref.png"), 0)
-        self.ref_s = small(linemask(self.ref)); self.w0 = self.ref.shape[1]
+        self.refs = [(self.ref, small(linemask(self.ref)))]
         self.specs = {e: build_spec(json.load(open(md / f"tpl_rows_{e}.json")), SECS[e]) for e in SECS}
-        self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in SECS}
+        eds = list(SECS)
+        if (md / "ref_c.png").exists():
+            rc = cv2.imread(str(md / "ref_c.png"), 0); self.refs.append((rc, small(linemask(rc))))
+            self.specs["c"] = build_map(json.load(open(md / "tpl_rows_c.json")), C_MAP); eds.append("c")
+        self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in eds}
 
     def edition(self, lm):
         x = lm[BAND[0]:BAND[1]].astype(np.float32)
-        sc = {e: float(np.corrcoef(t[:, ::2].ravel(), x[:, ::2].ravel())[0, 1]) for e, t in self.tpl.items()}
+        sc = {e: float(np.corrcoef(t[:, ::2].ravel(), x[:, ::2].ravel())[0, 1]) for e, t in self.tpl.items() if t.shape == x.shape}
         return max(sc, key=sc.get), sc
 
     def warped_panels(self, g):
@@ -161,8 +186,12 @@ class Form:
             return out
         for side, (a, b) in zip("VH", P):
             a2 = max(0, a - 30); b2 = min(g.shape[1], b + 30); pimg = g[:, a2:b2]
-            M, cc = align(self.ref_s, small(linemask(pimg)), pimg.shape[1] / self.w0)
-            out.append((side, float(cc), warp_full(pimg, M, self.ref.shape)))
+            ps = small(linemask(pimg)); best = None
+            for R, RS in self.refs:   # each panel takes the reference it fits best (editions a/b vs c)
+                M, cc = align(RS, ps, pimg.shape[1] / R.shape[1])
+                if best is None or cc > best[1]:
+                    best = (M, cc, R.shape)
+            out.append((side, float(best[1]), warp_full(pimg, best[0], best[2])))
         return out
 
 
@@ -328,10 +357,17 @@ def main() -> int:
             try:
                 g = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
                 rows, imgs, nrows, nimgs = [], [], [], []
-                for side, cc, w in form.warped_panels(g):
+                wp = form.warped_panels(g)
+                if wp and max(cc for _, cc, _ in wp) < CC_SKIP:
+                    pd.DataFrame([dict(occ16=occ16, page=page, side="", cc=float(max(cc for _, cc, _ in wp)), sec="LOWCC", row="", col=-1,
+                                       ink=0.0, p="", pconf=0.0)]).to_parquet(out / "pred" / f"{key}.parquet")
+                    tally["lowcc"] = tally.get("lowcc", 0) + 1
+                    continue
+                for side, cc, w in wp:
                     ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
                     for s, k, c, img, ink in number_cells(w, spec):
-                        rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, ed_margin=abs(sc["a"] - sc["b"]),
+                        rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
+                                         ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,
                                          sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)
                     for s, k, img, ink in name_cells(w, spec):
                         nrows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, sec=s, row=str(k), ink=ink)); nimgs.append(img)

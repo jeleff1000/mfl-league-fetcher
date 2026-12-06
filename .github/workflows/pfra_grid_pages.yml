@@ -59,7 +59,7 @@ jobs:
           python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0 pymupdf==1.28.0
       - name: Download inputs (read-only)
         run: |
-          S=$(printf "shard_%02d.tar" ${{ matrix.shard }}); echo "SHARD=$S" >> "$GITHUB_ENV"
+          S=$(printf "shard_%02d.tar" ${{ matrix.shard }}); export SHARD="$S"; echo "SHARD=$S" >> "$GITHUB_ENV"
           base="https://github.com/${{ github.repository }}/releases/download"
           mkdir -p in models
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/models.tar "$base/${{ inputs.models_tag }}/models.tar"

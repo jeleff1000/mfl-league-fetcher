@@ -1,6 +1,8 @@
 """PFRA handwritten-form NAME reader trained without name labels (fleet job, pfra_names_train.yml).
 
-Each name crop's true text is one of its game's roster surnames (candidates in the bundle). Loss = -log sum over the
+Each name crop's true text is one of its game's roster players' written forms (candidates in the bundle).
+Phase 1 (bundle has SX/SY): supervised CTC on synthetic handwriting/typewriter renders of those forms - the warm
+start (marginal training from scratch stayed at chance, v1). Loss = -log sum over the
 candidates of P(candidate | crop) under CTC: the model learns letters because the candidate sets differ game to game.
 Crops that also carry a vision-read name (`test`) are scored, never trained toward: held-out roster top-1 each epoch.
 
@@ -73,6 +75,7 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=8); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--synth-epochs", type=int, default=3)
     a = ap.parse_args()
     torch.set_num_threads(a.threads); torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
@@ -118,6 +121,23 @@ def main() -> int:
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     hist = [{"epoch": -1, "test_top1": evaluate()}]; print(hist[-1], flush=True)
     t0 = time.time(); net.train()
+    # phase 1 (warm start): supervised CTC on synthetic handwriting/typewriter renders of the roster written forms
+    if "SX" in z.files and a.synth_epochs:
+        SX, SY = z["SX"], z["SY"]
+        ctc = nn.CTCLoss(zero_infinity=True)
+        o1 = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-4)
+        s1 = torch.optim.lr_scheduler.OneCycleLR(o1, 2e-3, total_steps=a.synth_epochs * ((len(SX) + 63) // 64), pct_start=0.1)
+        for e in range(a.synth_epochs):
+            idx = rng.permutation(len(SX)); L = 0.0
+            for bi in range(0, len(idx), 64):
+                b = idx[bi:bi + 64]
+                lp = net(to_tensor([augment(SX[k], rng) for k in b])).log_softmax(-1).permute(1, 0, 2)
+                tg = [tg_of(str(SY[k])) for k in b]
+                loss = ctc(lp, torch.cat(tg), torch.full((len(b),), lp.shape[0], dtype=torch.long), torch.tensor([len(t) for t in tg]))
+                o1.zero_grad(); loss.backward(); o1.step(); s1.step(); L += loss.item()
+            hist.append({"phase": "synth", "epoch": e, "loss": round(L / ((len(idx) + 63) // 64), 3), "test_top1": evaluate(),
+                         "sec": round(time.time() - t0)})
+            print(hist[-1], flush=True)
     for e in range(a.epochs):
         idx = rng.permutation(tr); L = 0.0; nb = 0
         for bi in range(0, len(idx), a.bs):

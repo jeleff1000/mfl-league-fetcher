@@ -57,7 +57,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "${{ inputs.bundle_tag }}" --repo "${{ github.repository }}" --pattern 'fold_bundle.npz' --pattern 'crnn_ed0.pt' --pattern 'fold_bundle.json' --dir bundle
+          for i in 1 2 3 4 5 6; do  # release lookups intermittently 404 under concurrent jobs: retry with backoff
+            gh release download "${{ inputs.bundle_tag }}" --repo "${{ github.repository }}" --pattern 'fold_bundle.npz' --pattern 'crnn_ed0.pt' --pattern 'fold_bundle.json' --dir bundle && break
+            [ $i = 6 ] && exit 1; sleep $((i * 20))
+          done
           python - <<'EOF'
           import hashlib, json
           info = json.load(open("bundle/fold_bundle.json"))

@@ -1,0 +1,76 @@
+name: PFRA name model training
+
+# Trains the handwritten-form NAME reader without name labels (roster-candidate CTC marginal likelihood), one job per
+# seed: independent seeds = independent name reads. CACHE RULE: never reads or writes the Actions cache (no
+# actions/cache, no setup-python cache, no `gh cache`). Input = public release asset; output = workflow artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_tag:
+        description: Release tag holding names_bundle.npz + names_bundle.json
+        required: true
+        type: string
+        default: pfra-names-bundle-v1
+      epochs:
+        description: Epochs per seed
+        required: false
+        type: string
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pfra-names-train-${{ inputs.bundle_tag }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        seed: [0, 1, 2]
+    steps:
+      - name: Refuse during the Tuesday batch
+        run: |
+          if [ "$(date -u +%u)" = "2" ]; then echo "PFRA jobs do not run on Tuesdays (fleet update batch)"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84
+      - name: Download bundle (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.bundle_tag }}" --repo "${{ github.repository }}" --pattern 'names_bundle.npz' --pattern 'names_bundle.json' --dir bundle
+          python - <<'EOF'
+          import hashlib, json
+          info = json.load(open("bundle/names_bundle.json"))
+          got = hashlib.sha256(open("bundle/names_bundle.npz", "rb").read()).hexdigest()
+          assert got == info["sha256"], (got, info["sha256"])
+          print("bundle verified", info)
+          EOF
+      - name: Train
+        run: |
+          python scripts/pfra/names_weak_train.py --bundle bundle/names_bundle.npz --seed ${{ matrix.seed }} \
+            --epochs ${{ inputs.epochs }} --threads "$(nproc)" --out out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-names-s${{ matrix.seed }}
+          path: out/
+          retention-days: 14

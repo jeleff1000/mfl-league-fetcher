@@ -39,6 +39,9 @@ jobs:
       matrix:
         partition: [a, b]
         fold: [0, 1, 2, 3, 4]
+        include:
+          - partition: all     # the main reader: every label, nothing held out
+            fold: 0
     steps:
       - name: Refuse during the Tuesday batch
         run: |

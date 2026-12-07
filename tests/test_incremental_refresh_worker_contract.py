@@ -233,11 +233,11 @@ def test_ui_lifecycle_wraps_existing_september_refresh(platform: str, filename: 
     assert f"--platform {platform}" in text
     if platform == "yahoo":
         assert "if: ${{ env.INPUT_CACHE_ONLY != 'true' }}" in text
-        assert "if: ${{ env.INPUT_CACHE_ONLY != 'true' && env.INPUT_EXECUTE == 'true' }}" in text
+        assert "if: ${{ env.INPUT_CACHE_ONLY != 'true' && env.INPUT_EXECUTE == 'true' && steps.refresh.outputs.superseded != 'true' }}" in text
         assert "if: ${{ (failure() || cancelled()) && env.INPUT_CACHE_ONLY != 'true'" in text
     else:
         assert "if: ${{ !inputs.cache_only }}" in text
-        assert "if: ${{ !inputs.cache_only && inputs.execute }}" in text
+        assert "if: ${{ !inputs.cache_only && inputs.execute && steps.refresh.outputs.superseded != 'true' }}" in text
         assert "if: ${{ (failure() || cancelled()) && !inputs.cache_only" in text
     assert "attempt_id:" in text
     assert "claim_version:" in text

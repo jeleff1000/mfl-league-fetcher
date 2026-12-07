@@ -1427,4 +1427,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from multi_league.core.league_update_status import run_refresh_main
+    raise SystemExit(run_refresh_main(main))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -140,6 +141,29 @@ def assert_league_update_entitled(reader: Any, *, database_name: str) -> None:
         raise PermissionError(f"League update is not entitled: {database_name}")
 
 
+class LeagueUpdateSuperseded(RuntimeError):
+    """A newer request took this league's update claim before this worker started.
+
+    Each UI "Update" click writes a new claim version. Workers queue behind the
+    league's concurrency group, so an older queued run can start after a newer
+    request replaced it. That run must do nothing - and it is not a failure:
+    the newer run owns and reports the update.
+    """
+
+
+def run_refresh_main(main: Any, argv: list[str] | None = None) -> int:
+    """Run a refresh worker main; a superseded claim exits cleanly as superseded."""
+    try:
+        return main(argv)
+    except LeagueUpdateSuperseded as exc:
+        print(f"::notice::Superseded by a newer update request; nothing was fetched or written ({exc}).")
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output:
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write("superseded=true\n")
+        return 0
+
+
 def start_league_update_execution(
     reader: Any,
     writer: Any,
@@ -177,7 +201,7 @@ def start_league_update_execution(
             workflow_run_id=workflow_run_id,
         )
         if not claimed:
-            raise RuntimeError("Worker no longer owns this league update claim")
+            raise LeagueUpdateSuperseded("Worker no longer owns this league update claim")
         return True
 
     assert_league_update_entitled(reader, database_name=database_name)

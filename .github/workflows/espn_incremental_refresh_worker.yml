@@ -200,7 +200,7 @@ jobs:
 
       - name: Classify Fly publication
         id: publication
-        if: ${{ !inputs.cache_only && inputs.execute }}
+        if: ${{ !inputs.cache_only && inputs.execute && steps.refresh.outputs.superseded != 'true' }}
         env:
           UI_DISPATCH_TOKEN: ${{ inputs.dispatch_token }}
         run: |

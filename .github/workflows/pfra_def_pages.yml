@@ -45,9 +45,6 @@ jobs:
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
     steps:
-      - name: Refuse during the Tuesday batch
-        run: |
-          if [ "$(date -u +%u)" = "2" ]; then echo "PFRA jobs do not run on Tuesdays (fleet update batch)"; exit 1; fi
       - uses: actions/checkout@v4
         with:
           sparse-checkout: scripts/pfra

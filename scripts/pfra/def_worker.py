@@ -118,15 +118,31 @@ def lines_at(mask_1d, min_gap=12):
     return [int(np.mean(g)) for g in out]
 
 
-def grid(img):
-    """-> (vertical rules x, horizontal rules y). Scans are skewed and rules broken: short kernels, relative thresholds"""
-    bw = (img < 160).astype(np.uint8)
+def grid(img, ink=160, rel=0.35):
+    """-> (vertical rules x, horizontal rules y). Scans are skewed and rules broken: short kernels, relative thresholds.
+    Solid scanner borders (dark runs from a page edge, + 25 px) are not rules and must not set the max."""
+    bw = (img < ink).astype(np.uint8)
     vert = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((120, 1), np.uint8))
     hor = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((1, 120), np.uint8))
     vp, hp = vert.mean(0), hor.mean(1)
-    xs = lines_at(vp > 0.35 * vp.max()) if vp.max() > 0 else []
-    ys = lines_at(hp > 0.35 * hp.max()) if hp.max() > 0 else []
+    for prof, dark in ((vp, bw.mean(0)), (hp, bw.mean(1))):
+        n = len(dark)
+        a = 0
+        while a < n and dark[a] >= 0.5:
+            a += 1
+        b = n
+        while b > 0 and dark[b - 1] >= 0.5:
+            b -= 1
+        if a:
+            prof[:min(n, a + 25)] = 0
+        if b < n:
+            prof[max(0, b - 25):] = 0
+    xs = lines_at(vp > rel * vp.max()) if vp.max() > 0 else []
+    ys = lines_at(hp > rel * hp.max()) if hp.max() > 0 else []
     return xs, ys
+
+
+GRID_TRIES = ((160, 0.35), (200, 0.15), (220, 0.10))   # faint / gray-ruled scans: lighter ink, lower relative cut
 
 
 def clean(img):
@@ -192,6 +208,20 @@ def lone_stroke(c):
     return 0.4 * H <= h <= 0.97 * H and w <= 16 and 0.2 * W <= cx <= 0.8 * W and not (y <= 1 and y + h >= H - 1)
 
 
+def lone_dash(c):
+    """the scorer's 'none' mark: ONE flat horizontal stroke (the form's written zero; votes '-' keep it traceable).
+    A rule remnant hugs the top/bottom border or spans the whole crop width - not a dash."""
+    ink = (c < 140).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, 8)
+    comps = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] > 15]
+    if len(comps) != 1:
+        return False
+    x, y, w, h, area = st[comps[0]]
+    H, W = c.shape
+    return (w >= 0.18 * W and h <= max(14, 0.28 * H) and w >= 2.5 * h and y > 1 and y + h < H - 1
+            and not (x <= 1 and x + w >= W - 1))
+
+
 def has_ink(c):
     return c.size > 0 and int((c < 130).sum()) >= 25
 
@@ -251,6 +281,8 @@ def vote(net, crops):
     for k, c in crops.items():
         if lone_stroke(c):
             votes[k] = ["1", "1", "1"]
+        elif k[1] >= 0 and lone_dash(c):
+            votes[k] = ["-", "-", "-"]
         else:
             rest[k] = c
     for vp in VPADS:
@@ -280,8 +312,11 @@ def read_page(img, net, names=None):
     if img.shape[1] != W0:
         img = cv2.resize(img, (W0, int(round(img.shape[0] * W0 / img.shape[1]))), interpolation=cv2.INTER_AREA)
     H, W = img.shape
-    xs, ys = grid(img)
-    pn = panels(xs, W)
+    for ink, rel in GRID_TRIES:
+        xs, ys = grid(img, ink, rel)
+        pn = panels(xs, W)
+        if pn:
+            break
     if not pn:
         return "NO_PANELS", []
     ve_v, ve_h, g = pn
@@ -314,7 +349,8 @@ def read_page(img, net, names=None):
                     out.append(dict(side=side, row=r, col="JERSEY", votes="", literal=None))
         for (r, c), ls in vote(net, {**crops, **jcrops}).items():
             col = "JERSEY" if c < 0 else COLS[c]
-            out.append(dict(side=side, row=r, col=col, votes="|".join(ls), literal=agreed(ls, r"\d{1,2}" if c < 0 else r"\d{1,3}")))
+            lit = "0" if c >= 0 and ls == ["-", "-", "-"] else agreed(ls, r"\d{1,2}" if c < 0 else r"\d{1,3}")
+            out.append(dict(side=side, row=r, col=col, votes="|".join(ls), literal=lit))
         for k in crops:                       # inked cells the CRNN could not frame still count (as unread)
             if not any(o["side"] == side and o["row"] == k[0] and o["col"] == COLS[k[1]] for o in out):
                 out.append(dict(side=side, row=k[0], col=COLS[k[1]], votes="", literal=None))

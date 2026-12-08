@@ -222,6 +222,31 @@ def lone_dash(c):
             and not (x <= 1 and x + w >= W - 1))
 
 
+def strip_rules(c):
+    """whiten printed-rule remnants the page-level clean() missed (gray / pencil-textured rules, skew): a component
+    spanning >= 85% of the cell height, <= 14 px wide, centred in the outer 12% of the width - or spanning >= 85% of
+    the width, <= 10 px high, in the outer 15% of the height. Without this a blank box reads as an inked, unreadable
+    cell (blank != zero) and a '1' beside a remnant is two strokes."""
+    if c.size == 0:
+        return c
+    H, W = c.shape
+    out = c.copy()
+    light = c < 200                                   # textured gray rules fragment: whiten mostly-dark edge lines
+    for x in [x for x in range(W) if (x < 0.12 * W or x >= 0.88 * W) and light[:, x].mean() >= 0.5]:
+        out[:, max(0, x - 2):x + 3] = 255
+    for y in [y for y in range(H) if (y < 0.15 * H or y >= 0.85 * H) and light[y, :].mean() >= 0.5]:
+        out[max(0, y - 2):y + 3, :] = 255
+    ink = (out < 160).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, 8)
+    for i in range(1, n):
+        x, y, w, h, _a = st[i]
+        cx, cy = x + w / 2, y + h / 2
+        if (h >= 0.85 * H and w <= 14 and (cx < 0.12 * W or cx > 0.88 * W)) or \
+           (w >= 0.85 * W and h <= 10 and (cy < 0.15 * H or cy > 0.85 * H)):
+            out[lab == i] = 255
+    return out
+
+
 def has_ink(c):
     return c.size > 0 and int((c < 130).sum()) >= 25
 
@@ -334,7 +359,7 @@ def read_page(img, net, names=None):
         for r, (y0, y1) in enumerate(body):
             inked = False
             for c in range(ncols):
-                cc = cimg[y0 + 6:y1 - 5, edges[c] + 6:edges[c + 1] - 5]
+                cc = strip_rules(cimg[y0 + 6:y1 - 5, edges[c] + 6:edges[c + 1] - 5])
                 if has_ink(cc):
                     crops[(r, c)] = cc; inked = True
             if inked:

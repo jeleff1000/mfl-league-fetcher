@@ -309,6 +309,77 @@ def derive_yahoo_active_franchise_merges(
     return merges
 
 
+def derive_yahoo_in_season_owner_merges(
+    active_matchup: pd.DataFrame,
+    *,
+    manager_name_overrides: Mapping[object, object] | None = None,
+    existing_merges: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep one franchise when a hidden Yahoo owner's synthetic id changes mid-season.
+
+    A hidden-owner id is derived from the owner's profile photo, else their
+    nickname (``yahoo_identity``). An owner who adds or changes a photo during
+    the season gets a new id on every row fetched afterwards, while the weeks
+    already published keep the old one (every_inch_matters_a2ab 2026: team t.9
+    "Ryan" was ``yh-nick-ryan`` through week 12, ``yh-img-pa-...`` from week 12's
+    re-fetch on). One team slot then carries two franchises and the schedule
+    cannot be bound.
+
+    Same season + same team key + same manager name + one clean switch (every
+    old-id week precedes every new-id week) + neither id on any other team is
+    one person. The established id stays canonical, as a saved merge, exactly
+    like an owner merge made in Settings. Anything else is left alone.
+    """
+    merges = [dict(merge) for merge in (existing_merges or [])]
+    required = {"team_key", "franchise_id", "week", "manager"}
+    if active_matchup is None or active_matchup.empty or not required.issubset(active_matchup.columns):
+        return merges
+    rows = pd.DataFrame({
+        "team_key": active_matchup["team_key"].map(_identity_text),
+        "fid": active_matchup["franchise_id"].map(_identity_text),
+        "week": pd.to_numeric(active_matchup["week"], errors="coerce"),
+        "manager": active_matchup["manager"].map(
+            lambda value: _canonical_manager_name(value, manager_name_overrides)
+        ),
+    }).dropna(subset=["week"])
+    rows = rows.loc[(rows["team_key"] != "") & (rows["fid"] != "")]
+    if rows.empty:
+        return merges
+    # Enrichment suffixes a published franchise with its team index
+    # (yh-nick-matt -> yh-nick-matt_2); that is the same owner id, not a change.
+    rows["owner"] = rows["fid"].str.replace(r"_[0-9]+$", "", regex=True)
+    teams_by_owner = rows.groupby("owner")["team_key"].nunique()
+    existing_members = {
+        str(member).strip()
+        for merge in merges
+        if isinstance(merge, dict)
+        for member in (merge.get("owner_ids") or merge.get("franchise_ids") or [])
+        if str(member).strip()
+    }
+    generated: list[dict[str, Any]] = []
+    for _team_key, team in rows.groupby("team_key", sort=True):
+        fids = sorted(set(team["fid"]))
+        names = set(team["manager"])
+        if len(fids) != 2 or len(names) != 1 or "" in names:
+            continue
+        if not all(fid.lower().startswith("yh-") for fid in fids):
+            continue
+        owners = {fid: re.sub(r"_[0-9]+$", "", fid) for fid in fids}
+        if len(set(owners.values())) != 2:
+            continue
+        if any(int(teams_by_owner.get(owners[fid], 0)) != 1 or fid in existing_members for fid in fids):
+            continue
+        first_week = team.groupby("fid")["week"].min()
+        last_week = team.groupby("fid")["week"].max()
+        established, new = sorted(fids, key=lambda fid: first_week[fid])
+        if last_week[established] >= first_week[new]:
+            continue
+        generated.append({"display_name": next(iter(names)), "owner_ids": [established, new]})
+        existing_members.update(fids)
+    merges.extend(sorted(generated, key=lambda merge: str(merge["display_name"]).casefold()))
+    return merges
+
+
 def yahoo_active_identity_repair_count(
     reader: Any,
     *,
@@ -2809,6 +2880,11 @@ def main(argv: list[str] | None = None) -> int:
                     manager_name_overrides=getattr(ctx, "manager_name_overrides", None),
                     existing_merges=prior_franchise_merges,
                     active_year=active_year,
+                )
+                ctx.franchise_merges = derive_yahoo_in_season_owner_merges(
+                    local_db.read_table("matchup", year=active_year),
+                    manager_name_overrides=getattr(ctx, "manager_name_overrides", None),
+                    existing_merges=ctx.franchise_merges,
                 )
                 receipt["active_franchise_identity_merges"] = (
                     len(ctx.franchise_merges) - len(prior_franchise_merges)

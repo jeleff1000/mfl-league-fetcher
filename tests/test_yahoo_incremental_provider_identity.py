@@ -2,6 +2,7 @@ import pandas as pd
 
 from scripts.refresh_yahoo_active_season import (
     derive_yahoo_active_franchise_merges,
+    derive_yahoo_in_season_owner_merges,
     normalize_yahoo_roster_provider_identity,
     yahoo_active_identity_repair_count,
     yahoo_identity_repair_week,
@@ -220,3 +221,69 @@ def test_active_identity_reconciliation_never_merges_one_owners_shared_synthetic
     overrides = {"Pat - Dumpster Fire": "Pat - Dumpster Fire", "Pat - Oops All Saints": "Pat - Oops All Saints"}
 
     assert derive_yahoo_active_franchise_merges(active, historical, manager_name_overrides=overrides) == []
+
+
+IMG = "yh-img-pa-1cb54222-f6b44102"
+
+
+def _season(rows):
+    return pd.DataFrame(rows, columns=["team_key", "franchise_id", "week", "manager"])
+
+
+def _published_then_photo(switch_week=12):
+    rows = []
+    for week in range(1, 14):
+        rows.append(("t.9", "yh-nick-ryan" if week < switch_week else IMG, week, "Ryan"))
+        rows.append(("t.8", "yh-nick-matt_2" if week < switch_week else "yh-nick-matt", week, "Matt"))
+        rows.append(("t.6", "yh-nick-derek", week, "Derek"))
+    return _season(rows)
+
+
+def test_owner_who_adds_a_photo_mid_season_keeps_the_established_franchise() -> None:
+    # every_inch_matters_a2ab 2026: published weeks say yh-nick-ryan, re-fetched
+    # weeks say the photo id; the schedule could not bind team t.9.
+    merges = derive_yahoo_in_season_owner_merges(_published_then_photo())
+
+    assert merges == [{"display_name": "Ryan", "owner_ids": ["yh-nick-ryan", IMG]}]
+
+
+def test_team_index_suffix_is_not_an_identity_change() -> None:
+    frame = _published_then_photo()
+    frame = frame.loc[frame["team_key"].ne("t.9")]
+
+    assert derive_yahoo_in_season_owner_merges(frame) == []
+
+
+def test_name_change_on_the_slot_is_left_alone() -> None:
+    frame = _published_then_photo()
+    frame.loc[frame["franchise_id"].eq(IMG), "manager"] = "Someone Else"
+
+    assert derive_yahoo_in_season_owner_merges(frame) == []
+
+
+def test_ids_that_alternate_are_not_one_clean_switch() -> None:
+    frame = _published_then_photo()
+    frame.loc[(frame["team_key"] == "t.9") & (frame["week"] == 13), "franchise_id"] = "yh-nick-ryan"
+
+    assert derive_yahoo_in_season_owner_merges(frame) == []
+
+
+def test_id_held_by_another_team_is_never_merged() -> None:
+    frame = pd.concat([
+        _published_then_photo(),
+        _season([("t.4", IMG, week, "Ryan") for week in range(1, 14)]),
+    ])
+
+    assert derive_yahoo_in_season_owner_merges(frame) == []
+
+
+def test_real_provider_guids_are_never_merged() -> None:
+    frame = _season([("t.1", "REALGUIDA" if week < 5 else "REALGUIDB", week, "Pat") for week in range(1, 9)])
+
+    assert derive_yahoo_in_season_owner_merges(frame) == []
+
+
+def test_existing_saved_merge_is_kept_and_not_duplicated() -> None:
+    existing = [{"display_name": "Ryan", "owner_ids": ["yh-nick-ryan", IMG]}]
+
+    assert derive_yahoo_in_season_owner_merges(_published_then_photo(), existing_merges=existing) == existing

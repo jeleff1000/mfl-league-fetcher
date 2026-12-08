@@ -119,6 +119,10 @@ jobs:
           python-version: '3.11'
 
       - name: Setup cached uv
+        # A setup-uv failure (GitHub API rate limit resolving the uv release,
+        # guys_that_go_for_2_s 12-08) must not fail the refresh: the install
+        # step falls back to pip.
+        continue-on-error: true
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -129,9 +133,14 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install --system --quiet --offline -r requirements-weekly-update-espn.txt || \
-            timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-espn.txt || \
-            timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-espn.txt
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --system --quiet --offline -r requirements-weekly-update-espn.txt || \
+              timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-espn.txt || \
+              timeout --signal=KILL 45s uv pip install --system --quiet -r requirements-weekly-update-espn.txt
+          else
+            echo "::warning::uv unavailable; installing with pip"
+            timeout --signal=KILL 90s python -m pip install --quiet --disable-pip-version-check -r requirements-weekly-update-espn.txt
+          fi
 
       - name: Validate cache-only recovery request
         if: inputs.cache_only
@@ -300,6 +309,9 @@ jobs:
           WORKFLOW_WAS_CANCELLED: ${{ job.status == 'cancelled' && '1' || '0' }}
         run: |
           set -euo pipefail
+          # The failure record must land even when dependency setup failed.
+          python -c 'import requests' 2>/dev/null || \
+            timeout --signal=KILL 30s python -m pip install --quiet --disable-pip-version-check requests
           classifier_args=(--receipt espn_active_season_refresh.json --failure-status)
           if [ "${WORKFLOW_WAS_CANCELLED}" = "1" ]; then classifier_args+=(--cancelled); fi
           recovery_status=$(python scripts/league_update_workflow_receipt.py "${classifier_args[@]}")

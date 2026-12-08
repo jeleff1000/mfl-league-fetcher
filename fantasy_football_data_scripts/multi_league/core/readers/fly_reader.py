@@ -103,7 +103,10 @@ class FlyReader:
             body = json.loads(resp.text)
         except (TypeError, ValueError):
             return False
-        return isinstance(body, dict) and body.get("reason") == "checkpointing"
+        # "draining": the server holds reads while it applies a write (another
+        # league's merge / swap) - the same short handoff as a checkpoint
+        # (the_circus_is_back_in_town quick import 12-08 gave up in 3.5s).
+        return isinstance(body, dict) and body.get("reason") in {"checkpointing", "draining"}
 
     @staticmethod
     def _sql_preview(sql: str) -> str:
@@ -232,7 +235,7 @@ class FlyReader:
         if self._is_checkpoint_response(resp):
             try:
                 print("[fly-read-retry] " + json.dumps({
-                    "reason": "checkpointing", "database": database,
+                    "reason": json.loads(resp.text).get("reason"), "database": database,
                     "after_attempt": attempt + 1, "wait_seconds": delay,
                 }), flush=True)
             except (OSError, ValueError, TypeError):

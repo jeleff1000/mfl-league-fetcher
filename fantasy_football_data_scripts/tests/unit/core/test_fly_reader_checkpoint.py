@@ -106,8 +106,9 @@ def test_invalid_checkpoint_retry_header_cannot_break_wait(clock, monkeypatch, r
     assert clock["sleeps"] == [5]
 
 
+@pytest.mark.parametrize("reason", ["checkpointing", "draining"])
 @pytest.mark.parametrize("method", ["query_df", "query_df_parquet"])
-def test_import_read_waits_out_a_long_checkpoint(clock, monkeypatch, method):
+def test_import_read_waits_out_a_long_checkpoint(clock, monkeypatch, method, reason):
     """Regression: south_fl_finaddicts quick import (run 45416382748) failed after
     3 attempts / 10s while a Fly checkpoint ran longer. Imports have no refresh
     deadline, so a checkpoint must not spend the caller's 3-attempt budget."""
@@ -118,7 +119,7 @@ def test_import_read_waits_out_a_long_checkpoint(clock, monkeypatch, method):
     def post(_url, **kwargs):
         clock["calls"].append(kwargs)
         if clock["now"] < 1040:
-            return busy_response()
+            return busy_response(reason=reason)
         response = requests.Response()
         response.status_code = 200
         response._content = payload.getvalue() if method.endswith("parquet") else frame.to_json(orient="records").encode()
@@ -130,11 +131,12 @@ def test_import_read_waits_out_a_long_checkpoint(clock, monkeypatch, method):
     assert clock["now"] >= 1040
 
 
+@pytest.mark.parametrize("reason", ["checkpointing", "draining"])
 @pytest.mark.parametrize("method", ["query_df", "query_df_parquet"])
-def test_import_read_checkpoint_patience_is_bounded(clock, monkeypatch, method):
+def test_import_read_checkpoint_patience_is_bounded(clock, monkeypatch, method, reason):
     def post(_url, **kwargs):
         clock["calls"].append(kwargs)
-        return busy_response()
+        return busy_response(reason=reason)
 
     monkeypatch.setattr("multi_league.core.readers.fly_reader.requests.post", post)
     with pytest.raises(FlyReaderError):

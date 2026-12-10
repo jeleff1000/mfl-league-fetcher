@@ -6,9 +6,13 @@ Purpose: ONE adopt-or-drop measurement. Tesseract is the only engine behind ~107
 22% of typed columns miss their printed total; 71k play-by-play pages: 49% of play lines unparsed). An independent engine
 is either a better primary read or a genuinely independent second read - or it is dropped.
 
+Two passes per page, like the Tesseract sweep's A / B (a value counts only where two reads print the same literal):
+  D  the page as scanned
+  E  the page lightly blurred then eroded (an independent second read of the same glyphs by the same engine: the pilot
+     showed D parses many cells Tesseract never read, so those cells need their own second read)
 Output, same schema as the words sweep so the same fold and the same parsers consume it:
-    <out>/words.parquet  key, pass ('D'), block, par, line, word, x0, y0, x1, y1, text, conf   (pixel coords at 300 dpi)
-    <out>/pages.parquet  key, w, h, n_words_a, n_words_b, sec, error      (n_words_a = pass D words, n_words_b = 0)
+    <out>/words.parquet  key, pass ('D' | 'E'), block, par, line, word, x0, y0, x1, y1, text, conf   (pixel coords at 300 dpi)
+    <out>/pages.parquet  key, w, h, n_words_a, n_words_b, sec, error      (n_words_a = pass D words, n_words_b = pass E words)
 The engine returns text SEGMENTS (a run of characters between wide gaps); a segment holding several tokens is split on
 whitespace and each token gets its share of the segment's width by character position (typed sheets are close to
 monospaced). `line` = segment number on the page, `word` = token number inside the segment.
@@ -68,7 +72,12 @@ def split_tokens(box, text: str, score: float) -> list[tuple]:
     return out
 
 
-def words(img: np.ndarray, key: str) -> list[tuple]:
+def variant_b(img: np.ndarray) -> np.ndarray:
+    b = cv2.GaussianBlur(img, (3, 3), 0)
+    return cv2.erode(b, np.ones((2, 2), np.uint8))
+
+
+def words(img: np.ndarray, key: str, tag: str = "D") -> list[tuple]:
     eng = engine()
     bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     try:
@@ -81,7 +90,7 @@ def words(img: np.ndarray, key: str) -> list[tuple]:
     for li, seg in enumerate(segs):
         box, text, score = seg[0], seg[1], seg[2]
         for wi, (x0, y0, x1, y1, tok, conf) in enumerate(split_tokens(box, text, score)):
-            rows.append((key, "D", 0, 0, li, wi, x0, y0, x1, y1, tok, conf))
+            rows.append((key, tag, 0, 0, li, wi, x0, y0, x1, y1, tok, conf))
     return rows
 
 
@@ -90,8 +99,8 @@ def _one(job):
     t = time.time()
     try:
         g = render(pdf, rot)
-        w = words(g, k)
-        return k, w, dict(key=k, w=g.shape[1], h=g.shape[0], n_words_a=len(w), n_words_b=0, sec=round(time.time() - t, 1), error="")
+        w = words(g, k, "D"); w2 = words(variant_b(g), k, "E")
+        return k, w + w2, dict(key=k, w=g.shape[1], h=g.shape[0], n_words_a=len(w), n_words_b=len(w2), sec=round(time.time() - t, 1), error="")
     except Exception as e:  # noqa: BLE001 - one bad page never sinks the shard
         return k, [], dict(key=k, w=0, h=0, n_words_a=0, n_words_b=0, sec=round(time.time() - t, 1), error=repr(e)[:200])
 

@@ -1,0 +1,82 @@
+name: PFRA second OCR engine pilot
+
+# ONE adopt-or-drop pilot: the same public page shards as the words sweep, read by a DIFFERENT OCR engine (RapidOCR =
+# PP-OCR detection + recognition on onnxruntime; its models ship inside the pip wheel, nothing else is downloaded).
+# Output = the words schema with pass 'D', folded by the same tracker as the words sweep.
+# CACHE RULE: never reads or writes the Actions cache (no cache step, no setup-python cache option, no cache CLI).
+# Inputs = public release assets (sha256-verified); outputs = workflow artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pages_tag:
+        description: Release tag holding shard_NNN.tar + bundle.json
+        required: true
+        type: string
+      shards:
+        description: JSON list of shard numbers (at most 256 per dispatch)
+        required: false
+        type: string
+        default: "[0]"
+      limit:
+        description: Pages per shard (0 = all); a small number is a smoke run
+        required: false
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pfra-ocr2-${{ inputs.pages_tag }}-${{ inputs.limit }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  OMP_NUM_THREADS: "2"
+
+jobs:
+  ocr2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the engine and dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libglib2.0-0 > /dev/null
+          python -m pip install --no-cache-dir "rapidocr-onnxruntime>=1.3.24,<1.5" numpy==2.1.3 pandas==2.2.3 pyarrow==18.1.0 pymupdf==1.28.0
+          python -m pip list 2>/dev/null | grep -i -E "rapidocr|onnxruntime|opencv|numpy"
+      - name: Download shard (read-only)
+        run: |
+          S=$(printf "shard_%03d.tar" ${{ matrix.shard }}); export SHARD="$S"; echo "SHARD=$S" >> "$GITHUB_ENV"
+          base="https://github.com/${{ github.repository }}/releases/download/${{ inputs.pages_tag }}"
+          mkdir -p in
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$S" "$base/$S"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/bundle.json "$base/bundle.json"
+          python - <<'EOF'
+          import hashlib, json, os
+          s = os.environ["SHARD"]
+          got = hashlib.sha256(open(f"in/{s}", "rb").read()).hexdigest()
+          assert got == json.load(open("in/bundle.json"))["shards"][s]["sha256"], f"{s} sha256"
+          print("shard verified", s)
+          EOF
+      - name: Read words (engine D)
+        run: |
+          python scripts/pfra/ocr2_worker.py --pages "in/$SHARD" --out out --workers 2 --limit "${{ inputs.limit }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-ocr2-${{ inputs.pages_tag }}-s${{ matrix.shard }}
+          path: out/
+          retention-days: 14

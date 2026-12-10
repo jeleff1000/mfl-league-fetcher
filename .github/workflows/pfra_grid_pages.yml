@@ -27,8 +27,10 @@ on:
 permissions:
   contents: read
 
+# one run per BATCH of shards (not per tag): batches of one tag run side by side, so the dispatcher can keep all
+# 10 slots busy; the same batch dispatched twice still queues behind itself. The dispatcher sends <= 10 shards a run.
 concurrency:
-  group: pfra-grid-pages-${{ inputs.pages_tag }}
+  group: pfra-grid-pages-${{ inputs.pages_tag }}-${{ inputs.shards }}
   cancel-in-progress: false
 
 env:

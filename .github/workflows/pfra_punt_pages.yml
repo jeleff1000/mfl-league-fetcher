@@ -1,0 +1,90 @@
+name: PFRA punting block pages (per-page worker)
+
+# The per-page worker for the PUNTING block of the 1968-87 handwritten NFL Final Individual Statistics form, on pages
+# the grid reader already read: register the page (grid_worker.py), read the block (punt_block.py = a verbatim copy of
+# the private repo's fis_grid/punt_block.py, which punt_read.py runs locally). The append to each page's pred / cell
+# file and the done list are the private fold (fis_grid/punt_fleet.py ingest). One job per page shard.
+# CACHE RULE: never reads or writes the Actions cache (no actions/cache, no setup-python cache, no `gh cache`).
+# Inputs = public release assets (pages shard tars + the grid models tar, sha256-verified); outputs = workflow artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pages_tag:
+        description: Release tag holding shard_NN.tar + bundle.json
+        required: true
+        type: string
+      models_tag:
+        description: Release tag holding models.tar + models.json (the grid models; the digit model + form references)
+        required: true
+        type: string
+        default: pfra-grid-models-v2
+      shards:
+        description: JSON list of shard numbers
+        required: false
+        type: string
+        default: "[0]"
+
+permissions:
+  contents: read
+
+# one run per BATCH of shards (not per tag): batches of one tag run side by side, so the dispatcher can keep all
+# 10 slots busy; the same batch dispatched twice still queues behind itself. The dispatcher sends <= 10 shards a run.
+concurrency:
+  group: pfra-punt-pages-${{ inputs.pages_tag }}-${{ inputs.shards }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0 pymupdf==1.28.0
+      - name: Download inputs (read-only)
+        run: |
+          S=$(printf "shard_%02d.tar" ${{ matrix.shard }}); export SHARD="$S"; echo "SHARD=$S" >> "$GITHUB_ENV"
+          base="https://github.com/${{ github.repository }}/releases/download"
+          mkdir -p in models
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/models.tar "$base/${{ inputs.models_tag }}/models.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/models.json "$base/${{ inputs.models_tag }}/models.json"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$S" "$base/${{ inputs.pages_tag }}/$S"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/bundle.json "$base/${{ inputs.pages_tag }}/bundle.json"
+          python - <<'EOF'
+          import hashlib, json, os
+          s = os.environ["SHARD"]
+          h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+          assert h("in/models.tar") == json.load(open("in/models.json"))["models.tar"], "models.tar sha256"
+          assert h(f"in/{s}") == json.load(open("in/bundle.json"))["shards"][s]["sha256"], f"{s} sha256"
+          print("inputs verified", s)
+          EOF
+          # only what the block read needs; a missing member fails the job (without ref_c.png a 1988 panel could be
+          # taken for edition a or b and its lines read as punting rows)
+          tar -xf in/models.tar -C models crnn_ed0.pt ref.png ref_c.png tpl_rows_a.json tpl_rows_b.json tpl_rows_c.json \
+            tpl_full_a.npy tpl_full_b.npy tpl_full_c.npy
+      - name: Read pages
+        run: |
+          python scripts/pfra/punt_worker.py --pages "in/$SHARD" --models models --out out --workers "$(nproc)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-punt-${{ inputs.pages_tag }}-s${{ matrix.shard }}
+          path: out/
+          retention-days: 14

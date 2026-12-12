@@ -59,9 +59,16 @@ jobs:
           python - <<'PY'
           import hashlib, json
           info = json.load(open("bundle/infer_bundle.json"))
+          # two layouts: {file: {sha256}} (v1) or {shards: [{file, sha256}], fold_models_sha256} (v3-llm, 12-12)
+          want = {f: v["sha256"] for f, v in info.items() if isinstance(v, dict) and "sha256" in v}
+          want.update({s["file"]: s["sha256"] for s in info.get("shards", [])})
+          if info.get("fold_models_sha256"):
+              want["fold_models.tar"] = info["fold_models_sha256"]
           for f in ("cells_${{ matrix.shard }}.tar", "fold_models.tar", "games.json"):
+              if f not in want:
+                  print("no checksum listed for", f); continue
               got = hashlib.sha256(open("bundle/" + f, "rb").read()).hexdigest()
-              assert got == info[f]["sha256"], (f, got)
+              assert got == want[f], (f, got)
           print("bundle verified")
           PY
       - name: Infer

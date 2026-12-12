@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pfra-fold-infer-${{ inputs.bundle_tag }}
+  group: pfra-fold-infer-${{ inputs.bundle_tag }}-${{ inputs.shards }}
   cancel-in-progress: false
 
 env:

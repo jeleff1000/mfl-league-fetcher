@@ -6,7 +6,8 @@ what the landing rules require for cells no printed total covers (non-max long, 
 
 Input bundle (release asset, built by the private repo's fis_grid/fold_bundle.py): X uint8 N x 48 x 160, y, game,
 page, src (vision | pseudo). Init weights: crnn_ed0.pt. Output: <out>/model.pt + <out>/report.json (held-out exact on
-src=vision cells of held-out games; heldout game list).
+src=vision cells of held-out games; eval_llm = held-out src=llm_cover cells, init model at epoch -1 vs the new one at
+the last epoch - the rollout gate inside the run; heldout game list).
 
     python scripts/pfra/fold_train.py --bundle fold_bundle.npz --init crnn_ed0.pt --partition a --fold 0 --out out
 """
@@ -96,6 +97,9 @@ def main() -> int:
     # judge it by the a/b held-out models trained on the same bundle)
     held = np.zeros(len(game), bool) if a.partition == "all" else np.array([fold_of(a.partition, g) == a.fold for g in game])
     tr = np.where(~held)[0]; te = np.where((held | (a.partition == "all")) & (src == "vision"))[0]
+    # the rollout gate IN the run (12-12): held-out LLM-checked cells of this fold's games - epoch -1 scores the init model
+    # (the reader in production), the last epoch the new one, on the same unseen cells
+    te_llm = np.where(held & (src == "llm_cover"))[0]
     if a.limit:
         tr = rng.choice(tr, min(a.limit, len(tr)), replace=False)
     print(f"partition {a.partition} fold {a.fold}: train {len(tr)}  held-out games {len(set(game[held]))}  test cells {len(te)}", flush=True)
@@ -105,18 +109,19 @@ def main() -> int:
     steps = a.epochs * ((len(tr) + BS - 1) // BS)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 1e-3, total_steps=steps, pct_start=0.15)
 
-    def evaluate():
-        if not len(te):
+    def evaluate(ix=None):
+        ix = te if ix is None else ix
+        if not len(ix):
             return None
         net.eval(); P = []
         with torch.no_grad():
-            for i in range(0, len(te), 256):
-                P += decode(net(to_tensor(list(X[te[i:i + 256]]))).log_softmax(-1))
-        net.train(); P = np.array(P); Y = y[te]; nz = Y != ""
-        return {"exact": round(float((P == Y).mean()), 4), "nonempty_exact": round(float((P[nz] == Y[nz]).mean()), 4)}
+            for i in range(0, len(ix), 256):
+                P += decode(net(to_tensor(list(X[ix[i:i + 256]]))).log_softmax(-1))
+        net.train(); P = np.array(P); Y = y[ix]; nz = Y != ""
+        return {"n": int(len(ix)), "exact": round(float((P == Y).mean()), 4), "nonempty_exact": round(float((P[nz] == Y[nz]).mean()), 4)}
 
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    t0 = time.time(); hist = [{"epoch": -1, "eval": evaluate()}]
+    t0 = time.time(); hist = [{"epoch": -1, "eval": evaluate(), "eval_llm": evaluate(te_llm)}]
     print(hist[-1], flush=True)
     net.train()
     for ep in range(a.epochs):
@@ -129,7 +134,9 @@ def main() -> int:
             loss = ctc(lp, torch.cat(tg) if any(len(t) for t in tg) else torch.zeros(0, dtype=torch.long),
                        torch.full((len(b),), lp.shape[0], dtype=torch.long), torch.tensor([len(t) for t in tg]))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step(); L += loss.item()
-        hist.append({"epoch": ep, "loss": round(L, 1), "eval": evaluate(), "sec": round(time.time() - t0)})
+        last = ep == a.epochs - 1
+        hist.append({"epoch": ep, "loss": round(L, 1), "eval": evaluate(), "eval_llm": evaluate(te_llm) if last else None,
+                     "sec": round(time.time() - t0)})
         print(hist[-1], flush=True)
     torch.save(net.state_dict(), out / "model.pt")  # last epoch: no selection on the held-out cells (they stay unseen)
     json.dump({"partition": a.partition, "fold": a.fold, "k": K, "epochs": a.epochs, "train_cells": int(len(tr)),

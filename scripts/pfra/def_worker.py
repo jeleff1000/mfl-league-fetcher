@@ -24,6 +24,11 @@ import torch
 import torch.nn as nn
 
 COLS = ["TKL", "AST", "SACK", "YDSLOST", "INT", "PD", "FR", "BLK"]
+JERSEY_COLS = ("JERSEY", "JERSEY_R")   # the number written before the name / after it ('GLASGOW 25')
+# the reader's version, stored with every page it reads (def_meta.json -> status.ver); a page read by an older version
+# is read again. r2 (12-13): the number AFTER the name (JERSEY_R) - 73,431 of 142,349 inked rows had no number found
+# left of the name; the right end read right 21 / 25 on identified rows (pilot, 24 pages)
+READER_VER = "r2"
 W0 = 2550                 # every page is normalised to this width before geometry
 HOME_NAME_PITCHES = 3.15  # the home name column = 3.15 value pitches (measured on 5 editions 1977-88)
 VIS_NAME_PITCHES = 3.6    # the visitor name column is at most this wide
@@ -272,6 +277,23 @@ def jersey_crop(c):
 NAME_H, NAME_W = 48, 192   # name-line crops: the names_weak bundle frame (48 x 192)
 
 
+def jersey_crop_right(c):
+    """the jersey number written AFTER the name: the RIGHTMOST ink cluster of the name cell (a gap >= 18 px before
+    it), 1-2 digits wide; None when the cell's ink is one run (no gap) or the cluster is too wide / narrow"""
+    ink = (c < 130).astype(np.uint8)
+    xs = np.where(ink.sum(0) > 1)[0]
+    if len(xs) < 2:
+        return None
+    end = start = xs[-1]
+    for x in xs[::-1][1:]:
+        if start - x >= 18:
+            break
+        start = x
+    if start == xs[0] or end - start > 110 or end - start < 4:
+        return None
+    return c[:, max(0, start - 4):end + 5]
+
+
 def name_lines(c):
     """a name cell holds one or two written lines ('TERRY' over 'HOAGE', or '23 R.McSwain'): split on blank rows,
     each line trimmed and scaled into the 48 x 192 frame (left-aligned) -> [uint8 48 x 192]"""
@@ -372,8 +394,11 @@ def read_page(img, net, names=None):
                     jcrops[(r, -1)] = jc
                 else:
                     out.append(dict(side=side, row=r, col="JERSEY", votes="", literal=None))
+                jr = jersey_crop_right(ncell)
+                if jr is not None:
+                    jcrops[(r, -2)] = jr
         for (r, c), ls in vote(net, {**crops, **jcrops}).items():
-            col = "JERSEY" if c < 0 else COLS[c]
+            col = "JERSEY" if c == -1 else "JERSEY_R" if c == -2 else COLS[c]
             lit = "0" if c >= 0 and ls == ["-", "-", "-"] else agreed(ls, r"\d{1,2}" if c < 0 else r"\d{1,3}")
             out.append(dict(side=side, row=r, col=col, votes="|".join(ls), literal=lit))
         for k in crops:                       # inked cells the CRNN could not frame still count (as unread)
@@ -427,6 +452,7 @@ def main():
                 print(i, len(meta), key, st, flush=True)
     pd.DataFrame(rows, columns=["key", "side", "row", "col", "votes", "literal"]).to_parquet(out / "def_cells.parquet", index=False)
     json.dump(status, open(out / "def_status.json", "w"), indent=0)
+    json.dump({"reader": READER_VER}, open(out / "def_meta.json", "w"))
     save_names(out / "def_names.npz", nm)
     print("pages", len(status), dict(Counter(s.split(" ")[0] for s in status.values())), "rows", len(rows))
     return 0

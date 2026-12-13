@@ -50,16 +50,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREFIX: ${{ inputs.prefix }}
         run: |
+          set +e
+          # the repo's token budget is shared with every workflow of this repo (12-13: the first mid-census reduce died
+          # on 'API rate limit exceeded for installation'): wait for the reset when it runs low (rate_limit is free)
+          wait_rl() {
+            read -r rem reset < <(gh api rate_limit --jq '.resources.core | "\(.remaining) \(.reset)"')
+            if [ "${rem:-0}" -lt 60 ]; then s=$(( ${reset:-0} - $(date +%s) + 10 )); [ "$s" -gt 0 ] || s=60
+              echo "API budget ${rem:-?}: waiting ${s}s for the reset"; sleep "$s"; fi
+          }
           mkdir -p census
           # per RUN of the census workflow (listing every artifact of the repo page by page broke: 'unexpected end of
           # JSON input'); gh run download fetches the run's artifacts whose names match the prefix
-          gh run list -R "${{ github.repository }}" -w pfra_census_pages.yml -L 1000 --json databaseId,conclusion \
-            -q '.[] | select(.conclusion == "success") | .databaseId' > runs.txt
+          for i in 1 2 3 4 5; do
+            wait_rl
+            gh run list -R "${{ github.repository }}" -w pfra_census_pages.yml -L 1000 --json databaseId,conclusion \
+              -q '.[] | select(.conclusion == "success") | .databaseId' > runs.txt && break
+            sleep 60
+          done
+          [ -s runs.txt ] || { echo "no census runs listed"; exit 1; }
           echo "census runs: $(wc -l < runs.txt)"
+          # a run that cannot be downloaded FAILS the job (12-13: errors were swallowed - an incomplete registry would
+          # have looked complete); a run with no artifact of this prefix is skipped
+          fail=0
           while read -r rid; do
-            gh run download "$rid" -R "${{ github.repository }}" -p "${PREFIX}*" -D "census/$rid" 2>/dev/null || true
+            ok=0
+            for i in 1 2 3 4; do
+              wait_rl
+              rm -rf "census/$rid"
+              err=$(gh run download "$rid" -R "${{ github.repository }}" -p "${PREFIX}*" -D "census/$rid" 2>&1 >/dev/null); rc=$?
+              if [ $rc -eq 0 ] || echo "$err" | grep -qi "no valid artifacts"; then ok=1; break; fi
+              echo "run $rid attempt $i: $err"; sleep 30
+            done
+            [ $ok -eq 1 ] || fail=$((fail + 1))
           done < runs.txt
           echo "artifact dirs: $(find census -mindepth 2 -maxdepth 2 -type d | wc -l)"
+          [ $fail -eq 0 ] || { echo "$fail census runs could not be downloaded"; exit 1; }
       - name: Reduce
         run: |
           python scripts/pfra/census_reduce.py --census census --out out

@@ -27,6 +27,9 @@ import pandas as pd
 
 ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 TESSERACT = os.environ.get("TESSERACT_CMD")      # set on Windows; on the runner tesseract is on PATH
+# one Tesseract per process, one thread each: Tesseract's OpenMP threads x one process per core oversubscribe the CPU
+# (12-13 mini pilot: > 55 s a page on the runner, ~7 s locally)
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 
 def render(pdf: bytes, rot: int = 0, dpi: int = 300):

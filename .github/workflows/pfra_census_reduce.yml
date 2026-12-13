@@ -78,7 +78,7 @@ jobs:
               wait_rl
               rm -rf "census/$rid"
               err=$(gh run download "$rid" -R "${{ github.repository }}" -p "${PREFIX}*" -D "census/$rid" 2>&1 >/dev/null); rc=$?
-              if [ $rc -eq 0 ] || echo "$err" | grep -qi "no valid artifacts"; then ok=1; break; fi
+              if [ $rc -eq 0 ] || echo "$err" | grep -qiE "no artifact matches|no valid artifacts"; then ok=1; break; fi
               echo "run $rid attempt $i: $err"; sleep 30
             done
             [ $ok -eq 1 ] || fail=$((fail + 1))

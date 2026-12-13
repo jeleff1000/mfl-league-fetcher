@@ -11,7 +11,8 @@ printed words -> template FAMILIES -> EDITIONS, the template registry's first la
             fitted (a copy scanned larger moves every word proportionally - 12-13: without the scale fit one 1968 league
             form split into a fake 'AFL edition'); median residual < 0.04 of the page to the edition's leader
 Outputs: page_family.parquet (key, season, game, family, edition, n_vocab), families.parquet (family x seasons, pages,
-editions, top words), editions.parquet (family x edition x seasons, pages).
+editions, top words), editions.parquet (family x edition x seasons, pages), vocab_snap.parquet (printed word -> its
+vocabulary word; template_build.py reuses it). template_build.py runs next in the same job.
 
     python census_reduce.py --census <dir with *_pages / *_words parquets> --out <dir>
 """
@@ -26,16 +27,21 @@ import pandas as pd
 FAM_SIM, ED_RES = 0.35, 0.04
 
 
-def load(census: Path):
+def printed(W):
+    """the printed words of a census words frame (shared with template_build.py)"""
+    W = W.assign(t=W.text.astype(str).str.replace(r"[^A-Za-z]", "", regex=True).str.upper())
+    return W[(W.conf >= 70) & (W.t.str.len() >= 3)]
+
+
+def load(census: Path, cols=("key", "text", "conf", "x0", "y0")):
     P = pd.concat([pd.read_parquet(f) for f in glob.glob(str(census / "**" / "*_pages.parquet"), recursive=True)])
-    W = pd.concat([pd.read_parquet(f, columns=["key", "text", "conf", "x0", "y0"])
+    W = pd.concat([pd.read_parquet(f, columns=list(cols))
                    for f in glob.glob(str(census / "**" / "*_words.parquet"), recursive=True)])
-    W["t"] = W.text.astype(str).str.replace(r"[^A-Za-z]", "", regex=True).str.upper()
-    W = W[(W.conf >= 70) & (W.t.str.len() >= 3)]
     return P.drop_duplicates("key"), W
 
 
-def signatures(W):
+def snap_map(W):
+    """printed word -> its vocabulary word (on >= 3 pages; an OCR variant joins the nearest at ratio >= 80) or None"""
     from rapidfuzz import fuzz, process
     cnt = Counter(W.drop_duplicates(["key", "t"]).t)
     vocab = [t for t, n in cnt.items() if n >= 3]
@@ -44,7 +50,11 @@ def signatures(W):
         if t not in snap:
             r = process.extractOne(t, vocab, scorer=fuzz.ratio, score_cutoff=80)
             snap[t] = r[0] if r else None
-    W = W.assign(v=W.t.map(snap)).dropna(subset=["v"])
+    return snap
+
+
+def signatures(W, snap=None):
+    W = W.assign(v=W.t.map(snap if snap is not None else snap_map(W))).dropna(subset=["v"])
     sig = W.groupby("key").v.agg(lambda s: frozenset(s))
     pos = W.groupby(["key", "v"])[["x0", "y0"]].first()
     return sig[sig.map(len) >= 3], pos
@@ -150,7 +160,11 @@ def main():
     ap.add_argument("--census", required=True); ap.add_argument("--out", required=True)
     a = ap.parse_args()
     P, W = load(Path(a.census))
-    sig, pos = signatures(W)
+    W = printed(W)
+    snap = snap_map(W)
+    sig, pos = signatures(W, snap)
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"t": list(snap), "v": list(snap.values())}).to_parquet(out / "vocab_snap.parquet", index=False)
     lab, leaders = families(sig)
     pf = P[["key", "season", "game"]].merge(pd.Series(lab, name="family").rename_axis("key").reset_index(), on="key", how="left")
     pf["n_vocab"] = pf.key.map(sig.map(len))
@@ -158,7 +172,6 @@ def main():
     for f, g in pf.dropna(subset=["family"]).groupby("family"):
         eds.update(editions(list(g.key), pos))
     pf["edition"] = pf.key.map(eds)
-    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     pf.to_parquet(out / "page_family.parquet", index=False)
     fam = pf.dropna(subset=["family"]).groupby("family").agg(
         pages=("key", "size"), s0=("season", "min"), s1=("season", "max"), seasons=("season", "nunique"),

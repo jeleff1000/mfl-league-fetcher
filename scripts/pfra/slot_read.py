@@ -12,7 +12,7 @@ Nothing here decides a value: the fold checks the two reads against each other a
 12-13 pilot (the 1968 league team form, 33 pages, 5 stats with v26 sums as labels): read A equal 196 / 330, read B
 162 / 330 (the team grid reader 88 on the same pages); where rush + net pass = total offense holds under one reading
 (34 of 66 page sides) 100 of its 102 values equal v26 - the other 2 are a 6-yard rush / pass split v26 records otherwise.
-Output: <shard>_slots.parquet (key, family, edition, cell, a, a_votes, b).
+Output: <shard>_slots.parquet (key, family, edition, cell, a, a_votes, b, tver = the templates release).
 
     python slot_read.py --pages shard_00.tar --templates <dir: template_cells.parquet, page_fit.parquet>
                         --model crnn_team_r1.pt --out out/ [--threads N]
@@ -176,6 +176,8 @@ def main():
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     a = ap.parse_args()
     T = Path(a.templates)
+    # the templates release a read was made against (family / edition numbers are per reduce): version.txt in the tar
+    tver = (T / "version.txt").read_text().strip() if (T / "version.txt").exists() else None
     C = pd.read_parquet(T / "template_cells.parquet")
     C = C[C.kind == "SLOT"]
     F = pd.read_parquet(T / "page_fit.parquet")
@@ -199,12 +201,12 @@ def main():
     if jobs:
         with ProcessPoolExecutor(max_workers=a.threads, initializer=_init, initargs=(a.model, job)) as ex:
             for i, (key, fam, ed, rs, secs, err) in enumerate(ex.map(_one, jobs, chunksize=1)):
-                rows += [{"key": key, "family": fam, "edition": ed, "cell": c, "a": x, "a_votes": n, "b": b}
-                         for c, x, n, b in rs]
+                rows += [{"key": key, "family": fam, "edition": ed, "cell": c, "a": x, "a_votes": n, "b": b,
+                          "tver": tver} for c, x, n, b in rs]
                 pages.append({"key": key, "family": fam, "edition": ed, "slots": len(rs), "secs": secs, "error": err})
                 if (i + 1) % 10 == 0:
                     print(f"  {i + 1}/{len(jobs)} pages {time.time() - t0:.0f}s", flush=True)
-    pd.DataFrame(rows, columns=["key", "family", "edition", "cell", "a", "a_votes", "b"]).to_parquet(
+    pd.DataFrame(rows, columns=["key", "family", "edition", "cell", "a", "a_votes", "b", "tver"]).to_parquet(
         out / f"{stem}_slots.parquet", index=False)
     pd.DataFrame(pages, columns=["key", "family", "edition", "slots", "secs", "error"]).to_parquet(
         out / f"{stem}_slot_pages.parquet", index=False)

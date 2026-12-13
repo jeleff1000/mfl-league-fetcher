@@ -87,8 +87,10 @@ def run(shard: Path, out: Path, threads: int = 1):
             for m in tf.getmembers() if m.name.endswith(".pdf")]
     pages, L, Wd = [], [], []
     with ProcessPoolExecutor(max_workers=max(1, threads)) as ex:
-        for key, p, ls, ws in ex.map(_page, jobs, chunksize=2):
+        for i, (key, p, ls, ws) in enumerate(ex.map(_page, jobs, chunksize=1), 1):
             p.update(season=meta.get(key, {}).get("season"), game=meta.get(key, {}).get("game"))
+            print(f"{i}/{len(jobs)} {key} {p['secs']}s lines {len(ls)} words {len(ws)}"
+                  + (f" ERROR {p['error']}" if p.get("error") else ""), flush=True)       # progress, page by page
             pages.append(p)
             L += [(key, *x) for x in ls]
             Wd += [(key, *x) for x in ws]

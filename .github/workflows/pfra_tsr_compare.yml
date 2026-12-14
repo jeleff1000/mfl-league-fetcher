@@ -1,0 +1,58 @@
+name: PFRA table-structure comparison (PP-StructureV3 on the gold ruled pages)
+
+# One job: PaddleOCR PP-StructureV3 table recognition on the 15 hand-labelled ruled pages (true column counts known), the
+# comparison Windows CPU could not run (Paddle crashes there). scripts/pfra/pp_tsr_test.py.
+# CACHE RULE: never reads or writes the Actions cache (no actions/cache, no setup-python cache, no `gh cache`).
+# Inputs = a public release asset (tsr_pages.tar, sha256-verified); outputs = one workflow artifact.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pages_tag:
+        description: Release tag holding tsr_pages.tar + tsr_pages.json
+        required: true
+        type: string
+      shards:
+        description: Unused (the fleet dispatcher passes it to every workflow it dispatches)
+        required: false
+        default: "[0]"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir paddlepaddle==3.2.0 "paddleocr>=3.0,<3.4"
+          V=$(python -c "import paddlex; print(paddlex.__version__)"); python -m pip install --no-cache-dir "paddlex[ocr]==$V"
+      - name: Download inputs (read-only)
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/${{ inputs.pages_tag }}"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o tsr_pages.tar "$base/tsr_pages.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o tsr_pages.json "$base/tsr_pages.json"
+          python -c "import hashlib, json; assert hashlib.sha256(open('tsr_pages.tar','rb').read()).hexdigest() == json.load(open('tsr_pages.json'))['tsr_pages.tar']"
+          mkdir -p tsr_pages && tar -xf tsr_pages.tar -C tsr_pages
+      - name: PP-StructureV3
+        run: |
+          python scripts/pfra/pp_tsr_test.py 2>&1 | grep -v "^\s*$" | tail -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-tsr-compare-${{ inputs.pages_tag }}
+          path: tsr_pages/out_pp/
+          retention-days: 14

@@ -14,7 +14,6 @@ Outputs: page_template.parquet (key, template, size), templates.parquet (templat
 import argparse
 import glob
 import json
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -38,30 +37,34 @@ def words_heads(d):
 
 
 def page_terms(W):
-    """key -> (terms list, xy array, unique-term dict term -> xy)"""
+    """key -> (term codes int32 sorted, xy float32 in that order, unique mask). 12-14: the first version kept Python
+    dicts of per-word arrays (several GB for 67k pages) and the second run, with 2.5x the headings, lost its runner
+    (out of memory); one global code per term (word|orient|half) and two arrays per page hold the same thing"""
     W = W.assign(t=W.text.astype(str).str.replace(r"[^A-Za-z]", "", regex=True).str.upper())
     W = W[W.t.str.len() >= 2]
-    W["cx"], W["cy"] = (W.x0 + W.x1) / 2, (W.y0 + W.y1) / 2
-    W["k"] = W.t + "|" + W.orient + "|" + np.where(W.cx < 0.5, "L", "R")
+    cx = ((W.x0 + W.x1) / 2).to_numpy(); cy = ((W.y0 + W.y1) / 2).to_numpy()     # the source dtype, as before
+    code, _ = pd.factorize(W.t + "|" + W.orient + "|" + np.where(cx < 0.5, "L", "R"))
+    F = pd.DataFrame({"key": W.key.to_numpy(), "c": code.astype(np.int32), "cx": cx, "cy": cy})
+    del W
+    F = F.sort_values(["key", "c"], kind="stable")
+    keys = F.key.to_numpy(); c = F.c.to_numpy(); xy = F[["cx", "cy"]].to_numpy()
+    del F
     out = {}
-    for key, g in W.groupby("key"):
-        ks = g.k.values; xy = g[["cx", "cy"]].values
-        cnt = pd.Series(ks).value_counts()
-        uniq = {k: xy[i] for i, k in enumerate(ks) if cnt[k] == 1}
-        by = defaultdict(list)
-        for k, p in zip(ks, xy):
-            by[k].append(p)
-        out[key] = (ks, xy, uniq, {k: np.array(v) for k, v in by.items()})
+    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]]); ends = np.r_[starts[1:], len(keys)]
+    for s, e in zip(starts, ends):
+        cc = c[s:e]
+        first = np.r_[True, cc[1:] != cc[:-1]]; last = np.r_[cc[1:] != cc[:-1], True]
+        out[keys[s]] = (cc, xy[s:e], first & last)           # unique = the term's only word on the page
     return out
 
 
 def placed(a, b):
     """share of a's words placed like the same word in b after a per-axis scale + shift fit (unique words anchor)"""
-    ka, xa, ua, _ = a; kb, xb, ub, byb = b
-    c = [k for k in ua if k in ub]
-    if len(c) < 3:
+    ca, xa, ua = a; cb, xb, ub = b
+    _, ia, ib = np.intersect1d(ca[ua], cb[ub], assume_unique=True, return_indices=True)
+    if len(ia) < 3:
         return 0.0
-    A = np.array([ua[k] for k in c]); B = np.array([ub[k] for k in c])
+    A = xa[ua][ia].astype(np.float64); B = xb[ub][ib].astype(np.float64)
     cf = []
     for ax in (0, 1):
         x, y = A[:, ax], B[:, ax]; keep = np.ones(len(x), bool)
@@ -73,12 +76,14 @@ def placed(a, b):
             keep = new
         cf.append(f)
     P = np.c_[xa[:, 0] * cf[0][0] + cf[0][1], xa[:, 1] * cf[1][0] + cf[1][1]]
-    m = 0
-    for k, p in zip(ka, P):
-        q = byb.get(k)
-        if q is not None and np.abs(q - p).max(1).min() < TOL:
-            m += 1
-    return m / max(1, min(len(ka), len(kb)))
+    # every word of a: is a word of b with the same term within TOL (both axes) of where the fit puts it?
+    lo = np.searchsorted(cb, ca, "left"); hi = np.searchsorted(cb, ca, "right"); n = hi - lo
+    if not n.sum():
+        return 0.0
+    wa = np.repeat(np.arange(len(ca)), n)
+    wb = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n) + np.repeat(lo, n)
+    hit = np.abs(xb[wb].astype(np.float64) - P[wa]).max(1) < TOL
+    return len(np.unique(wa[hit])) / max(1, min(len(ca), len(cb)))
 
 
 def components(n, edges):

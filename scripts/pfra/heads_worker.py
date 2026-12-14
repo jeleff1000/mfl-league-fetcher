@@ -6,7 +6,8 @@ matched by their printed parts. On 20 pilot pages (the 1968 season x Raiders gam
 schema of the 1971-73 league defensive form identically on five teams' pages (TK AS FUM REC PASS DEF ...), the 1968
 Dolphins / Colts shared list, and the Raiders' 1968 tally form codes (UT AT KB PB DP FR PI TTL); Tesseract read 0-2.
 Input: shard_NN.tar (<key>.pdf + pages.json {key: {rot, ...}}). Output: <shard>_heads.parquet
-(key, orient h|v, text, score, x0, y0, x1, y1 in the page frame 0..1).
+(key, orient h|v, text, score, x0, y0, x1, y1 in the page frame 0..1), <shard>_heads_pages.parquet, and
+<shard>_heads_profiles.parquet (key, table band, column / row RULE EVIDENCE profiles - profiles() below).
 
     python heads_worker.py --pages shard_00.tar --out out/ [--threads N]
 """
@@ -60,13 +61,38 @@ def words(img):
     return out
 
 
+COL_BINS, ROW_BINS = 1000, 1400
+
+
+def profiles(img):
+    """RULE EVIDENCE profiles (12-13): adaptive binarisation keeps faint rules; a short opening along each axis keeps
+    broken rule fragments and drops most text; column profile = share of the table band's height each x is ruled (rows:
+    share of its width). On 15 gold ruled pages single-page peaks gave 6 / 15 column counts exact (off-the-shelf Table
+    Transformer and Docling: 2 / 15); summed over a form's aligned copies they gave every copy the same lattice (a
+    faint copy with 6 rules found got all 18). -> (y0, y1, x0, x1 band; colprof float16[1000]; rowprof float16[1400])"""
+    H, W = img.shape
+    bw = cv2.adaptiveThreshold(img, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12)
+    v = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((max(15, H // 120), 1), np.uint8))
+    h = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((1, max(25, W // 40)), np.uint8))
+    rows = np.where((h.sum(1) > 0.15 * W) | (v.sum(1) > 0.02 * W))[0]
+    y0, y1 = (int(np.percentile(rows, 2)), int(np.percentile(rows, 98))) if len(rows) >= 10 else (0, H)
+    cols = np.where((v.sum(0) > 0.02 * H) | (h.sum(0) > 0.15 * H))[0]
+    x0, x1 = (int(np.percentile(cols, 2)), int(np.percentile(cols, 98))) if len(cols) >= 10 else (0, W)
+    cp = v[y0:y1].sum(0).astype(float) / max(1, y1 - y0)
+    rp = h[:, x0:x1].sum(1).astype(float) / max(1, x1 - x0)
+    cp = np.interp(np.linspace(0, W - 1, COL_BINS), np.arange(W), cp).astype(np.float16)
+    rp = np.interp(np.linspace(0, H - 1, ROW_BINS), np.arange(H), rp).astype(np.float16)
+    return y0 / H, y1 / H, x0 / W, x1 / W, cp.tolist(), rp.tolist()
+
+
 def _one(args):
     key, pdf, rot = args
     t0 = time.time()
     try:
-        return key, words(render(pdf, rot)), round(time.time() - t0, 2), None
+        img = render(pdf, rot)
+        return key, words(img), profiles(img), round(time.time() - t0, 2), None
     except Exception as e:    # a bad page never stops the shard
-        return key, [], round(time.time() - t0, 2), repr(e)[:300]
+        return key, [], None, round(time.time() - t0, 2), repr(e)[:300]
 
 
 def main():
@@ -80,17 +106,21 @@ def main():
                 for m in tf.getmembers() if m.name.endswith(".pdf")]
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     stem = Path(a.pages).stem
-    rows, pages = [], []
+    rows, pages, profs = [], [], []
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=a.threads) as ex:
-        for i, (key, ws, secs, err) in enumerate(ex.map(_one, jobs, chunksize=1)):
+        for i, (key, ws, pr, secs, err) in enumerate(ex.map(_one, jobs, chunksize=1)):
             rows += [(key,) + w for w in ws]
             pages.append((key, len(ws), secs, err))
+            if pr is not None:
+                profs.append((key,) + pr)
             if (i + 1) % 10 == 0:
                 print(f"  {i + 1}/{len(jobs)} pages {time.time() - t0:.0f}s", flush=True)
     pd.DataFrame(rows, columns=["key", "orient", "text", "score", "x0", "y0", "x1", "y1"]).to_parquet(
         out / f"{stem}_heads.parquet", index=False)
     pd.DataFrame(pages, columns=["key", "n_words", "secs", "error"]).to_parquet(out / f"{stem}_heads_pages.parquet", index=False)
+    pd.DataFrame(profs, columns=["key", "y0", "y1", "x0", "x1", "colprof", "rowprof"]).to_parquet(
+        out / f"{stem}_heads_profiles.parquet", index=False)
     print(f"{stem}: pages {len(pages)} words {len(rows)} errors {sum(p[3] is not None for p in pages)} in {time.time() - t0:.0f}s", flush=True)
 
 

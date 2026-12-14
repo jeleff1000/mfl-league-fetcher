@@ -97,9 +97,15 @@ def run(shard: Path, out: Path, threads: int = 1):
             pages.append(p)
             L += [(key, *x) for x in ls]
             Wd += [(key, *x) for x in ws]
+    bad = [p for p in pages if p.get("error")]
+    if pages and len(bad) == len(pages):
+        # 12-14: six shards shipped 120 "tesseract is not installed" rows as if read - a shard where nothing read fails
+        raise SystemExit(f"every page failed ({len(bad)}): {bad[0]['error']}")
     out.mkdir(parents=True, exist_ok=True)
     stem = shard.stem
-    pd.DataFrame(pages).to_parquet(out / f"{stem}_pages.parquet", index=False)
+    # error typed as text even when every value is null (an all-null column lands as INTEGER and the next real error
+    # string cannot be inserted next to it)
+    pd.DataFrame(pages).astype({"error": "string"}).to_parquet(out / f"{stem}_pages.parquet", index=False)
     pd.DataFrame(L, columns=["key", "orient", "pos", "a", "b", "thick"]).to_parquet(out / f"{stem}_lines.parquet", index=False)
     pd.DataFrame(Wd, columns=["key", "text", "conf", "x0", "y0", "x1", "y1", "block", "line"]).to_parquet(
         out / f"{stem}_words.parquet", index=False)

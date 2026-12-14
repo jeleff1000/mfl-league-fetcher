@@ -1,0 +1,163 @@
+"""TEMPLATE REGISTRY v2 - the standard retrieval recipe (Joe 12-14: "a solved problem ... free open source"):
+  candidates   each page's nearest neighbours by its LAYOUT embedding (embed_worker.py: DINOv2-base on the ruling view,
+               PCA to 256 dims) plus pages sharing distinctive placed words
+  verify       a pair is the same form when its PLACED WORDS agree (both OCR engines - census Tesseract + headings-pass
+               RapidOCR at 0 / 90 deg; words keyed by text | orientation | page half; per-axis scale + shift fitted on
+               words unique to both; share of words landing within 0.015) >= WORD_T AND its embedding similarity is above
+               the median of random pairs (gold set 12-14: 19 / 22 same-form pairs, 3 / 168 wrong joins)
+  cluster      connected components of the verified graph = templates (a pair with no verified path stays apart)
+Gold check: tests/fixtures/template_gold_def_pre78.json pairs -> found / wrong at the cluster level.
+Outputs: page_template.parquet (key, template, size), templates.parquet (template x seasons x teams, pages), gold.json.
+
+    python registry_v2.py --census <dir> --heads <dir> --embed <dir> --out <dir>
+"""
+import argparse
+import glob
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+WORD_T, TOL, K = 0.4, 0.015, 30
+
+
+def words_census(d):
+    W = pd.concat([pd.read_parquet(f, columns=["key", "text", "conf", "x0", "y0", "x1", "y1"])
+                   for f in glob.glob(str(Path(d) / "**" / "*_words.parquet"), recursive=True)])
+    W = W[W.conf >= 30].assign(orient="h")
+    return W.drop(columns=["conf"]).drop_duplicates(["key", "text", "x0", "y0"])
+
+
+def words_heads(d):
+    W = pd.concat([pd.read_parquet(f) for f in glob.glob(str(Path(d) / "**" / "*_heads.parquet"), recursive=True)])
+    W = W[W.score >= 0.5]
+    # a shard read twice (pilot + re-run) must not double its words: duplicates make every term look non-unique
+    return W[["key", "text", "x0", "y0", "x1", "y1", "orient"]].drop_duplicates(["key", "orient", "text", "x0", "y0"])
+
+
+def page_terms(W):
+    """key -> (terms list, xy array, unique-term dict term -> xy)"""
+    W = W.assign(t=W.text.astype(str).str.replace(r"[^A-Za-z]", "", regex=True).str.upper())
+    W = W[W.t.str.len() >= 2]
+    W["cx"], W["cy"] = (W.x0 + W.x1) / 2, (W.y0 + W.y1) / 2
+    W["k"] = W.t + "|" + W.orient + "|" + np.where(W.cx < 0.5, "L", "R")
+    out = {}
+    for key, g in W.groupby("key"):
+        ks = g.k.values; xy = g[["cx", "cy"]].values
+        cnt = pd.Series(ks).value_counts()
+        uniq = {k: xy[i] for i, k in enumerate(ks) if cnt[k] == 1}
+        by = defaultdict(list)
+        for k, p in zip(ks, xy):
+            by[k].append(p)
+        out[key] = (ks, xy, uniq, {k: np.array(v) for k, v in by.items()})
+    return out
+
+
+def placed(a, b):
+    """share of a's words placed like the same word in b after a per-axis scale + shift fit (unique words anchor)"""
+    ka, xa, ua, _ = a; kb, xb, ub, byb = b
+    c = [k for k in ua if k in ub]
+    if len(c) < 3:
+        return 0.0
+    A = np.array([ua[k] for k in c]); B = np.array([ub[k] for k in c])
+    cf = []
+    for ax in (0, 1):
+        x, y = A[:, ax], B[:, ax]; keep = np.ones(len(x), bool)
+        for _ in range(3):
+            X = np.c_[x[keep], np.ones(keep.sum())]; f, *_ = np.linalg.lstsq(X, y[keep], rcond=None)
+            r = np.abs(x * f[0] + f[1] - y); new = r < max(0.012, 2.5 * np.median(r))
+            if new.sum() < 3:
+                break
+            keep = new
+        cf.append(f)
+    P = np.c_[xa[:, 0] * cf[0][0] + cf[0][1], xa[:, 1] * cf[1][0] + cf[1][1]]
+    m = 0
+    for k, p in zip(ka, P):
+        q = byb.get(k)
+        if q is not None and np.abs(q - p).max(1).min() < TOL:
+            m += 1
+    return m / max(1, min(len(ka), len(kb)))
+
+
+def components(n, edges):
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]; i = parent[i]
+        return i
+    for a, b in edges:
+        ra, rb = root(a), root(b)
+        if ra != rb:
+            parent[rb] = ra
+    return [root(i) for i in range(n)]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--census", required=True); ap.add_argument("--heads", required=True)
+    ap.add_argument("--embed", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--gold", default=None)
+    a = ap.parse_args()
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    E = pd.concat([pd.read_parquet(f) for f in glob.glob(str(Path(a.embed) / "**" / "*_embed.parquet"), recursive=True)])
+    E = E[E.emb.notna()].drop_duplicates("key").reset_index(drop=True)
+    keys = E.key.tolist(); idx = {k: i for i, k in enumerate(keys)}
+    M = np.stack(E.emb.map(lambda v: np.asarray(v, np.float32)).values)
+    # PCA to 256 dims (layout neighbours), then cosine kNN in blocks
+    mu = M.mean(0); samp = M[np.random.default_rng(0).choice(len(M), min(5000, len(M)), replace=False)] - mu
+    _, _, Vt = np.linalg.svd(samp, full_matrices=False)
+    Z = (M - mu) @ Vt[:min(256, len(Vt))].T; Z /= np.linalg.norm(Z, axis=1, keepdims=True) + 1e-9
+    del M
+    rnd = np.random.default_rng(1).integers(0, len(Z), (20000, 2))
+    emb_t = float(np.median((Z[rnd[:, 0]] * Z[rnd[:, 1]]).sum(1)))
+    print("pages with embeddings", len(keys), "| random-pair embedding median", round(emb_t, 3), flush=True)
+    cand = set()
+    kk = max(1, min(K, len(Z) - 2))
+    for s in range(0, len(Z), 2000):
+        S = Z[s:s + 2000] @ Z.T
+        nn = np.argpartition(-S, kk, axis=1)[:, :kk + 1]
+        for i, row in enumerate(nn):
+            for j in row:
+                if j != s + i:
+                    cand.add((min(s + i, j), max(s + i, j)))
+    print("embedding candidates", len(cand), flush=True)
+    T = page_terms(pd.concat([words_census(a.census), words_heads(a.heads)]))
+    edges, n_ver = [], 0
+    for i, j in cand:
+        ki, kj = keys[i], keys[j]
+        if ki not in T or kj not in T:
+            continue
+        if float(Z[i] @ Z[j]) <= emb_t:
+            continue
+        n_ver += 1
+        if max(placed(T[ki], T[kj]), placed(T[kj], T[ki])) >= WORD_T:
+            edges.append((i, j))
+    print("verified pairs", len(edges), "of", n_ver, "checked", flush=True)
+    comp = components(len(keys), edges)
+    pt = pd.DataFrame({"key": keys, "template": comp})
+    pt["size"] = pt.groupby("template").key.transform("size")
+    pt.to_parquet(out / "page_template.parquet", index=False)
+    P = pd.concat([pd.read_parquet(f).reindex(columns=["key", "season", "game"]) for f in
+                   glob.glob(str(Path(a.census) / "**" / "*_pages.parquet"), recursive=True)]).drop_duplicates("key")
+    x = pt.merge(P, on="key", how="left")
+    x["home"] = x.game.astype(str).str[-3:]
+    tm = x.groupby("template").agg(pages=("key", "size"), s0=("season", "min"), s1=("season", "max"),
+                                   seasons=("season", "nunique"), homes=("home", "nunique")).reset_index()
+    tm.sort_values("pages", ascending=False).to_parquet(out / "templates.parquet", index=False)
+    print("templates", len(tm), "| with >= 5 pages", int((tm.pages >= 5).sum()), "holding", int(tm.pages[tm.pages >= 5].sum()),
+          "pages of", len(pt), flush=True)
+    if a.gold and Path(a.gold).exists():
+        G = json.load(open(a.gold))["labels"]
+        g = {k: v for k, v in G.items() if k in idx}
+        import itertools
+        res = [(G[p] == G[q], comp[idx[p]] == comp[idx[q]]) for p, q in itertools.combinations(g, 2)]
+        found = sum(1 for s, j in res if s and j); wrong = sum(1 for s, j in res if j and not s)
+        rep = {"gold_pages": len(g), "same_pairs": sum(1 for s, _ in res if s), "found": found, "wrong": wrong}
+        json.dump(rep, open(out / "gold.json", "w")); print("gold", rep, flush=True)
+
+
+if __name__ == "__main__":
+    main()

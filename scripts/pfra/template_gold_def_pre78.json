@@ -1,0 +1,42 @@
+{
+ "what": "pre-1978 defensive pages labelled BY EYE with their printed form (handwritten values and per-game typed titles ignored); the gold set for template matching (12-13)",
+ "forms": {
+  "UNOFF": "printed 'DEFENSIVE STATISTICS (Unofficial)' Visitor/Home form (two copies blank, misdated 1960/61)",
+  "RAI68": "Raiders 1968 home tally form: UT AT KB PB DP FR PI TTL",
+  "LG71": "printed league 'DEFENSIVE STATISTICS' form 1971-73, vertical headings",
+  "RAI65": "Raiders 1965 tally form",
+  "BOS68": "Patriots 1968 typed",
+  "NYJ68": "Jets AFL Championship 1968 typed",
+  "SB3": "Super Bowl III typed",
+  "DRIVE": "misfiled drive chart",
+  "BUF68": "Bills 1968 typed",
+  "CIN68": "Bengals 1968 typed"
+ },
+ "measured_12_13": {
+  "tesseract_census": "11/22 same-form pairs found, 3/168 wrong joins",
+  "rapidocr_0_90": "16/22, 13/168",
+  "either_engine": "22/22, 14/168 (wrong joins: same headings, different paper - 1968 typed sheets vs the 1971 printed form)"
+ },
+ "labels": {
+  "4ff0bada3b5fcefdp013": "UNOFF",
+  "d16c649b9bd1e6edp012": "UNOFF",
+  "f544783a93e758b0p009": "UNOFF",
+  "a0e0aa59ec453f1dp010": "UNOFF",
+  "4e80e5f95c7b30dap006": "RAI68",
+  "e4e44bb3e59098f1p004": "RAI68",
+  "a1717b7b4b3d170dp006": "RAI68",
+  "1cea8b79081393f0p029": "RAI68",
+  "99148e47def07a58p004": "LG71",
+  "6ed725721c7bee48p004": "LG71",
+  "15d5b27bf6e4c276p004": "LG71",
+  "23d0ae72e8d246bcp004": "LG71",
+  "4c4f02b1b17b9c81p004": "LG71",
+  "3ba71409b9074d9fp003": "RAI65",
+  "5dc9a13a2c5e533ap004": "BOS68",
+  "348e4eab82d3a470p004": "NYJ68",
+  "d69aa49af6abccd4p018": "SB3",
+  "0ea7d66754077767p015": "DRIVE",
+  "2cb266b98894bfa7p004": "BUF68",
+  "f7009880fcfd2319p006": "CIN68"
+ }
+}

@@ -184,7 +184,10 @@ def geometry(img, words, why=None):
                 why.append((p, s, "rows: the label is in no band")); continue
             # a SHORT band right under the header is the header's own second line (12-15: FUMBLES prints 'OWN' / 'OPP.'
             # over REC. YDS. TD with a rule beneath - a 24 px strip under a 54 px row height became a 'player row')
-            while body and body[0][1] - body[0][0] < 0.6 * med:
+            # ... and so is a band under it holding the section's printed column HEADINGS (12-15: a rule inside a
+            # PUNT RETURNS header row left its 31 px lower half - 'NO. FC YARDS LG. TD' - as a 'player row')
+            while body and (body[0][1] - body[0][0] < 0.6 * med or
+                            _heading_tokens(words, s, px0, px1, body[0], H, W) >= 2):
                 header, body = (header[0], body[0][1]), body[1:]
             totals = None
             if ty0 is not None:
@@ -213,6 +216,16 @@ def geometry(img, words, why=None):
             out.append(dict(panel=p, section=s, header=header, rows=body, totals=totals, cols=cols, name_col=name_col,
                             heads=heads))
     return out
+
+
+def _heading_tokens(words, section, x0, x1, band, H, W):
+    """how many clean column-heading tokens of `section` (HEAD_VOCAB) lie in a band (y0, y1) px between x0 and x1"""
+    n = 0
+    vocab = {v for c in SECTIONS[section] for v in HEAD_VOCAB[c]}
+    for t, a, b, c, d in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False):
+        if band[0] <= (b + d) / 2 * H <= band[1] and x0 <= (a + c) / 2 * W <= x1:
+            n += sum(1 for tok in _tokens(t) if any(tok.startswith(v) and len(tok) <= len(v) + 2 for v in vocab))
+    return n
 
 
 def _cols_by_headings(val, ncol, hw, W, codes=None):

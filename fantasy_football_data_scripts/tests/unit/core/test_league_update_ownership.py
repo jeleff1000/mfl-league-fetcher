@@ -546,3 +546,75 @@ def test_canonical_source_columns_have_explicit_schema_owners(table_name):
     assert contract.derived_columns
     assert not (contract.provider_owned_columns & contract.derived_columns)
     assert contract.classified_columns
+
+
+def test_active_refresh_does_not_restore_sim_derived_matchup_nulls(tmp_path):
+    """Joe 12-15: a week-1 game with no projections has no pre-game spread. Once the
+    refresh sims recompute it to NULL, the stale pre-refresh value (the old leaked
+    same-week spread) must not come back; other derived columns still restore."""
+    from multi_league.core.local_db import LocalLeagueDB
+    from multi_league.core.league_update_ownership import restore_active_derived_source_values
+    from multi_league.transformations.matchup.sql_matchup_enrichments import MatchupEnrichmentsMixin
+
+    source = pd.DataFrame(
+        [
+            {
+                "db_name": "lxa_theta_tau",
+                "year": 2026,
+                "week": 1,
+                "manager": "lheberton",
+                "team_name": "Team",
+                "opponent": "nelsonfrench",
+                "manager_week": "lheberton_2026_1",
+                "expected_spread": -5.40,
+                "expected_odds": 0.4476,
+                "win_probability": 0.4476,
+                "wins_to_date": 1,
+            }
+        ]
+    )
+    local = LocalLeagueDB(tmp_path, "lxa_theta_tau")
+    try:
+        local.ensure_table("matchup")
+        local._insert_into_table("matchup", source)
+        local.connect().execute(
+            "UPDATE public.matchup SET expected_spread = NULL, expected_odds = NULL,"
+            " win_probability = NULL, wins_to_date = NULL"
+        )
+
+        restored = restore_active_derived_source_values(
+            local,
+            {"matchup": source},
+            active_year=2026,
+            authoritative_columns={"matchup": MatchupEnrichmentsMixin.SIM_DERIVED_MATCHUP_COLUMNS},
+        )
+
+        assert set(restored.get("matchup", {})) == {"wins_to_date"}
+        assert local.connect().execute(
+            "SELECT expected_spread, expected_odds, win_probability, wins_to_date FROM public.matchup"
+        ).fetchone() == (None, None, None, 1)
+    finally:
+        local.close()
+
+
+def test_preservation_gate_allows_a_recomputed_null_spread_but_not_other_erasures():
+    """lxa_theta_tau run 49628825449: the gate failed the refresh on
+    matchup.expected_odds week 1 (no projections -> no pre-game input). Sim-derived
+    spread/odds may become NULL; any other derived value still may not."""
+    import pytest
+    from multi_league.core.league_update_ownership import (
+        PreservationError,
+        _assert_derived_values_not_erased,
+    )
+
+    old = pd.DataFrame([{
+        "db_name": "lxa_theta_tau", "year": 2026, "week": 1, "manager": "lheberton",
+        "team_name": "Team", "opponent": "nelsonfrench", "manager_week": "lheberton_2026_1",
+        "expected_spread": -5.40, "expected_odds": 0.4476, "underdog_wins": 0, "wins_to_date": 1,
+    }])
+    recomputed = old.assign(expected_spread=None, expected_odds=None, underdog_wins=None)
+    _assert_derived_values_not_erased("matchup", old, recomputed)
+
+    with pytest.raises(PreservationError, match="wins_to_date"):
+        _assert_derived_values_not_erased("matchup", old, recomputed.assign(wins_to_date=None))
+

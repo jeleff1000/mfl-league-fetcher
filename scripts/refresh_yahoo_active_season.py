@@ -2294,10 +2294,18 @@ def _run_local_pipeline(
     if active_derived_source_frames:
         from multi_league.core.league_update_ownership import restore_active_derived_source_values
 
+        from multi_league.transformations.matchup.sql_matchup_enrichments import MatchupEnrichmentsMixin
+
         restored_active_derived_values = restore_active_derived_source_values(
             local_db,
             active_derived_source_frames,
             active_year=active_year,
+            # The refresh sims recomputed these for every game row; a NULL is
+            # final (week 1 with no projections), not an erased value.
+            authoritative_columns=(
+                {"matchup": MatchupEnrichmentsMixin.SIM_DERIVED_MATCHUP_COLUMNS}
+                if has_finalized_matchups else None
+            ),
         )
     _run_refresh_aggregates(
         local_db,

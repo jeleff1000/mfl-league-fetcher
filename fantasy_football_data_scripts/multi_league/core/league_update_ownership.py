@@ -35,6 +35,16 @@ class TableOwnership:
         return self.provider_owned_columns | self.derived_columns | self.user_owned_columns
 
 
+# Written for every game row by populate_sim_derived_matchup_columns after the
+# refresh sims. NULL there is a real answer (week 1 with no projections has no
+# pre-game input), so neither the restore step nor the erasure gate may treat a
+# recomputed NULL as lost enrichment.
+SIM_RECOMPUTED_MATCHUP_COLUMNS = frozenset({
+    "expected_spread", "expected_odds", "win_probability", "underdog_wins",
+    "favorite_losses", "win_vs_spread", "lose_vs_spread",
+})
+_RECOMPUTED_NULLABLE_COLUMNS = {"matchup": SIM_RECOMPUTED_MATCHUP_COLUMNS}
+
 _USER_TABLES = {
     "keeper_config",
     "league_context",
@@ -326,8 +336,13 @@ def restore_active_derived_source_values(
     source_frames: dict[str, pd.DataFrame],
     *,
     active_year: int,
+    authoritative_columns: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, dict[str, int]]:
     """Restore a prior active derived value only when recomputation erased it.
+
+    ``authoritative_columns`` names columns per table whose recomputed value,
+    NULL included, is final for this run (e.g. the sim-derived matchup columns
+    once the refresh simulations ran): those are never restored.
 
     A player can remain rostered while having no current-week OPS fact (for
     example an injured player).  The provider row is still authoritative, but
@@ -358,7 +373,8 @@ def restore_active_derived_source_values(
             for column, *_ in conn.execute(f'DESCRIBE public."{table_name}"').fetchall()
         }
         derived = sorted(
-            contract.derived_columns & set(source_active.columns) & target_columns
+            (contract.derived_columns & set(source_active.columns) & target_columns)
+            - set((authoritative_columns or {}).get(table_name, ()))
         )
         if not derived:
             continue
@@ -657,7 +673,10 @@ def _assert_derived_values_not_erased(
     if old.empty:
         return 0, 0
     contract = table_ownership(table_name)
-    derived = sorted(contract.derived_columns & set(old.columns) & set(new.columns))
+    derived = sorted(
+        (contract.derived_columns & set(old.columns) & set(new.columns))
+        - _RECOMPUTED_NULLABLE_COLUMNS.get(table_name, frozenset())
+    )
     if not derived:
         return 0, 0
     default_keys = tuple(contract.key_columns)

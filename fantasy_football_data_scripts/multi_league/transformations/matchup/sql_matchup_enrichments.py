@@ -16,6 +16,7 @@ from multi_league.core.franchise_identity_schema import (
     FRANCHISE_IDENTITY_REGISTRY_DDL,
 )
 from multi_league.core.identity import get_manager_col
+from multi_league.core.league_update_ownership import SIM_RECOMPUTED_MATCHUP_COLUMNS
 from multi_league.core.readers.fly_reader import (
     FlyReader,
     FlyReaderError,
@@ -5994,6 +5995,10 @@ class MatchupEnrichmentsMixin:
         # method for the derivation of expected_spread, expected_odds,
         # win_probability, underdog_wins, and favorite_losses.
         return total
+
+    # Written by populate_sim_derived_matchup_columns for every game row each run;
+    # a NULL there means "no pre-game input", so refreshes must not restore it.
+    SIM_DERIVED_MATCHUP_COLUMNS = SIM_RECOMPUTED_MATCHUP_COLUMNS
 
     def populate_sim_derived_matchup_columns(self) -> int:
         """Compute matchup columns that depend on team_mu/team_sigma from sims.

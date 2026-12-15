@@ -326,13 +326,8 @@ def restore_active_derived_source_values(
     source_frames: dict[str, pd.DataFrame],
     *,
     active_year: int,
-    authoritative_columns: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, dict[str, int]]:
     """Restore a prior active derived value only when recomputation erased it.
-
-    ``authoritative_columns`` names columns per table whose recomputed value,
-    NULL included, is final for this run (e.g. the sim-derived matchup columns
-    once the refresh simulations ran): those are never restored.
 
     A player can remain rostered while having no current-week OPS fact (for
     example an injured player).  The provider row is still authoritative, but
@@ -363,8 +358,7 @@ def restore_active_derived_source_values(
             for column, *_ in conn.execute(f'DESCRIBE public."{table_name}"').fetchall()
         }
         derived = sorted(
-            (contract.derived_columns & set(source_active.columns) & target_columns)
-            - set((authoritative_columns or {}).get(table_name, ()))
+            contract.derived_columns & set(source_active.columns) & target_columns
         )
         if not derived:
             continue

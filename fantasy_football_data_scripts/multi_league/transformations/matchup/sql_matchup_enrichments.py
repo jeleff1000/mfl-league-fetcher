@@ -5995,13 +5995,6 @@ class MatchupEnrichmentsMixin:
         # win_probability, underdog_wins, and favorite_losses.
         return total
 
-    # Written by populate_sim_derived_matchup_columns for every game row each run;
-    # a NULL there means "no pre-game input", so refreshes must not restore it.
-    SIM_DERIVED_MATCHUP_COLUMNS = frozenset({
-        "expected_spread", "expected_odds", "win_probability", "underdog_wins",
-        "favorite_losses", "win_vs_spread", "lose_vs_spread",
-    })
-
     def populate_sim_derived_matchup_columns(self) -> int:
         """Compute matchup columns that depend on team_mu/team_sigma from sims.
 

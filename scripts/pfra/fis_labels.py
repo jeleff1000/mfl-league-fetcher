@@ -60,6 +60,24 @@ def labels(words):
     return out
 
 
+def label_x(words, section, panel, ly0):
+    """the x-range (page fractions) of the section's label word read at y ly0 in the panel, or None"""
+    from rapidfuzz import fuzz
+    best = None
+    for r in words.itertuples():
+        if abs(float(r.y0) - ly0) > 0.004 or (("V" if (r.x0 + r.x1) / 2 < 0.5 else "H") != panel):
+            continue
+        t = _norm(r.text)
+        if len(t) < 5:
+            continue
+        sc = fuzz.ratio(t, section)
+        if sc < 80 and not (" " in section and section.startswith(t) and len(t) >= 8):
+            continue
+        if best is None or sc > best[0]:
+            best = (sc, float(r.x0), float(r.x1))
+    return None if best is None else (best[1], best[2])
+
+
 def bands(lab):
     """{panel: [(section, label_top, totals_top, totals_bottom)]} - a section's TOTALS is the first TOTALS label below it
     and above the next section label (a section without one ends at the next section label)"""
@@ -143,6 +161,18 @@ def geometry(img, words, why=None):
             wide = max(range(len(iv)), key=lambda i: iv[i][1] - iv[i][0])
             name_iv = iv[wide] if wide <= 1 else None
             val = iv[wide + 1:] if name_iv else iv
+            # the section's LABEL is printed in the name column (12-15: where the page-edge rule was not found the panel
+            # began at the first value column's rule, the widest early interval was a VALUE column and every column
+            # shifted): the interval holding the label is the name column; a label left of every interval = the name
+            # column's left rule unseen, every interval is a value column
+            lx = label_x(words, s, p, ly0)
+            if lx is not None:
+                lxc = (lx[0] + lx[1]) / 2 * W
+                hold = [i for i, (a, b) in enumerate(iv) if a <= lxc <= b]
+                if hold:
+                    name_iv, val = iv[hold[0]], iv[hold[0] + 1:]
+                elif lxc < iv[0][0]:
+                    name_iv, val = (min(int(lx[0] * W) - 10, iv[0][0] - 1), iv[0][0]), iv
             med = float(np.median([b - a for a, b in val])) if val else 0
             val = [(a, b) for a, b in val if b - a >= 0.45 * med]
             if not val:

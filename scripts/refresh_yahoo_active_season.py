@@ -2155,6 +2155,23 @@ def _run_refresh_aggregates(
 
 def _run_local_pipeline(
     *,
+    historical_source_rows: dict[str, pd.DataFrame] | None = None,
+    **kwargs: Any,
+) -> dict[str, dict[str, int]]:
+    """Run the active-season graph with the league's past seasons visible to
+    division-seeding inference, so a refresh seeds divisions exactly as a full
+    import does (the transforms themselves still see only the active season)."""
+    from multi_league.transformations.matchup.modules.playoff_helpers import (
+        registered_division_seeding_history,
+    )
+
+    history = (historical_source_rows or {}).get("matchup")
+    with registered_division_seeding_history(history):
+        return _run_active_local_pipeline(historical_source_rows=historical_source_rows, **kwargs)
+
+
+def _run_active_local_pipeline(
+    *,
     ctx: Any,
     context_path: Path,
     local_db: Any,

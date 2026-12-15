@@ -1078,3 +1078,29 @@ def test_future_schedule_boundary_comes_from_yahoo_not_requested_ceiling(metadat
 def test_transactions_get_the_live_calendar_without_finalizing_live_matchups(current_week, requested, expected):
     from refresh_yahoo_active_season import _yahoo_live_calendar_week
     assert _yahoo_live_calendar_week({"metadata": {"current_week": current_week}}, requested) == expected
+
+
+def test_local_pipeline_shows_past_seasons_to_division_seeding(monkeypatch):
+    """kmffl 2026 (Joe 12-15): the refresh transforms only the active season, so
+    division seeding must still read the league's past seasons, as a full import does."""
+    import refresh_yahoo_active_season as refresh_module
+    from multi_league.transformations.matchup.modules import playoff_helpers
+
+    past = pd.DataFrame([{"year": 2025, "week": 1, "franchise_id": "a", "division_id": "1", "platform": "yahoo"}])
+    seen = {}
+
+    def fake_active(**kwargs):
+        seen["registered"] = playoff_helpers._REGISTERED_DIVISION_HISTORY
+        seen["kwargs"] = kwargs
+        return {}
+
+    monkeypatch.setattr(refresh_module, "_run_active_local_pipeline", fake_active)
+    refresh_module._run_local_pipeline(
+        ctx=None, context_path=None, local_db=None, db_name="kmffl", active_year=2026, work_dir=None,
+        historical_source_rows={"matchup": past},
+    )
+
+    assert seen["registered"] is past
+    assert seen["kwargs"]["historical_source_rows"] == {"matchup": past}
+    assert playoff_helpers._REGISTERED_DIVISION_HISTORY is None
+

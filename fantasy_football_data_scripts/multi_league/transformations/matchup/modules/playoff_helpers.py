@@ -36,6 +36,7 @@ This module contains helper functions for:
 - History snapshot generation
 """
 
+from contextlib import contextmanager
 from functools import wraps
 
 try:
@@ -209,6 +210,41 @@ def frame_platform(frame: pd.DataFrame | None) -> str | None:
     return next(iter(platforms)) if len(platforms) == 1 else None
 
 
+# Past seasons registered by an active-season refresh. The refresh transforms
+# only the active season (historical rows are held out and restored after), so
+# without this a league-chosen mode was inferred from one season and fell back
+# to the undecided preference, while a full import read the whole history
+# (kmffl 2026: history says record seeding, refresh seeded the division winner
+# Jason 2nd ahead of Eleff). Registered rows only add seasons the caller's
+# history lacks, so a refresh reaches the same decision as a full import.
+_REGISTERED_DIVISION_HISTORY: pd.DataFrame | None = None
+
+
+@contextmanager
+def registered_division_seeding_history(history: pd.DataFrame | None):
+    """Make a league's past seasons visible to division_seeding_mode for a block."""
+    global _REGISTERED_DIVISION_HISTORY
+    previous = _REGISTERED_DIVISION_HISTORY
+    _REGISTERED_DIVISION_HISTORY = history if history is not None and not history.empty else None
+    try:
+        yield
+    finally:
+        _REGISTERED_DIVISION_HISTORY = previous
+
+
+def _with_registered_history(history: pd.DataFrame | None) -> pd.DataFrame | None:
+    registered = _REGISTERED_DIVISION_HISTORY
+    if registered is None or "year" not in registered.columns:
+        return history
+    if history is None or history.empty or "year" not in history.columns:
+        return registered
+    present = set(pd.to_numeric(history["year"], errors="coerce").dropna().astype(int))
+    extra = registered[~pd.to_numeric(registered["year"], errors="coerce").isin(present)]
+    if extra.empty:
+        return history
+    return pd.concat([history, extra[[c for c in extra.columns if c in history.columns]]], ignore_index=True)
+
+
 def division_seeding_mode(platform, history: pd.DataFrame | None = None, year=None,
                           identity_col: str = "franchise_id") -> str:
     """How divisions affect this league-season's seeds (one of DIVISION_SEEDING_MODES)."""
@@ -216,6 +252,7 @@ def division_seeding_mode(platform, history: pd.DataFrame | None = None, year=No
     if key in PLATFORM_DIVISION_SEEDING:
         return PLATFORM_DIVISION_SEEDING[key]
     if key in LEAGUE_CHOSEN_DIVISION_SEEDING_PLATFORMS:
+        history = _with_registered_history(history)
         return infer_division_seeding_mode(_same_platform_seasons(history, key), year, identity_col)
     return DIVISIONS_IGNORED
 

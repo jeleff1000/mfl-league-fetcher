@@ -23,6 +23,7 @@ from multi_league.transformations.matchup.modules.playoff_helpers import (
     division_seeding_mode,
     infer_division_seeding_mode,
     league_standings_order,
+    registered_division_seeding_history,
     season_division_evidence,
     seed_indices_from_totals,
     seeding_divisions,
@@ -154,3 +155,28 @@ def test_bracket_tracer_seeds_sleeper_division_winners_first():
     conn.register("yahoo_frame", pd.concat([_season(2024, "abc"), _season(2025, "abc")]))
     conn.execute("INSERT INTO matchup SELECT * FROM yahoo_frame")
     assert _division_seeds(conn, "matchup", 2025, "franchise_id", record_seeds, 3, 6) == record_seeds
+
+
+def test_a_refresh_reads_the_same_history_a_full_import_does():
+    """kmffl 2026 (Joe 12-15): the active-season refresh holds past seasons out of its
+    transforms, so the mode came from 2026 alone, fell back to winners-first, and
+    seeded division winner Jason 2nd ahead of Eleff. Its history says record seeding."""
+    past = _season(2025, "abcd", byes="ab")  # rules out winners-first
+    active = _season(2026, "abcd")  # an in-progress season decides nothing
+    full_import = division_seeding_mode("yahoo", history=pd.concat([past, active]), year=2026)
+    assert full_import != DIVISION_WINNERS_FIRST
+
+    assert division_seeding_mode("yahoo", history=active, year=2026) == DIVISION_WINNERS_FIRST  # the old refresh view
+    with registered_division_seeding_history(past):
+        assert division_seeding_mode("yahoo", history=active, year=2026) == full_import
+        # Registered rows only add missing seasons; the caller's own seasons win.
+        assert division_seeding_mode("yahoo", history=pd.concat([past, active]), year=2026) == full_import
+        # Platform rules are untouched.
+        assert division_seeding_mode("espn", history=active, year=2026) == DIVISION_WINNERS_FIRST
+    # The registration ends with the block.
+    assert division_seeding_mode("yahoo", history=active, year=2026) == DIVISION_WINNERS_FIRST
+
+    # A league whose history proves winners-first keeps it in a refresh too.
+    with registered_division_seeding_history(_season(2025, "abcd", byes="ad")):
+        assert division_seeding_mode("yahoo", history=active, year=2026) == DIVISION_WINNERS_FIRST
+

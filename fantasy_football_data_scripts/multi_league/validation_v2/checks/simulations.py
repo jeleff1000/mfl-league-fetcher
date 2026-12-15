@@ -380,18 +380,30 @@ CHECKS: list[Check] = [
         fix_action="reimport",
     ),
     # 15. sim_expected_odds_populated
-    #     expected_odds should be populated where sim data is present.
+    #     expected_odds is PRE-GAME: it should be populated wherever a pre-game
+    #     input exists (both teams' projections, or a strength snapshot from an
+    #     earlier week). Week 1 with no projections is legitimately NULL:
+    #     unknown, not a 50% pick'em (populate_sim_derived_matchup_columns).
     Check(
         name="sim_expected_odds_populated",
         page="simulations",
         table="matchup",
         severity="WARNING",
-        description="expected_odds NULL where sim data present",
-        sql_expr=(
-            "SUM(CASE WHEN expected_odds IS NULL "
-            "AND p_playoffs IS NOT NULL "
-            "AND is_bye_week = 0 "
-            "THEN 1 ELSE 0 END)"
+        description="expected_odds NULL where a pre-game input exists",
+        sql_full=(
+            "SELECT db_name, COUNT(*) AS fail_count "
+            "FROM {table_prefix}matchup m "
+            "WHERE db_name IN ({league_list}) "
+            "  AND expected_odds IS NULL "
+            "  AND p_playoffs IS NOT NULL "
+            "  AND is_bye_week = 0 "
+            "  AND ((team_projected_points IS NOT NULL AND opponent_projected_points IS NOT NULL) "
+            "    OR EXISTS ("
+            "      SELECT 1 FROM {table_prefix}matchup p "
+            "      WHERE p.db_name = m.db_name AND p.year = m.year "
+            "        AND p.franchise_id = m.franchise_id AND p.week < m.week "
+            "        AND p.team_mu IS NOT NULL)) "
+            "GROUP BY db_name"
         ),
         batch_group="quality",
         cost_tier="cheap",

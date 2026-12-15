@@ -6010,15 +6010,28 @@ class MatchupEnrichmentsMixin:
         Called from playoff_odds_import.py main() after process_parquet_files
         completes, so team_mu / team_sigma are fully populated by then.
 
-        Columns written:
-          expected_spread  = team_mu − opponent_team_mu
-          expected_odds    = logistic-approx normal CDF of the strength
-                             difference (win probability)
-          win_probability  = expected_odds (Yahoo alias)
+        Every value is PRE-GAME. team_mu/team_sigma on a week-w row are the
+        strength estimates AFTER week w (the sim's df_to_date includes week w),
+        so pairing a game with its own week's team_mu leaked the result into
+        the "expected" spread: kmffl 2026 wk2 spreads were exactly the two
+        teams' mean scores through week 2 (Adin-Tani -39.26), and week 1 was
+        a 0.00 / 50% pick'em for every game. The pre-game strength is each
+        team's latest snapshot from an EARLIER week of the same season.
+
+        Columns written (recomputed every run for every game row, so stale
+        values are replaced):
+          expected_spread  = projected margin when both teams have projections
+                             (Yahoo), else pre-game team_mu - opponent team_mu,
+                             else NULL (no projections and no earlier week:
+                             unknown, not a 0.00 pick'em)
+          expected_odds    = logistic-approx normal CDF of the spread over the
+                             pre-game sigmas (a team with no earlier snapshot
+                             uses its own row's sigma: dispersion only)
+          win_probability  = expected_odds (sim column; the platform's own
+                             value lives in win_probability_api)
           underdog_wins    = 1 if expected_odds < 0.5 AND win = 1
           favorite_losses  = 1 if expected_odds > 0.5 AND loss = 1
-
-        Idempotent via `IS NULL` guards on every UPDATE — safe to re-run.
+          win_vs_spread / lose_vs_spread = margin vs expected_spread
         """
         if not self._table_exists("matchup"):
             return 0
@@ -6043,6 +6056,8 @@ class MatchupEnrichmentsMixin:
                 "win_probability": "DOUBLE",
                 "underdog_wins": "INTEGER",
                 "favorite_losses": "INTEGER",
+                "win_vs_spread": "INTEGER",
+                "lose_vs_spread": "INTEGER",
             },
             matchup_cols,
         )
@@ -6050,73 +6065,74 @@ class MatchupEnrichmentsMixin:
 
         total = 0
 
-        # expected_spread = team_mu - opponent_mu (via self-join on same matchup)
-        sql_spread = f"""
+        has_projections = {"team_projected_points", "opponent_projected_points"} <= set(matchup_cols)
+        projected_margin = (
+            "CASE WHEN m.team_projected_points IS NOT NULL"
+            " AND m.opponent_projected_points IS NOT NULL"
+            " THEN m.team_projected_points - m.opponent_projected_points END"
+            if has_projections
+            else "CAST(NULL AS DOUBLE)"
+        )
+        margin = "m.margin" if "margin" in matchup_cols else "(m.team_points - m.opponent_points)"
+
+        # One strength snapshot per team-week, then each team's latest snapshot
+        # from an earlier week (pre_*). own_sigma is the week-1 dispersion fallback.
+        pre_game = f"""
+            SELECT year, week, franchise_id,
+                LAST_VALUE(mu IGNORE NULLS) OVER w AS pre_mu,
+                LAST_VALUE(sigma IGNORE NULLS) OVER w AS pre_sigma,
+                sigma AS own_sigma
+            FROM (
+                SELECT year, week, franchise_id,
+                    MAX(team_mu) AS mu, MAX(team_sigma) AS sigma
+                FROM {matchup_table}
+                WHERE franchise_id IS NOT NULL AND {self._db_filter()}
+                GROUP BY year, week, franchise_id
+            ) snapshots
+            WINDOW w AS (
+                PARTITION BY year, franchise_id ORDER BY week
+                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+            )
+        """
+        sql_pre_game = f"""
             UPDATE {matchup_table} m
-            SET expected_spread = ROUND(m.team_mu - opp.team_mu, 2)
-            FROM {matchup_table} opp
-            WHERE m.year = opp.year AND m.week = opp.week
-              AND m.franchise_id = opp.opponent_franchise_id
-              AND m.opponent_franchise_id = opp.franchise_id
-              AND m.expected_spread IS NULL
-              AND m.team_mu IS NOT NULL AND opp.team_mu IS NOT NULL
+            SET
+                expected_spread = c.spread,
+                expected_odds = c.odds,
+                win_probability = c.odds,
+                underdog_wins = CASE WHEN c.odds IS NULL THEN NULL
+                    WHEN c.odds < 0.5 AND COALESCE(CAST(m.win AS INT), 0) = 1 THEN 1 ELSE 0 END,
+                favorite_losses = CASE WHEN c.odds IS NULL THEN NULL
+                    WHEN c.odds > 0.5 AND COALESCE(CAST(m.loss AS INT), 0) = 1 THEN 1 ELSE 0 END,
+                win_vs_spread = CASE WHEN c.spread IS NULL OR {margin} IS NULL THEN NULL
+                    WHEN {margin} > c.spread THEN 1 ELSE 0 END,
+                lose_vs_spread = CASE WHEN c.spread IS NULL OR {margin} IS NULL THEN NULL
+                    WHEN {margin} < c.spread THEN 1 ELSE 0 END
+            FROM (
+                SELECT g.year, g.week, g.franchise_id, g.opponent_franchise_id,
+                    ROUND(g.spread, 2) AS spread,
+                    CASE WHEN g.spread IS NULL OR g.sd IS NULL THEN NULL
+                        ELSE ROUND(1.0 / (1.0 + EXP(-1.7 * g.spread / GREATEST(g.sd, 0.1))), 4)
+                    END AS odds
+                FROM (
+                    SELECT DISTINCT m.year, m.week, m.franchise_id, m.opponent_franchise_id,
+                        COALESCE({projected_margin}, a.pre_mu - b.pre_mu) AS spread,
+                        SQRT(POW(COALESCE(a.pre_sigma, a.own_sigma), 2)
+                            + POW(COALESCE(b.pre_sigma, b.own_sigma), 2)) AS sd
+                    FROM {matchup_table} m
+                    JOIN ({pre_game}) a
+                      ON a.year = m.year AND a.week = m.week AND a.franchise_id = m.franchise_id
+                    JOIN ({pre_game}) b
+                      ON b.year = m.year AND b.week = m.week AND b.franchise_id = m.opponent_franchise_id
+                    WHERE {self._db_filter("m")}
+                ) g
+            ) c
+            WHERE m.year = c.year AND m.week = c.week
+              AND m.franchise_id = c.franchise_id
+              AND m.opponent_franchise_id = c.opponent_franchise_id
               AND {self._db_filter("m")}
-              AND {self._db_filter("opp")}
         """
-        total += self._execute(sql_spread, "sim_derived: expected_spread")
-
-        # expected_odds = win probability from normal CDF of strength difference
-        # P(win) = Phi((mu_team - mu_opp) / sqrt(sigma_team^2 + sigma_opp^2))
-        # DuckDB doesn't have a normal CDF, so use the logistic approximation:
-        # Phi(x) ≈ 1 / (1 + exp(-1.7 * x))
-        sql_odds = f"""
-            UPDATE {matchup_table} m
-            SET expected_odds = ROUND(
-                1.0 / (1.0 + EXP(-1.7 * (m.team_mu - opp.team_mu)
-                    / GREATEST(SQRT(m.team_sigma * m.team_sigma + opp.team_sigma * opp.team_sigma), 0.1)
-                )), 4)
-            FROM {matchup_table} opp
-            WHERE m.year = opp.year AND m.week = opp.week
-              AND m.franchise_id = opp.opponent_franchise_id
-              AND m.opponent_franchise_id = opp.franchise_id
-              AND m.expected_odds IS NULL
-              AND m.team_mu IS NOT NULL AND opp.team_mu IS NOT NULL
-              AND m.team_sigma IS NOT NULL AND opp.team_sigma IS NOT NULL
-              AND {self._db_filter("m")}
-              AND {self._db_filter("opp")}
-        """
-        total += self._execute(sql_odds, "sim_derived: expected_odds")
-
-        # win_probability = same as expected_odds (Yahoo uses this name)
-        sql_wp = f"""
-            UPDATE {matchup_table}
-            SET win_probability = expected_odds
-            WHERE win_probability IS NULL AND expected_odds IS NOT NULL
-              AND {self._db_filter()}
-        """
-        total += self._execute(sql_wp, "sim_derived: win_probability")
-
-        # underdog_wins = 1 when expected_odds < 0.5 AND win = 1
-        sql_uw = f"""
-            UPDATE {matchup_table}
-            SET underdog_wins = CASE
-                WHEN expected_odds < 0.5 AND COALESCE(CAST(win AS INT), 0) = 1 THEN 1
-                ELSE 0 END
-            WHERE underdog_wins IS NULL AND expected_odds IS NOT NULL
-              AND {self._db_filter()}
-        """
-        total += self._execute(sql_uw, "sim_derived: underdog_wins")
-
-        # favorite_losses = 1 when expected_odds > 0.5 AND loss = 1
-        sql_fl = f"""
-            UPDATE {matchup_table}
-            SET favorite_losses = CASE
-                WHEN expected_odds > 0.5 AND COALESCE(CAST(loss AS INT), 0) = 1 THEN 1
-                ELSE 0 END
-            WHERE favorite_losses IS NULL AND expected_odds IS NOT NULL
-              AND {self._db_filter()}
-        """
-        total += self._execute(sql_fl, "sim_derived: favorite_losses")
+        total += self._execute(sql_pre_game, "sim_derived: pre-game spread/odds and dependents")
 
         return total
 

@@ -412,12 +412,12 @@ def _cands(literal, votes, total=False):
     return out
 
 
-def solve(body, total, limit=20000):
+def solve(body, total, limit=20000, fixed=None):
     """the column solver: choose one candidate per player cell (and for the TOTALS cell) so the rows sum to the total.
     Unique solution with the fewest changes from the agreed literals -> {index: value} (+ 'TOTAL'), else None"""
     import itertools
     cells = [(i, _cands(l, v)) for i, l, v in body]
-    tot = _cands(*total, total=True)
+    tot = [int(fixed)] if fixed is not None else _cands(*total, total=True)     # fixed: an outside total (team sheet)
     if not tot or any(not c for _, c in cells):
         return None
     n = 1

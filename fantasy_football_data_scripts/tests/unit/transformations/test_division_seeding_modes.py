@@ -180,3 +180,18 @@ def test_a_refresh_reads_the_same_history_a_full_import_does():
     with registered_division_seeding_history(_season(2025, "abcd", byes="ad")):
         assert division_seeding_mode("yahoo", history=active, year=2026) == DIVISION_WINNERS_FIRST
 
+
+def test_the_playoff_sim_shares_the_one_division_seeding_registry():
+    """playoff_odds_import imported playoff_helpers as transformations.matchup...,
+    a second module copy with its own registry, so the refresh sims kept seeding
+    kmffl's division winner Jason into the bye after the seeds were fixed."""
+    from multi_league.transformations.matchup import playoff_odds_import
+    from multi_league.transformations.matchup.modules import playoff_helpers
+
+    assert playoff_odds_import.division_seeding_mode is playoff_helpers.division_seeding_mode
+    active = _season(2026, "abcd")
+    with registered_division_seeding_history(_season(2025, "abcd", byes="ab")):
+        playoff_odds_import._DIVISION_MODE_CACHE.clear()
+        assert playoff_odds_import._season_division_mode(active, active, 2026) != DIVISION_WINNERS_FIRST
+    playoff_odds_import._DIVISION_MODE_CACHE.clear()
+

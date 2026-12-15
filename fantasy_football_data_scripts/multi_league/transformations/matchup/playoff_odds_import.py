@@ -21,7 +21,7 @@ setup_module_path()
 
 from core.league_context import LeagueContext
 from multi_league.core.identity import get_manager_col
-from transformations.matchup.modules.playoff_helpers import (
+from multi_league.transformations.matchup.modules.playoff_helpers import (
     canonicalize,
     wins_points_to_date,
     rank_and_seed,

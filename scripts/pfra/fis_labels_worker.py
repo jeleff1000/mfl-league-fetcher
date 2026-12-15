@@ -137,9 +137,15 @@ def main():
             status[key] = st
             if i % 10 == 0:
                 print(i, len(meta), key, st, flush=True)
-    (pd.concat(cells, ignore_index=True) if cells else pd.DataFrame(columns=["panel", "section", "row", "col", "total", "literal", "votes", "solved", "key"])
+    # empty tables TYPED (12-15: an all-NO_SECTIONS shard's untyped empty table turned 'total' into object on concat)
+    (pd.concat(cells, ignore_index=True) if cells else pd.DataFrame({
+        "panel": pd.Series(dtype=str), "section": pd.Series(dtype=str), "row": pd.Series(dtype="int64"),
+        "col": pd.Series(dtype=str), "total": pd.Series(dtype=bool), "literal": pd.Series(dtype=str),
+        "votes": pd.Series(dtype=str), "solved": pd.Series(dtype=str), "key": pd.Series(dtype=str)})
      ).to_parquet(out / "fis_cells.parquet", index=False)
-    (pd.concat(checks, ignore_index=True) if checks else pd.DataFrame(columns=["panel", "section", "col", "check", "cells", "key"])
+    (pd.concat(checks, ignore_index=True) if checks else pd.DataFrame({
+        "panel": pd.Series(dtype=str), "section": pd.Series(dtype=str), "col": pd.Series(dtype=str),
+        "check": pd.Series(dtype=str), "cells": pd.Series(dtype="int64"), "key": pd.Series(dtype=str)})
      ).to_parquet(out / "fis_checks.parquet", index=False)
     pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading"]
                  ).to_parquet(out / "fis_cols.parquet", index=False)

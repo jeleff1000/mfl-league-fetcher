@@ -467,11 +467,18 @@ def _avg_votes(C):
                 C.loc[r.Index, "votes"] = f"{r.votes}|{ns[0]}" if r.votes else str(ns[0])
 
 
+def as_bool(s):
+    """a 'total' column however it was stored (bool, 0/1, 'true'/'false', object after an empty shard's concat) -> bool
+    (12-15: an all-NO_SECTIONS shard wrote an untyped empty table; concatenated, ~total turned Python bools into -1/-2)"""
+    return s.map(lambda v: str(v).strip().lower() in ("true", "1", "1.0"))
+
+
 def checks(C):
     """per panel x section x additive column: player rows sum == the TOTALS row -> PROVEN; a column that misses is
     SOLVED when exactly one least-change choice among its cells' CRNN votes makes it sum (the repaired literals are
     written back into C as 'solved'); a blank player cell counts 0 (blank != a value, but it adds nothing to a total)"""
     out = []
+    C["total"] = as_bool(C.total)
     C["solved"] = None
     _avg_votes(C)
     for (p, s, col), g in C[C.col.isin(ADDITIVE)].groupby(["panel", "section", "col"]):
@@ -513,6 +520,7 @@ def lg_proofs(C, K):
     if "key" not in K and len(C):                     # one page's checks (checks() returns no key)
         K = K.assign(key=C.key.iloc[0])
     ok = {(r.key, r.panel, r.section, r.col) for r in K[K.check.isin(["PROVEN", "SOLVED"])].itertuples()}
+    C = C.assign(total=as_bool(C.total))
     out = []
     for (key, p, s), g in C[C.section.isin(list(COUNT))].groupby(["key", "panel", "section"]):
         if "LG" not in SECTIONS[s]:

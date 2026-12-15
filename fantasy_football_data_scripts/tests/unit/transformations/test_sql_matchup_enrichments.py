@@ -5331,11 +5331,11 @@ def test_schedule_name_link_fills_missing_opponents_but_never_overrides_a_pairin
     assert got[(13, "turk")] == "darryl" and got[(13, "darryl")] == "turk"
 
 
-def test_cumulative_records_syncs_in_season_final_playoff_seed_to_latest_week(tmp_path):
+def test_cumulative_records_syncs_final_playoff_seed_to_latest_week(tmp_path):
     """kmffl 2026 (Joe 12-15): each refresh froze that day's seed onto only the
-    rows it fetched, so older rows kept older freezes. In-season every row must
-    carry the latest seed; a season with a played playoff game is left to the
-    bracket tracer."""
+    rows it fetched, so older rows kept older freezes. Every row must carry the
+    franchise-season's latest seed, including a season whose playoffs started
+    with platform-supplied seeds (ESPN fantasy 2026 skips the bracket tracer)."""
     db_name = "matchup_seed_sync_test"
     conn = duckdb.connect(str(tmp_path / f"{db_name}.duckdb"))
     conn.execute("CREATE SCHEMA IF NOT EXISTS public")
@@ -5361,7 +5361,8 @@ def test_cumulative_records_syncs_in_season_final_playoff_seed_to_latest_week(tm
         for fid, win, pts in results:
             rows.append((fid, 2026, week, win, 1 - win, 0, pts, 0, 0, None, None, None, None, None,
                          stale[fid] if week < 3 else None, None))
-    # 2025 with a played playoff game: the tracer's seeds stay as written.
+    # 2025, ESPN-style: playoffs played, stale week-1 seeds, the API's final
+    # seeds on the latest (playoff) rows.
     rows += [
         ("A", 2025, 1, 1, 0, 0, 100.0, 0, 0, None, None, None, None, None, 2, 2),
         ("B", 2025, 1, 0, 1, 0, 90.0, 0, 0, None, None, None, None, None, 1, 1),
@@ -5390,5 +5391,5 @@ def test_cumulative_records_syncs_in_season_final_playoff_seed_to_latest_week(tm
 
     # After week 3: D 2-1 292, A 2-1 283, B 2-1 269, C 0-3. One seed per team, on every row.
     assert seeds_2026 == [("A", [2], 2), ("B", [3], 3), ("C", [4], 4), ("D", [1], 1)]
-    assert seeds_2025 == [("A", 1, 2), ("B", 1, 1), ("A", 3, 1), ("B", 3, 2)]
+    assert seeds_2025 == [("A", 1, 1), ("B", 1, 2), ("A", 3, 1), ("B", 3, 2)]
 

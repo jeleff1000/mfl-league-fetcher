@@ -6896,29 +6896,24 @@ class MatchupEnrichmentsMixin:
         return total
 
     def _sync_in_season_final_playoff_seeds(self, matchup_table: str, matchup_cols: set[str]) -> int:
-        """Give every row of an in-progress season its franchise's latest final_playoff_seed.
+        """Give every row of a franchise-season its latest final_playoff_seed.
 
         The freeze above only fills NULL rows (so it never overwrites the bracket
-        tracer's authoritative seeds). In-season that left a staircase: each
-        refresh's newly fetched weeks got that day's seed while older rows kept
-        older freezes. kmffl 2026: weeks 1-10 carried the week-11 seed and week w
+        tracer's seeds), which left stale values on rows a refresh did not
+        re-fetch. kmffl 2026: weeks 1-10 carried the week-11 seed and week w
         carried week w+1's, so matchup_season's MAX picked stale seeds and the
-        playoff sim's per-team seed read could see a mixed field. The field is
-        one value per franchise-season; until a playoff game has been played (the
-        bracket tracer owns the season after that) the latest row's value wins.
+        playoff sim's per-team seed read saw a mixed field. ESPN (fantasy 2026)
+        kept stale weeks 1-10 into its playoffs because it supplies seeds via the
+        API and skips the bracket tracer.
+
+        final_playoff_seed is one value per franchise-season and the latest
+        row's value wins. That is safe in every pass: the tracer runs between
+        the pre- and post-bracket passes and rewrites each playoff team's
+        season, so those are already uniform, while the latest row of any other
+        team holds the current freeze or the platform's own seed.
         """
         if "final_playoff_seed" not in matchup_cols:
             return 0
-        playoffs_played = ""
-        if "is_playoffs" in matchup_cols and "team_points" in matchup_cols:
-            playoffs_played = f"""
-              AND NOT EXISTS (
-                  SELECT 1 FROM {matchup_table} p
-                  WHERE p.year = m.year
-                    AND COALESCE(CAST(p.is_playoffs AS INT), 0) = 1
-                    AND COALESCE(p.team_points, 0) > 0
-                    AND {self._db_filter("p")}
-              )"""
         sql = f"""
             UPDATE {matchup_table} m SET final_playoff_seed = latest.seed
             FROM (
@@ -6933,9 +6928,9 @@ class MatchupEnrichmentsMixin:
             WHERE m.year = latest.year
               AND m.franchise_id = latest.franchise_id
               AND m.final_playoff_seed IS DISTINCT FROM latest.seed
-              AND {self._db_filter("m")}{playoffs_played}
+              AND {self._db_filter("m")}
         """
-        return self._execute(sql, "cumulative_records: Sync in-season final playoff seeds to the latest week")
+        return self._execute(sql, "cumulative_records: Sync final playoff seeds to each franchise-season's latest week")
 
     def manager_season_ppg(self) -> int:
         """Calculate running season PPG (mean + median) per manager.

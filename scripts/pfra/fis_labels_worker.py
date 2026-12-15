@@ -12,6 +12,7 @@ Inputs: --pages <shard>.tar (<key>.pdf + pages.json: key -> {rot, game, rosters,
 Outputs (--out): fis_cells.parquet (key, panel, section, row, col, total, literal, votes), fis_checks.parquet (key,
 panel, section, col, check, cells), fis_status.json (key -> OK | NO_SECTIONS n | ERROR ...), fis_meta.json,
         fis_cols.parquet (key, panel, section, col, x0, x1, heads, heading = fis_labels.heading_check),
+        fis_rows.parquet (key, panel, section, row, y0, y1, total, nx0, nx1 = name column, ph = rendered height),
         with --names: fis_names_<tag>.parquet (key, occ16, page, side, sec, row, ink, boxscore_id, nfl_team,
         NFL_player_id, player, ll, form) - every inked label-row name cell scored against both rosters
     python fis_labels_worker.py --pages shard_00.tar --model crnn_team_r1.pt --out out
@@ -110,7 +111,7 @@ def main():
         import grid_worker as GW
         for p in sorted(Path(a.names).glob("*.pt")):
             n = GW.NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
-    status, cells, checks, nsc, colrecs = {}, [], [], {t: [] for t in nets}, []
+    status, cells, checks, nsc, colrecs, rowrecs = {}, [], [], {t: [] for t in nets}, [], []
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
@@ -118,6 +119,12 @@ def main():
                 st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net)
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
+                    for sec in G:          # where each row was cut (page rendered W0 wide): crops can be re-cut later
+                        rr = list(sec["rows"]) + ([sec["totals"]] if sec["totals"] else [])
+                        rowrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], row=i, y0=int(a), y1=int(b),
+                                         total=bool(sec["totals"]) and i == len(rr) - 1, nx0=int(sec["name_col"][0]),
+                                         nx1=int(sec["name_col"][1]), ph=int(img.shape[0]))
+                                    for i, (a, b) in enumerate(rr)]
                     for sec in G:          # where each column was placed, the headings read over it, its name check
                         hc = FL.heading_check(sec["section"], sec["heads"])
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
@@ -136,6 +143,8 @@ def main():
      ).to_parquet(out / "fis_checks.parquet", index=False)
     pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading"]
                  ).to_parquet(out / "fis_cols.parquet", index=False)
+    pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]
+                 ).to_parquet(out / "fis_rows.parquet", index=False)
     for tag, recs in nsc.items():
         pd.DataFrame(recs, columns=["key", "occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id",
                                     "player", "ll", "form"]).to_parquet(out / f"fis_names_{tag}.parquet", index=False)

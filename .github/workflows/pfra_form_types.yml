@@ -131,8 +131,8 @@ jobs:
           [ $fail -eq 0 ] || { echo "$fail census runs could not be downloaded"; exit 1; }
       - name: Form types
         run: |
-          python -m pip install --no-cache-dir scipy==1.16.3
-          python scripts/pfra/form_types.py --census census --heads heads --out out --through 2100
+          python -m pip install --no-cache-dir scipy==1.16.3 scikit-learn==1.8.0
+          python scripts/pfra/form_types.py --census census --heads heads --out out --through 2100 --labels scripts/pfra/form_type_labels.json
       - uses: actions/upload-artifact@v4
         with:
           name: pfra-form-types-${{ inputs.census_prefix }}

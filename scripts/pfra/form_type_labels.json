@@ -1,0 +1,17 @@
+{
+  "what": "Form-type labels for pages the filing could not name (12-14). source joe = Joe's ruling; claude = Claude's read of the page image, shown to Joe and not contested. Scores the form-type catalog (form_types.py).",
+  "labels": {
+    "1f43874a81f23942p008": {"type": "INDIVIDUAL_STATS_TYPED", "season": 1958, "source": "claude", "note": "typed sections: punting, punt / kickoff returns, interceptions, fumbles"},
+    "42c4f7c4a98fdbd2p001": {"type": "TEAM_AND_PLAYER_STATS", "season": 1946, "source": "joe", "note": "team stats with player stats; scanned sideways - readable once rotated"},
+    "96b1dd53214ed87ap001": {"type": "SEASON_SUMMARY", "season": 1947, "source": "claude", "note": "printed league season summary: standings, team statistics, leaders - not a game page"},
+    "6b1403805dd5761cp194": {"type": "PLAY_BY_PLAY_TYPED", "season": 1966, "source": "claude"},
+    "3ec498044c57f552p002": {"type": "UNKNOWN", "season": 1963, "source": "joe", "note": "too faint to tell"},
+    "00aa728a1310d87dp009": {"type": "PLAY_BY_PLAY_TYPED", "season": 1962, "source": "claude"},
+    "0d144ed94ed9384dp012": {"type": "DRIVE_CHART_HANDWRITTEN", "season": 1976, "source": "claude", "note": "scanned sideways"},
+    "a0bbecb74f8f3106p011": {"type": "SCHEDULE", "season": 1977, "source": "joe"},
+    "94a2afdcaecec0f4p018": {"type": "DEFENSIVE_UNOFFICIAL", "season": 1977, "source": "claude", "note": "filed as TEAM_STATS"},
+    "1f42309e0b3e4066p001": {"type": "GAME_SUMMARY_LINEUPS", "season": 1989, "source": "claude", "note": "NFL game summary: lineups, officials, scoring"},
+    "789cfaed1f720d3dp009": {"type": "DEFENSIVE_UNOFFICIAL", "season": 1978, "source": "joe", "note": "very faint"},
+    "a0dfe1106771e05ep010": {"type": "DRIVE_CHART_TYPED", "season": 1985, "source": "claude"}
+  }
+}

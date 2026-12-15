@@ -120,10 +120,16 @@ def geometry(img, words, why=None):
         if len(vx) >= 2:
             px0, px1 = vx[0], vx[-1]
         for s, ly0, ty0, ty1, nxt in B:
-            top = int(ly0 * H) - 8
-            bot = int(ty1 * H) + 12 if ty1 else int(nxt * H) - 4
+            # the window starts well above the label (12-15, 7 of 18 failing columns on 80 pages: with the label set low
+            # in its header row the row's top rule fell outside an 8 px margin, no band held the label, and the FIRST
+            # PLAYER ROW became the header - that player was never read)
+            top = int(ly0 * H) - max(8, int(0.012 * H))
+            bot = int(ty1 * H) + max(12, int(0.01 * H)) if ty1 else int(nxt * H) - 4    # (12-15) the TOTALS row's bottom rule
             hy = [y for y in rules(img, "h", px0, px1, top, bot, 0.5)]
-            vxs = rules(img, "v", px0, px1, top, bot, 0.35)
+            # column rules over the label-to-TOTALS window as before: the wider row window let rules that stop at the
+            # section edge fall under the 35% profile cut (12-15: 21 of 805 sections lost their columns)
+            vxs = rules(img, "v", px0, px1, int(ly0 * H) - 8,
+                        int(ty1 * H) + 12 if ty1 else int(nxt * H) - 4, 0.35)
             ncol = len(SECTIONS[s])
             if len(hy) < 2:
                 why.append((p, s, f"rows: {len(hy)} rules")); continue
@@ -139,13 +145,8 @@ def geometry(img, words, why=None):
             val = iv[wide + 1:] if name_iv else iv
             med = float(np.median([b - a for a, b in val])) if val else 0
             val = [(a, b) for a, b in val if b - a >= 0.45 * med]
-            if len(val) == ncol - 1 and val:
-                wd = int(np.median([b - a for a, b in val]))
-                val = val + [(val[-1][1], min(W - 1, val[-1][1] + wd))]
-            if len(val) < ncol:
-                why.append((p, s, f"columns: {len(val)} value intervals for {ncol}")); continue
-            cols = val[-ncol:]
-            name_col = (name_iv[0], cols[0][0]) if name_iv else (px0, cols[0][0])
+            if not val:
+                why.append((p, s, "columns: no value intervals")); continue
             # rows: bands between consecutive rules below the header row; the TOTALS row is the band holding its label
             bnds = [(a, b) for a, b in zip(hy, hy[1:]) if b - a > 0.006 * H]
             if not bnds:
@@ -154,22 +155,37 @@ def geometry(img, words, why=None):
             # header row was missed, the header band swallowed the one passer's row and his values were never read);
             # a band much taller than the section's rows holds a missed rule: split at the row height
             lc = (ly0 * H + 4)
-            hi = next((i for i, (a, b) in enumerate(bnds) if a - 6 <= lc <= b + 6), 0)
+            hi = next((i for i, (a, b) in enumerate(bnds) if a - 6 <= lc <= b + 6), None)
             # the ROW HEIGHT from the low end of the band heights (merged bands must not set it: with most rules missed the
             # median band was itself a merge and nothing split)
             hts = [b - a for a, b in bnds if b - a >= 0.012 * H]
             med = float(np.percentile(hts, 25)) if len(hts) > 2 else float(min(b - a for a, b in bnds))
             fixed = []
-            for a, b in bnds:
-                n = int(round((b - a) / med)) if med > 0 else 1
+            for i, (a, b) in enumerate(bnds):
+                r = (b - a) / med if med > 0 else 1
+                # the HEADER band is split only when it holds a whole extra row (>= 1.75 rows): a header of two-line
+                # column labels (FUMBLES 'OWN REC.', PASSING 'TKD YDS' / 'Had Int') is ~1.5 rows tall and its lower
+                # half was read as a player row (12-15: '411' from 'FUM.')
+                n = int(r + 0.25) if i == hi else int(round(r))
                 if n >= 2:
                     step = (b - a) / n
-                    fixed += [(int(a + i * step), int(a + (i + 1) * step)) for i in range(n)]
+                    fixed += [(int(a + k * step), int(a + (k + 1) * step)) for k in range(n)]
                 else:
                     fixed.append((a, b))
             bnds = fixed
-            hi = next((i for i, (a, b) in enumerate(bnds) if a - 6 <= lc <= b + 6), hi)
-            header, body = bnds[hi], bnds[hi + 1:]
+            hi2 = next((i for i, (a, b) in enumerate(bnds) if a - 6 <= lc <= b + 6), None)
+            if hi2 is not None:
+                header, body = bnds[hi2], bnds[hi2 + 1:]
+            elif lc < bnds[0][0]:
+                # the label sits above every band (its header row's top rule not found): the header is the strip above
+                # the first band and EVERY band is a player row - never the first player row as the header
+                header, body = (max(0, int(ly0 * H) - 8), bnds[0][0]), bnds
+            else:
+                why.append((p, s, "rows: the label is in no band")); continue
+            # a SHORT band right under the header is the header's own second line (12-15: FUMBLES prints 'OWN' / 'OPP.'
+            # over REC. YDS. TD with a rule beneath - a 24 px strip under a 54 px row height became a 'player row')
+            while body and body[0][1] - body[0][0] < 0.6 * med:
+                header, body = (header[0], body[0][1]), body[1:]
             totals = None
             if ty0 is not None:
                 tc = (ty0 + ty1) / 2 * H
@@ -182,8 +198,96 @@ def geometry(img, words, why=None):
                 totals = body[-1]; body = body[:-1]
             if not body and totals is None:
                 why.append((p, s, "rows: no player rows and no TOTALS row")); continue
-            out.append(dict(panel=p, section=s, header=header, rows=body, totals=totals, cols=cols, name_col=name_col))
+            # the value COLUMNS, placed by the typed column headings in the header band (12-15)
+            hw = [((x0 + x1) / 2 * W, x0 * W, x1 * W, str(t)) for t, x0, y0, x1, y1 in
+                  words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                  if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and val[0][0] - 4 <= (x0 + x1) / 2 * W <= val[-1][1] + 4]
+            cols = _cols_by_headings(val, ncol, sorted(hw), W, SECTIONS[s])
+            if cols is None:
+                why.append((p, s, f"columns: {len(val)} value intervals for {ncol}")); continue
+            name_col = (name_iv[0], cols[0][0]) if name_iv else (px0, cols[0][0])
+            # the heading words read over each chosen column (its proof of NAME: heading_check)
+            heads = [" ".join(str(t) for t, x0, y0, x1, y1 in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                              if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and a <= (x0 + x1) / 2 * W <= b)
+                     for a, b in cols]
+            out.append(dict(panel=p, section=s, header=header, rows=body, totals=totals, cols=cols, name_col=name_col,
+                            heads=heads))
     return out
+
+
+def _cols_by_headings(val, ncol, hw, W, codes=None):
+    """the section's ncol value columns from its rule intervals `val` (left to right) and the typed column headings
+    `hw` [(x centre, x0, x1) px] read in its header band (12-15, failing columns read by eye: a faint or dithered rule
+    missed between NO. and YARDS merged two columns, and an interval beyond the last column took the rightmost slot -
+    every column one place off):
+      1. an interval at least 1.6x the median width holding two headings set clearly apart (centres > 0.6 median
+         width, no overlap) is two columns: cut midway between them ('NET / YARDS', 'OWN / REC.' stack; 'IN 20' is close)
+      2. one interval short at the outer edge = a cut page: closed at the median width (as before)
+      3. the ncol consecutive intervals whose headings NAME the most of their columns (HEAD_VOCAB; 12-15: by presence
+         alone a window pushed right past an unread 'NO.' / 'FUM.' tied the true one and the rightmost won - 77 of 798
+         sections misplaced); then the most headings; then the rightmost, as before
+    hw: [(x centre, x0, x1[, text])]; codes: the section's column codes (for the text match)
+    -> [(x0, x1)] * ncol, or None"""
+    wmed = float(np.median([b - a for a, b in val]))
+    out = []
+    for a, b in val:
+        inside = [w for w in hw if a <= w[0] <= b]
+        cuts = []
+        if b - a >= 1.6 * wmed:
+            for l, r in zip(inside, inside[1:]):
+                if r[0] - l[0] > 0.6 * wmed and r[1] > l[2]:
+                    cuts.append(int((l[2] + r[1]) / 2))
+        edges = [a] + cuts + [b]
+        out += list(zip(edges, edges[1:]))
+    if len(out) == ncol - 1:
+        wd = int(np.median([b - a for a, b in out]))
+        out = out + [(out[-1][1], min(W - 1, out[-1][1] + wd))]
+    if len(out) < ncol:
+        return None
+    has = [any(a <= w[0] <= b for w in hw) for a, b in out]
+    toks = [[t for w in hw if a <= w[0] <= b and len(w) > 3 for t in _tokens(w[3])] for a, b in out]
+
+    def named(i):
+        if not codes:
+            return 0
+        return sum(1 for j, code in enumerate(codes)
+                   if any(any(t.startswith(v) for v in HEAD_VOCAB[code]) for t in toks[i + j]))
+    best = max(range(len(out) - ncol + 1), key=lambda i: (named(i), sum(has[i:i + ncol]), i))
+    return out[best:best + ncol]
+
+
+HEAD_VOCAB = {"ATT": ("ATT",), "COMP": ("COMP", "CMP"), "YDS": ("YARD", "YDS", "NET"), "AVG": ("AVG", "AVE"),
+              "LG": ("LG", "LONG", "GAIN"), "TD": ("TD",), "INT": ("INT", "HAD"), "TKD": ("TKD", "YDS"), "NO": ("NO",),
+              "FC": ("FC",), "TB": ("TB",), "IN20": ("IN", "20"), "FUM": ("FUM",), "OWNREC": ("OWN", "REC"),
+              "OWNYDS": ("YDS", "YARD"), "OWNTD": ("TD",), "OPPREC": ("OPP", "REC"), "OPPYDS": ("YDS", "YARD"),
+              "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS")}
+
+
+def _tokens(text):
+    """OCR words -> tokens: punctuation dropped WITHOUT splitting ('L.G.' -> LG; 'COMP.YAADS' stays one merged token)"""
+    return [t for t in re.sub(r"[^A-Z0-9 ]", "", str(text).upper()).split() if t]
+
+
+def heading_check(section, heads):
+    """the column NAMES against the headings read over them (12-15: a whole column read one place off still adds up to
+    its own printed total - the totals proof cannot see it). A column is WRONG when its heading words name another
+    column of the section and none of its own; unread headings are no evidence.
+    -> 'OK' | 'UNREAD' (no column's heading read) | 'WRONG <col>'"""
+    codes = SECTIONS[section]
+    seen = 0
+    for code, h in zip(codes, heads):
+        toks = _tokens(h)
+        if not toks:
+            continue
+        seen += 1
+        # its OWN name anywhere in a token (OCR merges neighbours: 'TDLG.' over LG, 'COMP.YAADS' over YARDS); ANOTHER
+        # column's name only as a clean token (the word itself, at most 2 letters of noise)
+        mine = any(any(v in t for v in HEAD_VOCAB[code]) for t in toks)
+        other = any(any(t.startswith(v) and len(t) <= len(v) + 2 for v in HEAD_VOCAB[c]) for c in codes if c != code
+                    for t in toks)
+        if other and not mine:
+            return f"WRONG {code}"
+    return "OK" if seen else "UNREAD"
 
 
 ADDITIVE = {"ATT", "YDS", "TD", "COMP", "INT", "NO", "FC", "TB", "IN20", "FUM", "OWNREC", "OWNYDS", "OWNTD", "OPPREC",
@@ -239,13 +343,29 @@ def _minus(cc):
     return w >= 2 * h and h <= 0.35 * tall and x + w <= rest_x0 + 3 and 0.25 * H <= y + h / 2 <= 0.8 * H
 
 
-def _cands(literal, votes):
-    """a cell's candidate values: its agreed literal first, then each CRNN vote (a dash = 0); integers only"""
+def _cands(literal, votes, total=False):
+    """a cell's candidate values: its agreed literal first, then each CRNN vote (a dash = 0); integers only.
+    12-15 (failing columns on 80 pages, read by eye):
+      - a cell with NO agreed reading and an EMPTY vote may be blank (a speck one vote read as '8'): + 0
+      - a TOTALS cell may have lost a '1': the rule stripper takes a straight '1' set against the column rule for a rule
+        ('157' read '57', '15' read '5', '51' read '5') - + each reading with a '1' inserted, AFTER the readings (a
+        changed total costs one change, and the solution must still be the unique least-change one)"""
     out = []
-    for v in [literal] + (str(votes).split("|") if votes else []):
+    vs = str(votes).split("|") if votes else []
+    for v in [literal] + vs:
         v = "0" if v == "-" else v
         if v is not None and re.fullmatch(r"-?\d{1,3}", str(v)) and int(v) not in out:
             out.append(int(v))
+    if literal is None and any(v == "" for v in vs) and 0 not in out:
+        out.append(0)
+    if total:
+        for v in list(out):
+            s = str(v)
+            if 0 < v and len(s) <= 2:          # never a 0 total: a misread body '1' must not prove a zero column
+                for k in range(len(s) + 1):
+                    w = int(s[:k] + "1" + s[k:])
+                    if w not in out:
+                        out.append(w)
     return out
 
 
@@ -254,7 +374,7 @@ def solve(body, total, limit=20000):
     Unique solution with the fewest changes from the agreed literals -> {index: value} (+ 'TOTAL'), else None"""
     import itertools
     cells = [(i, _cands(l, v)) for i, l, v in body]
-    tot = _cands(*total)
+    tot = _cands(*total, total=True)
     if not tot or any(not c for _, c in cells):
         return None
     n = 1
@@ -279,12 +399,38 @@ def solve(body, total, limit=20000):
     return sol
 
 
+AVG_OF = {"RUSHING": "ATT", "PUNTING": "NO"}      # sections printing AVG = YDS / count per row
+
+
+def _avg_votes(C):
+    """a row's AVG and YDS give its count (12-15: rushing '1' read '4' beside 14 yards at 14.0): the one count n in 1..60
+    with YDS / n within rounding of AVG is added to the count cell's votes - a CANDIDATE only; the column must still add
+    up to its printed total with a unique least-change choice. Never creates a cell (blank stays blank)."""
+    for (p, s), g in C[C.section.isin(list(AVG_OF))].groupby(["panel", "section"]):
+        cnt = AVG_OF[s]
+        by = {(int(r.row), r.col): r for r in g.itertuples()}
+        for (i, col), r in by.items():
+            if col != cnt or r.total:
+                continue
+            y, a = by.get((i, "YDS")), by.get((i, "AVG"))
+            try:
+                yv, av = int(y.literal), float(a.literal)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if av == 0:
+                continue
+            ns = [n for n in range(1, 61) if abs(yv / n - av) <= 0.051]
+            if len(ns) == 1 and str(ns[0]) not in str(r.votes).split("|"):
+                C.loc[r.Index, "votes"] = f"{r.votes}|{ns[0]}" if r.votes else str(ns[0])
+
+
 def checks(C):
     """per panel x section x additive column: player rows sum == the TOTALS row -> PROVEN; a column that misses is
     SOLVED when exactly one least-change choice among its cells' CRNN votes makes it sum (the repaired literals are
     written back into C as 'solved'); a blank player cell counts 0 (blank != a value, but it adds nothing to a total)"""
     out = []
     C["solved"] = None
+    _avg_votes(C)
     for (p, s, col), g in C[C.col.isin(ADDITIVE)].groupby(["panel", "section", "col"]):
         t = g[g.total]
         body = g[~g.total]
@@ -300,6 +446,50 @@ def checks(C):
             C.loc[t.index[0] if i == "TOTAL" else i, "solved"] = str(v)
         out.append((p, s, col, "SOLVED", len(body)))
     return pd.DataFrame(out, columns=["panel", "section", "col", "check", "cells"])
+
+
+COUNT = {"RUSHING": "ATT", "PASSING": "COMP", "PASS RECEIVING": "NO", "INTERCEPTIONS": "NO", "PUNTING": "NO",
+         "PUNT RETURNS": "NO", "KICKOFF RETURNS": "NO"}     # one of these in a row = one play: its long IS its yards
+
+
+def _val(r):
+    v = r.solved if isinstance(getattr(r, "solved", None), str) and r.solved else r.literal
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def lg_proofs(C, K):
+    """LONG cells proven by the page's own arithmetic (12-15; LG is not additive, so no column check covers it).
+    C: one or more pages' cells (with 'solved' from checks), K: their column checks (key, panel, section, col, check).
+      ONE_PLAY  the row's count (ATT / COMP / NO) is 1 and its YDS equals its LG, count and yards both in columns proven
+                against their printed totals
+      MAX       the TOTALS row's LG equals exactly one player's LG and no player's LG exceeds it
+    -> DataFrame(key, panel, section, row, rule)"""
+    if "key" not in K and len(C):                     # one page's checks (checks() returns no key)
+        K = K.assign(key=C.key.iloc[0])
+    ok = {(r.key, r.panel, r.section, r.col) for r in K[K.check.isin(["PROVEN", "SOLVED"])].itertuples()}
+    out = []
+    for (key, p, s), g in C[C.section.isin(list(COUNT))].groupby(["key", "panel", "section"]):
+        if "LG" not in SECTIONS[s]:
+            continue
+        cell = {(int(r.row), r.col): _val(r) for r in g.itertuples()}
+        body = sorted({int(r.row) for r in g.itertuples() if not r.total})
+        lg = {i: cell.get((i, "LG")) for i in body if cell.get((i, "LG")) is not None}
+        cnt, yds = COUNT[s], "YDS"
+        proven = {}
+        if (key, p, s, cnt) in ok and (key, p, s, yds) in ok:
+            for i, v in lg.items():
+                if cell.get((i, cnt)) == 1 and cell.get((i, yds)) == v:
+                    proven[i] = "ONE_PLAY"
+        tot = [cell.get((int(r.row), "LG")) for r in g.itertuples() if r.total and r.col == "LG"]
+        if tot and tot[0] is not None and lg:
+            top = [i for i, v in lg.items() if v == tot[0]]
+            if len(top) == 1 and max(lg.values()) == tot[0]:
+                proven.setdefault(top[0], "MAX")
+        out += [(key, p, s, i, rule) for i, rule in proven.items()]
+    return pd.DataFrame(out, columns=["key", "panel", "section", "row", "rule"])
 
 
 def page_words(key):

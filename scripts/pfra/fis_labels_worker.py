@@ -11,6 +11,7 @@ Inputs: --pages <shard>.tar (<key>.pdf + pages.json: key -> {rot, game, rosters,
         --model crnn_team_r1.pt  [--names <dir of s0synth.pt, s1synth.pt>]
 Outputs (--out): fis_cells.parquet (key, panel, section, row, col, total, literal, votes), fis_checks.parquet (key,
 panel, section, col, check, cells), fis_status.json (key -> OK | NO_SECTIONS n | ERROR ...), fis_meta.json,
+        fis_cols.parquet (key, panel, section, col, x0, x1, heads, heading = fis_labels.heading_check),
         with --names: fis_names_<tag>.parquet (key, occ16, page, side, sec, row, ink, boxscore_id, nfl_team,
         NFL_player_id, player, ll, form) - every inked label-row name cell scored against both rosters
     python fis_labels_worker.py --pages shard_00.tar --model crnn_team_r1.pt --out out
@@ -34,6 +35,7 @@ except ImportError:          # the fleet: def_worker.py is the verbatim copy of 
 
 VER = "f1"
 MIN_SECTIONS = 4
+TOP_PER_TEAM = 3
 
 
 def read_one(pdf: bytes, rot: int, words, net):
@@ -84,7 +86,11 @@ def name_scores(img, G, m, nets):
                 for (nid, pl, f), v in zip(cs, sc):
                     if nid not in best or v > best[nid][0]:
                         best[nid] = (float(v), pl, f)
-                recs += [(side, sec, row, ink, m.get("game"), team, nid, pl, v, f) for nid, (v, pl, f) in best.items()]
+                # the best 3 players per row and team: names_from_scores.match reads only the assigned team's best and
+                # best-different player (and each team's best for the side assignment) - identical identities at 1/11
+                # of the rows (12-15 test: 34 of 34; 12k pages would be ~33M rows per model otherwise)
+                top = sorted(best.items(), key=lambda kv: -kv[1][0])[:TOP_PER_TEAM]
+                recs += [(side, sec, row, ink, m.get("game"), team, nid, pl, v, f) for nid, (v, pl, f) in top]
         out[tag] = recs
     return out
 
@@ -104,7 +110,7 @@ def main():
         import grid_worker as GW
         for p in sorted(Path(a.names).glob("*.pt")):
             n = GW.NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
-    status, cells, checks, nsc = {}, [], [], {t: [] for t in nets}
+    status, cells, checks, nsc, colrecs = {}, [], [], {t: [] for t in nets}, []
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
@@ -112,6 +118,11 @@ def main():
                 st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net)
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
+                    for sec in G:          # where each column was placed, the headings read over it, its name check
+                        hc = FL.heading_check(sec["section"], sec["heads"])
+                        colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
+                                         heads=h, heading=hc)
+                                    for code, (a, b), h in zip(FL.SECTIONS[sec["section"]], sec["cols"], sec["heads"])]
                     for tag, recs in (name_scores(img, G, m, nets) if nets else {}).items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
             except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
@@ -123,6 +134,8 @@ def main():
      ).to_parquet(out / "fis_cells.parquet", index=False)
     (pd.concat(checks, ignore_index=True) if checks else pd.DataFrame(columns=["panel", "section", "col", "check", "cells", "key"])
      ).to_parquet(out / "fis_checks.parquet", index=False)
+    pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading"]
+                 ).to_parquet(out / "fis_cols.parquet", index=False)
     for tag, recs in nsc.items():
         pd.DataFrame(recs, columns=["key", "occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id",
                                     "player", "ll", "form"]).to_parquet(out / f"fis_names_{tag}.parquet", index=False)

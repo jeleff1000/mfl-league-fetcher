@@ -28,7 +28,7 @@ JERSEY_COLS = ("JERSEY", "JERSEY_R")   # the number written before the name / af
 # the reader's version, stored with every page it reads (def_meta.json -> status.ver); a page read by an older version
 # is read again. r2 (12-13): the number AFTER the name (JERSEY_R) - 73,431 of 142,349 inked rows had no number found
 # left of the name; the right end read right 21 / 25 on identified rows (pilot, 24 pages)
-READER_VER = "r2"
+READER_VER = "r3"   # r3 (12-14): label-anchored fallback (def_labels) when the rules fail; r2 OK pages stay done
 W0 = 2550                 # every page is normalised to this width before geometry
 HOME_NAME_PITCHES = 3.15  # the home name column = 3.15 value pitches (measured on 5 editions 1977-88)
 VIS_NAME_PITCHES = 3.6    # the visitor name column is at most this wide
@@ -443,6 +443,16 @@ def main():
                 img = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
                 got = []
                 st, rr = read_page(img, net, got)
+                if (st.startswith("NO_PANELS") or st.startswith("NO_ROWS")) and m.get("heads"):
+                    # r3 (12-14): the page's own rules failed (dithered / faint scans) - read the form from its typed
+                    # headings instead (def_labels.py: columns fitted to the headings, rows from the rule lattice)
+                    import pandas as pd
+
+                    import def_labels as DL
+                    got2 = []
+                    st2, rr2 = DL.read_page(img, pd.DataFrame(m["heads"], columns=["text", "x0", "x1", "y1"]), net, got2)
+                    if st2 == "OK":
+                        st, rr, got = "OK", rr2, got2
                 nm += [(key, sd, r, li, x) for sd, r, li, x in got]
             except Exception as e:  # noqa: BLE001
                 st, rr = f"ERROR {e!r}"[:200], []

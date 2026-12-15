@@ -1,0 +1,138 @@
+"""FINAL INDIVIDUAL STATISTICS read from its label-bound template - the per-page worker (fleet: scripts/pfra/
+fis_labels_worker.py is a verbatim copy; workflow pfra_fis_labels.yml). A SECOND reading of the form beside the grid
+reader: the page's own typed section labels place every section (fis_labels.geometry), every cell is read by the team
+digit CRNN (3 votes), every additive column is checked against its printed TOTALS (and solved from the votes when one
+cell misses), every inked label-row name cell is scored against both team-game rosters by the grid worker's name
+models. Identity and landing stay in the private repo (fis_labels_land.py: a column this reading PROVES that the grid
+reader did not land; the row's player by names_from_scores' two-model vote on these scores, else the grid's match). Round-2 estimate (80 doubtful pages 1976-87):
+881 proven columns the grid did not land, 1,228 player cells, 15.4 a page.
+
+Inputs: --pages <shard>.tar (<key>.pdf + pages.json: key -> {rot, game, rosters, words: [[text, x0, y0, x1, y1]]})
+        --model crnn_team_r1.pt  [--names <dir of s0synth.pt, s1synth.pt>]
+Outputs (--out): fis_cells.parquet (key, panel, section, row, col, total, literal, votes), fis_checks.parquet (key,
+panel, section, col, check, cells), fis_status.json (key -> OK | NO_SECTIONS n | ERROR ...), fis_meta.json,
+        with --names: fis_names_<tag>.parquet (key, occ16, page, side, sec, row, ink, boxscore_id, nfl_team,
+        NFL_player_id, player, ll, form) - every inked label-row name cell scored against both rosters
+    python fis_labels_worker.py --pages shard_00.tar --model crnn_team_r1.pt --out out
+"""
+import argparse
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+import cv2
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fis_labels as FL  # noqa: E402
+
+try:
+    import def_read as DR  # noqa: E402
+except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
+    import def_worker as DR  # noqa: E402
+
+VER = "f1"
+MIN_SECTIONS = 4
+
+
+def read_one(pdf: bytes, rot: int, words, net):
+    img = DR.render(pdf, rot)
+    img = cv2.resize(img, (FL.W0, int(round(img.shape[0] * FL.W0 / img.shape[1]))), interpolation=cv2.INTER_AREA)
+    W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
+    G = FL.geometry(img, W)
+    if len(G) < MIN_SECTIONS:
+        return f"NO_SECTIONS {len(G)}", None, None, img, G
+    C = FL.read_cells(img, G, net)
+    K = FL.checks(C)
+    return "OK", C, K, img, G
+
+
+def name_scores(img, G, m, nets):
+    """IDENTITY for the label rows (12-15: the grid reader's name match covered 11 of 52 candidate cells - the doubtful
+    pages are doubtful largely because their names were not matched): every inked player-name cell of the label
+    geometry scored against both team-game rosters by each name model - the grid worker's own name network, written
+    forms and CTC score (grid_worker.py), so the private side matches label rows with names_from_scores' rule
+    -> {tag: rows (side, sec, row, ink, boxscore_id, nfl_team, NFL_player_id, player, ll, form)}"""
+    import torch
+
+    import grid_worker as GW
+    ros = m.get("rosters") or {}
+    cand = {t: [(nid, pl, f) for nid, pl in rs for f in GW.forms(pl)] for t, rs in ros.items()}
+    crops, meta = [], []
+    for s in G:
+        x0, x1 = int(s["name_col"][0]), int(s["name_col"][1])
+        for k, (y0, y1) in enumerate(s["rows"]):
+            crop = img[y0 + 3:y1 - 2, x0 + 4:x1 + 4]
+            inner = img[y0 + 8:y1 - 6, x0 + 8:x1 - 4]
+            ink = float((inner < 130).mean()) if inner.size else 0.0
+            if ink >= GW.NAME_INK and crop.size:
+                crops.append(cv2.resize(GW.norm_name(crop), (192, 48), interpolation=cv2.INTER_AREA))
+                meta.append((s["panel"], s["section"], str(k), ink))
+    out = {}
+    if not crops or not cand:
+        return out
+    for tag, net in nets.items():
+        with torch.no_grad():
+            LP = torch.cat([net(GW.to_tensor(crops[i:i + 256])).log_softmax(-1) for i in range(0, len(crops), 256)])
+        recs = []
+        for j, (side, sec, row, ink) in enumerate(meta):
+            for team, cs in cand.items():
+                if not cs:
+                    continue
+                sc = GW.ctc_scores(LP[j], [c[2] for c in cs]); best = {}
+                for (nid, pl, f), v in zip(cs, sc):
+                    if nid not in best or v > best[nid][0]:
+                        best[nid] = (float(v), pl, f)
+                recs += [(side, sec, row, ink, m.get("game"), team, nid, pl, v, f) for nid, (v, pl, f) in best.items()]
+        out[tag] = recs
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pages", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
+    a = ap.parse_args()
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    net = DR.load_net(a.model)
+    nets = {}
+    if a.names:
+        import torch
+
+        import grid_worker as GW
+        for p in sorted(Path(a.names).glob("*.pt")):
+            n = GW.NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
+    status, cells, checks, nsc = {}, [], [], {t: [] for t in nets}
+    with tarfile.open(a.pages) as tf:
+        meta = json.load(tf.extractfile("pages.json"))
+        for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
+            try:
+                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net)
+                if C is not None:
+                    cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
+                    for tag, recs in (name_scores(img, G, m, nets) if nets else {}).items():
+                        nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
+            except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
+                st = f"ERROR {e!r}"[:200]
+            status[key] = st
+            if i % 10 == 0:
+                print(i, len(meta), key, st, flush=True)
+    (pd.concat(cells, ignore_index=True) if cells else pd.DataFrame(columns=["panel", "section", "row", "col", "total", "literal", "votes", "solved", "key"])
+     ).to_parquet(out / "fis_cells.parquet", index=False)
+    (pd.concat(checks, ignore_index=True) if checks else pd.DataFrame(columns=["panel", "section", "col", "check", "cells", "key"])
+     ).to_parquet(out / "fis_checks.parquet", index=False)
+    for tag, recs in nsc.items():
+        pd.DataFrame(recs, columns=["key", "occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id",
+                                    "player", "ll", "form"]).to_parquet(out / f"fis_names_{tag}.parquet", index=False)
+    json.dump({"reader": VER}, open(out / "fis_meta.json", "w"))
+    json.dump(status, open(out / "fis_status.json", "w"), indent=0)
+    pd.DataFrame({"key": list(status), "status": list(status.values()), "ver": VER}).to_parquet(out / "fis_status.parquet", index=False)
+    from collections import Counter
+    print("pages", len(status), dict(Counter(s.split(" ")[0] for s in status.values())), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

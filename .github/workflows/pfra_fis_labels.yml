@@ -1,0 +1,97 @@
+name: PFRA FIS label-bound reading (per-page worker)
+
+# The SECOND reading of the typed NFL 'FINAL INDIVIDUAL STATISTICS' form (1960-90), beside the grid reader: the page's
+# own typed section labels place every section, the team digit CRNN reads every cell (3 votes), every additive column is
+# checked against its printed TOTALS; every inked label-row name cell is scored against both team-game rosters with the
+# grid worker's name models. Identity / landing are local joins (private repo fis_grid/fis_labels_land.py).
+# scripts/pfra/fis_labels.py + fis_labels_worker.py are verbatim copies of the private repo's fis_grid/ files.
+# CACHE RULE: never reads or writes the Actions cache (no actions/cache, no setup-python cache, no `gh cache`).
+# Inputs = public release assets (pages shard tars + two models tars, sha256-verified); outputs = workflow artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pages_tag:
+        description: Release tag holding shard_NN.tar + bundle.json (grid_bundle.py pages --words)
+        required: true
+        type: string
+      models_tag:
+        description: Release tag holding models.tar (crnn_team_r1.pt, the digit reader) + models.json
+        required: true
+        type: string
+        default: pfra-def-models-v1
+      names_tag:
+        description: Release tag holding models.tar (names/s0synth.pt, names/s1synth.pt) + models.json
+        required: true
+        type: string
+        default: pfra-grid-models-v2
+      shards:
+        description: JSON list of shard numbers
+        required: false
+        type: string
+        default: "[0]"
+
+permissions:
+  contents: read
+
+# one run per BATCH of shards (not per tag): batches of one tag run side by side; the dispatcher sends <= 10 shards a run
+concurrency:
+  group: pfra-fis-labels-${{ inputs.pages_tag }}-${{ inputs.shards }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0 pymupdf==1.28.0 rapidfuzz==3.14.5
+      - name: Download inputs (read-only)
+        run: |
+          S=$(printf "shard_%02d.tar" ${{ matrix.shard }}); export SHARD="$S"; echo "SHARD=$S" >> "$GITHUB_ENV"
+          base="https://github.com/${{ github.repository }}/releases/download"
+          mkdir -p in models names
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/models.tar "$base/${{ inputs.models_tag }}/models.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/models.json "$base/${{ inputs.models_tag }}/models.json"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/names.tar "$base/${{ inputs.names_tag }}/models.tar"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/names.json "$base/${{ inputs.names_tag }}/models.json"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$S" "$base/${{ inputs.pages_tag }}/$S"
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/bundle.json "$base/${{ inputs.pages_tag }}/bundle.json"
+          python - <<'PY'
+          import hashlib, json, os
+          s = os.environ["SHARD"]
+          h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+          assert h("in/models.tar") == json.load(open("in/models.json"))["models.tar"], "models.tar sha256"
+          assert h("in/names.tar") == json.load(open("in/names.json"))["models.tar"], "names models.tar sha256"
+          assert h(f"in/{s}") == json.load(open("in/bundle.json"))["shards"][s]["sha256"], f"{s} sha256"
+          print("inputs verified", s)
+          PY
+          tar -xf in/models.tar -C models
+          tar -xf in/names.tar -C names
+          ls -R models names | head -20
+      - name: Read pages
+        run: |
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/crnn_team_r1.pt --names names/names --out out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-fislabels-${{ inputs.pages_tag }}-s${{ matrix.shard }}
+          path: out/
+          retention-days: 14

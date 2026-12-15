@@ -1104,3 +1104,29 @@ def test_local_pipeline_shows_past_seasons_to_division_seeding(monkeypatch):
     assert seen["kwargs"]["historical_source_rows"] == {"matchup": past}
     assert playoff_helpers._REGISTERED_DIVISION_HISTORY is None
 
+
+def test_division_seeding_history_reads_past_seasons_only_for_division_leagues():
+    """The weekly worker hydrates only the active season; division evidence is a
+    separate small read, skipped when the active season has no divisions."""
+    from refresh_yahoo_active_season import _division_seeding_history
+
+    class Reader:
+        def __init__(self):
+            self.sql = []
+
+        def query_df(self, sql, database=None):
+            self.sql.append(sql)
+            return pd.DataFrame([{"year": 2025, "week": 15, "franchise_id": "a", "opponent_franchise_id": "b",
+                                  "team_points": 100.0, "opponent_points": 90.0, "division_id": "1",
+                                  "is_playoffs": True, "platform": "yahoo"}])
+
+    one_division = pd.DataFrame({"division_id": ["1", "1"]})
+    reader = Reader()
+    assert _division_seeding_history(reader, db_name="kmffl", active_year=2026, active_matchup=one_division) is None
+    assert reader.sql == []
+
+    two_divisions = pd.DataFrame({"division_id": ["1", "2"]})
+    history = _division_seeding_history(reader, db_name="kmffl", active_year=2026, active_matchup=two_divisions)
+    assert "db_name = 'kmffl' AND year < 2026" in reader.sql[0]
+    assert history["is_playoffs"].tolist() == [1]
+

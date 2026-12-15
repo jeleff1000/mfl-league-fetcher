@@ -2156,6 +2156,7 @@ def _run_refresh_aggregates(
 def _run_local_pipeline(
     *,
     historical_source_rows: dict[str, pd.DataFrame] | None = None,
+    division_seeding_history: pd.DataFrame | None = None,
     **kwargs: Any,
 ) -> dict[str, dict[str, int]]:
     """Run the active-season graph with the league's past seasons visible to
@@ -2165,9 +2166,42 @@ def _run_local_pipeline(
         registered_division_seeding_history,
     )
 
-    history = (historical_source_rows or {}).get("matchup")
+    history = division_seeding_history
+    if history is None:
+        history = (historical_source_rows or {}).get("matchup")
     with registered_division_seeding_history(history):
         return _run_active_local_pipeline(historical_source_rows=historical_source_rows, **kwargs)
+
+
+DIVISION_SEEDING_HISTORY_COLUMNS = (
+    "year", "week", "franchise_id", "opponent_franchise_id", "team_points",
+    "opponent_points", "division_id", "is_playoffs", "platform",
+)
+
+
+def _division_seeding_history(
+    reader: Any, *, db_name: str, active_year: int, active_matchup: pd.DataFrame | None,
+) -> pd.DataFrame | None:
+    """Past seasons' played brackets, the evidence for a Yahoo league's division
+    seeding choice. The weekly worker hydrates only the active season, so this is
+    read separately and only when the active season actually has 2+ divisions."""
+    if active_matchup is None or active_matchup.empty or "division_id" not in active_matchup.columns:
+        return None
+    if active_matchup["division_id"].dropna().astype(str).nunique() < 2:
+        return None
+    safe_db = "'" + str(db_name).replace("'", "''") + "'"
+    frame = reader.query_df(
+        f"SELECT {', '.join(DIVISION_SEEDING_HISTORY_COLUMNS)} FROM public.matchup "
+        f"WHERE db_name = {safe_db} AND year < {int(active_year)}",
+        database=LEAGUES_DATABASE,
+    )
+    if frame is None or frame.empty:
+        return None
+    frame = frame.copy()
+    frame["is_playoffs"] = pd.to_numeric(
+        frame["is_playoffs"].map(lambda v: 1 if v is True else 0 if v is False else v), errors="coerce",
+    ).fillna(0).astype(int)
+    return frame
 
 
 def _run_active_local_pipeline(
@@ -2984,6 +3018,10 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir,
                 keeper_config_hydrated="keeper_config" in transform_source_frames,
                 historical_source_rows=historical_source_rows,
+                division_seeding_history=_division_seeding_history(
+                    reader, db_name=args.db, active_year=active_year,
+                    active_matchup=transform_source_frames.get("matchup"),
+                ),
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
             )

@@ -833,3 +833,57 @@ def test_scheduled_demo_promotion_is_limited_to_demo_league():
         promote_scheduled_demo_manifest(LocalWriter(), database_name="the_league", observed_digest="x")
     with pytest.raises(ValueError):
         promote_scheduled_demo_manifest(LocalWriter(), database_name="demo_league", observed_digest="")
+
+
+def test_update_heartbeat_keeps_a_long_update_alive_until_it_loses_the_claim(monkeypatch):
+    """Joe 12-15: refreshes are no longer time-boxed, so a long catch-up rebuild
+    re-records `running` to keep the app's 3-minute lease and heartbeat fresh, and
+    stops as soon as it no longer owns the claim."""
+    import threading
+    from multi_league.core import league_update_status as status
+
+    beats = []
+    done = threading.Event()
+    owner_answers = iter([True, True, False])
+    writers = []
+
+    def record(writer, **kwargs):
+        beats.append((writer, kwargs["status"], kwargs["dispatch_token"], kwargs["claim_version"]))
+        answer = next(owner_answers)
+        if not answer:
+            done.set()
+        return answer
+
+    monkeypatch.setattr(status, "record_league_update_status", record)
+    status.start_update_heartbeat(
+        lambda: writers.append(object()) or writers[-1],
+        database_name="l_1st_and_30", platform="espn", dispatch_token="tok",
+        attempt_id="a1", claim_version=3, workflow_run_id=1, interval_seconds=0.01,
+    )
+    assert done.wait(5)
+    assert [b[1:] for b in beats] == [("running", "tok", 3)] * 3
+    assert len(writers) == 1 and all(b[0] is writers[0] for b in beats)  # its own writer, made once
+
+
+def test_update_heartbeat_survives_a_failed_write_and_can_be_stopped(monkeypatch):
+    import threading
+    from multi_league.core import league_update_status as status
+
+    calls = []
+    second = threading.Event()
+
+    def record(writer, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("Fly stalled")
+        second.set()
+        return True
+
+    monkeypatch.setattr(status, "record_league_update_status", record)
+    stop = status.start_update_heartbeat(
+        lambda: object(), database_name="kmffl", platform="yahoo", dispatch_token="tok",
+        attempt_id=None, claim_version=1, workflow_run_id=None, interval_seconds=0.01,
+    )
+    assert second.wait(5)
+    stop.set()
+

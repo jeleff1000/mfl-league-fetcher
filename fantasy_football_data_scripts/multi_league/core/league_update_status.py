@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -202,10 +203,70 @@ def start_league_update_execution(
         )
         if not claimed:
             raise LeagueUpdateSuperseded("Worker no longer owns this league update claim")
+        if os.environ.get("LEAGUE_UPDATE_DEADLINE_EPOCH"):
+            start_update_heartbeat(
+                lambda: type(writer)(),
+                database_name=database_name,
+                platform=platform,
+                dispatch_token=normalized_token,
+                attempt_id=attempt_id,
+                claim_version=claim_version,
+                workflow_run_id=workflow_run_id,
+            )
         return True
 
     assert_league_update_entitled(reader, database_name=database_name)
     return True
+
+
+UPDATE_HEARTBEAT_SECONDS = 60
+
+
+def start_update_heartbeat(
+    writer_factory: Any,
+    *,
+    database_name: str,
+    platform: str,
+    dispatch_token: str,
+    attempt_id: str | None,
+    claim_version: int,
+    workflow_run_id: int | str | None,
+    interval_seconds: float = UPDATE_HEARTBEAT_SECONDS,
+) -> threading.Event:
+    """Keep a claimed update visibly alive while it works.
+
+    The app treats a claim as dead once its 3-minute lease and heartbeat lapse.
+    Updates are no longer time-boxed (Joe 12-15), so a long catch-up rebuild
+    re-records ``running`` every minute to extend both. The beat stops when the
+    worker process exits, when it is told to, or as soon as the worker no longer
+    owns the claim (a newer request, or the update already moved past running).
+    Uses its own writer so it never shares a connection with the main thread.
+    """
+    stop = threading.Event()
+
+    def beat() -> None:
+        writer = None
+        while not stop.wait(interval_seconds):
+            try:
+                writer = writer if writer is not None else writer_factory()
+                still_owner = record_league_update_status(
+                    writer,
+                    database_name=database_name,
+                    platform=platform,
+                    status="running",
+                    dispatch_token=dispatch_token,
+                    attempt_id=attempt_id,
+                    claim_version=claim_version,
+                    workflow_run_id=workflow_run_id,
+                )
+            except Exception as exc:  # a missed beat is not an update failure
+                print(f"[update-heartbeat] {type(exc).__name__}: {exc}", flush=True)
+                continue
+            if not still_owner:
+                return
+
+    threading.Thread(target=beat, name="league-update-heartbeat", daemon=True).start()
+    return stop
 
 
 def record_league_update_status(

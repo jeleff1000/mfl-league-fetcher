@@ -148,10 +148,12 @@ def test_active_updates_reserve_time_to_fail_and_exit_after_setup(
     text = (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
     display_name = {"yahoo": "Yahoo", "espn": "ESPN", "sleeper": "Sleeper"}[platform]
     assert "- name: Set hard refresh deadline" in text
-    assert "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 210 ))" in text
+    # A hang ceiling only (Joe 12-15: refreshes are never time-boxed).
+    assert "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 1500 ))" in text
     assert 'remaining=$(( LEAGUE_UPDATE_DEADLINE_EPOCH - $(date +%s) ))' in text
     assert 'timeout --signal=KILL "${remaining}s" python scripts/refresh_' in text
-    assert 'timeout --signal=KILL 8s python scripts/record_league_update_status.py' in text
+    # The failure record must land even when Fly is slow.
+    assert 'timeout --signal=KILL 120s python scripts/record_league_update_status.py' in text
     assert text.index("- name: Install dependencies") < text.index(
         "- name: Set hard refresh deadline"
     ) < text.index(f"- name: Refresh {display_name} active season")
@@ -278,9 +280,9 @@ def test_ui_lifecycle_wraps_existing_september_refresh(platform: str, filename: 
     assert '--status "${recovery_status}"' in text
     assert 'recovery_status=$(python scripts/league_update_workflow_receipt.py' in text
     assert text.index("scripts/warm_vercel_cache.py") < text.index("--status succeeded")
-    # The provider refresh itself has a hard two-minute process deadline. The
-    # job allows setup and cache/status finalization outside that worker budget.
-    assert "timeout-minutes: 5" in text
+    # The provider refresh is bounded only by its 25-minute hang ceiling; the
+    # job allows setup and cache/status finalization outside it.
+    assert "timeout-minutes: 30" in text
 
 
 @pytest.mark.parametrize("filename", WORKFLOWS.values())

@@ -48,8 +48,9 @@ def _response(status=200, retry_after=None):
     return response
 
 
-@pytest.mark.parametrize("configured,want", [(30, 10), (4, 4), (0.5, 0.5), (90, 10)])
-def test_refresh_caps_timeout_without_expanding_smaller_config(client, clock, monkeypatch, configured, want):
+# Joe 12-15: no artificial per-request cap; only the time left bounds a request.
+@pytest.mark.parametrize("configured,want", [(30, 30), (4, 4), (0.5, 0.5), (120, 90)])
+def test_refresh_bounds_timeout_only_by_time_left(client, clock, monkeypatch, configured, want):
     monkeypatch.setenv("LEAGUE_UPDATE_DEADLINE_EPOCH", "1120")
     client.config.timeout = configured
 

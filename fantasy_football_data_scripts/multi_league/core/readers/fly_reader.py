@@ -54,8 +54,11 @@ class FlyReader:
     REFRESH_RETRY_MAX_DELAY = 1
     REFRESH_FINALIZE_SECONDS = 30
     REFRESH_CONTROL_FINALIZE_SECONDS = 15
-    REFRESH_READ_RECOVERY_SECONDS = 60
-    REFRESH_RECOVERY_ATTEMPT_SECONDS = 30
+    # Outage recovery for refresh reads: a Fly stall or checkpoint is waited out,
+    # not turned into a failed update (l_24k_goldn_fan_club 12-15 failed on a
+    # one-minute stall). Bounded by the worker's hang ceiling, not by a budget.
+    REFRESH_READ_RECOVERY_SECONDS = 600
+    REFRESH_RECOVERY_ATTEMPT_SECONDS = 75
     # 500 included: Fly's DuckDB occasionally returns 500 on transient
     # query-engine hiccups (e.g. concurrent ATTACH races). 502/503/504 are
     # the standard transient gateway errors. All retry on exponential backoff.

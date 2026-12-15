@@ -71,7 +71,16 @@ def clock(monkeypatch):
         elapsed[0] += seconds
     monkeypatch.setattr(probe_module, "sleep", sleep, raising=False)
     monkeypatch.delenv("LEAGUE_UPDATE_DEADLINE_EPOCH", raising=False)
+    # Retry mechanics are exercised against a small budget; production uses
+    # PROBE_BUDGET_SECONDS (see test_production_probe_rides_out_a_hiccup).
+    monkeypatch.setattr(probe_module, "PROBE_BUDGET_SECONDS", 30.0)
     return elapsed, sleeps
+
+
+def test_production_probe_rides_out_a_hiccup():
+    """kmffl 12-15: a Yahoo network blip exhausted the old fixed 30s budget and
+    killed a healthy refresh (exit 124). Refreshes are never time-boxed now."""
+    assert probe_module.PROBE_BUDGET_SECONDS >= 300
 
 
 def http_error(status, payload=None, headers=None):

@@ -67,7 +67,7 @@ jobs:
     # Pinned: ubuntu-26.04 coreutils `timeout --signal=KILL` leaves descendants
     # running past the update deadline (tests/test_weekly_refresh_deadlines.py).
     runs-on: ubuntu-24.04
-    timeout-minutes: 5  # Includes setup and cache finalization; worker stays bounded to 210s (scoped updates tighten to 120s).
+    timeout-minutes: 30  # Setup + the 25-minute hang ceiling + cache finalization. The ceiling only stops a hung worker; real work is never time-boxed (Joe 12-15).
     outputs:
       data_committed: ${{ steps.publication.outputs.committed == 'true' || steps.cache_recovery.outcome == 'success' }}
       cache_verified: ${{ steps.cache_publish.outcome == 'success' || steps.cache_recovery.outcome == 'success' }}
@@ -75,7 +75,7 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: 1
-      LEAGUE_UPDATE_READ_RECOVERY_SECONDS: '60'
+      LEAGUE_UPDATE_READ_RECOVERY_SECONDS: '600'
       DATABASE_BACKEND: fly
       LEAGUE_UPDATE_REQUIRE_CLAIM: ${{ github.event_name != 'schedule' && inputs.execute && '1' || '0' }}
       SYSTEM_DEMO_UPDATE: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
@@ -170,7 +170,7 @@ jobs:
 
       - name: Set hard refresh deadline
         if: ${{ env.INPUT_CACHE_ONLY != 'true' }}
-        run: echo "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 210 ))" >> "$GITHUB_ENV"
+        run: echo "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 1500 ))" >> "$GITHUB_ENV"
 
       - name: Refresh Yahoo active season
         id: refresh
@@ -343,7 +343,7 @@ jobs:
             fi
             args+=(--error "${failure_error}")
           fi
-          timeout --signal=KILL 8s python scripts/record_league_update_status.py "${args[@]}"
+          timeout --signal=KILL 120s python scripts/record_league_update_status.py "${args[@]}"
 
       - name: Upload refresh receipt
         id: diagnostic_artifact

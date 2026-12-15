@@ -41,11 +41,11 @@ def is_transient_yahoo_service_error(error: Exception) -> bool:
     return isinstance(error, RuntimeError) and text in _EMPTY_YAHOO_ERROR_BODIES
 
 
-def call_yahoo_with_transient_retry(fn, *, label: str, attempts: int = 3, sleep=None):
-    """Call ``fn()``; retry only transient Yahoo service errors (1s, 2s backoff).
+def call_yahoo_with_transient_retry(fn, *, label: str, attempts: int = 6, sleep=None):
+    """Call ``fn()``; retry only transient Yahoo service errors (1, 2, 4, 8, 16s).
 
-    Short, bounded backoff so it fits inside the two-minute weekly update
-    budget; any other error is raised immediately.
+    Rides out a ~30s Yahoo hiccup instead of failing the update (updates are
+    no longer time-boxed to two minutes); any other error is raised immediately.
     """
     import time
 
@@ -57,7 +57,7 @@ def call_yahoo_with_transient_retry(fn, *, label: str, attempts: int = 3, sleep=
             if attempt >= attempts or not is_transient_yahoo_service_error(error):
                 raise
             print(f"[{label}] Transient Yahoo service error (attempt {attempt}/{attempts}); retrying")
-            sleeper(attempt)
+            sleeper(min(2 ** (attempt - 1), 30))
 
 
 def prepare_yahoo_session(oauth, *, refresh: bool = False, failed_token=None):

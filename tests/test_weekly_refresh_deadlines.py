@@ -32,7 +32,7 @@ def _workflow_timeout(platform, phase):
 
 
 @pytest.mark.parametrize("platform", ["yahoo", "espn", "sleeper"])
-def test_two_minute_deadline_starts_after_setup(platform):
+def test_hang_ceiling_starts_after_setup(platform):
     path = ROOT / ".github/workflows" / f"{platform}_incremental_refresh_worker.yml"
     workflow = path.read_text(encoding="utf-8")
     deadline = workflow.index("- name: Set hard refresh deadline")
@@ -41,10 +41,13 @@ def test_two_minute_deadline_starts_after_setup(platform):
     refresh = workflow.index(f"- name: Refresh {display_name} active season")
 
     assert install < deadline < refresh
-    # Hard stop sized for a full rebuild; scoped updates tighten to 120s in
-    # size_update_deadline(). Setup + 210s + finalization must fit in 5 minutes.
-    assert "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 210 ))" in workflow
-    assert "timeout-minutes: 5" in workflow
+    # Joe 12-15: refreshes are never time-boxed. The only stop is a 25-minute
+    # hang ceiling (process-group KILL, so no descendant survives it); setup +
+    # ceiling + finalization fit the 30-minute job. Outage recovery for reads
+    # gets 10 minutes inside it.
+    assert "LEAGUE_UPDATE_DEADLINE_EPOCH=$(( $(date +%s) + 1500 ))" in workflow
+    assert "timeout-minutes: 30" in workflow
+    assert "LEAGUE_UPDATE_READ_RECOVERY_SECONDS: '600'" in workflow
 
 
 @pytest.mark.skipif(not BASH, reason="Requires Bash and GNU timeout as on Actions")

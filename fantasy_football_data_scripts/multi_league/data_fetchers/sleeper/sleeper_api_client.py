@@ -118,7 +118,11 @@ class SleeperAPIClient:
         self._rate_limiter.wait()
 
     def _refresh_timeout(self, endpoint: str) -> tuple[float, bool]:
-        """Bound each refresh attempt while reserving 30s to finalize."""
+        """Bound each refresh attempt by the time left (minus the 30s finalize reserve).
+
+        No separate per-request cap: a slow Sleeper response is waited for, not
+        failed (updates are no longer time-boxed to two minutes).
+        """
         try:
             deadline = float(os.getenv("LEAGUE_UPDATE_DEADLINE_EPOCH", ""))
         except ValueError:
@@ -131,7 +135,7 @@ class SleeperAPIClient:
                 f"Sleeper refresh read budget exhausted for {endpoint} "
                 "(30s reserved for publication/finalization)"
             )
-        return min(self.config.timeout, 10, remaining), True
+        return min(self.config.timeout, remaining), True
 
     @retry_with_backoff(
         max_retries=3,

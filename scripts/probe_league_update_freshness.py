@@ -22,6 +22,11 @@ from urllib.request import Request, urlopen
 DB_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
 
+
+# The worker's own freshness probe rides out a provider/Fly hiccup (Joe 12-15:
+# refreshes are never time-boxed); still inside the worker's hang ceiling.
+PROBE_BUDGET_SECONDS = 300.0
+
 def probe_freshness(
     database_name: str,
     *,
@@ -39,9 +44,11 @@ def probe_freshness(
     )
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Freshness probe timeout must be positive and finite")
-    # Keep recovery inside the existing two-minute worker cap and reserve the
-    # same final 30 seconds for publication/cache finalization as Fly reads.
-    budget = 30.0
+    # Ride out a provider/Fly hiccup instead of failing the update (kmffl 12-15:
+    # a Yahoo network blip exhausted the old 30s budget and killed a healthy
+    # refresh). Still bounded by the worker's hang ceiling minus the same 30s
+    # publication/cache-finalization reserve as Fly reads.
+    budget = PROBE_BUDGET_SECONDS
     try:
         worker_deadline = float(os.environ.get("LEAGUE_UPDATE_DEADLINE_EPOCH", ""))
         if math.isfinite(worker_deadline) and worker_deadline > 0:

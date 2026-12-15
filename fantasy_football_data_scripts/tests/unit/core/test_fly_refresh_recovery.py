@@ -123,7 +123,8 @@ def test_permanent_outage_cannot_expand_the_recovery_window(recovering_reader, m
     monkeypatch.setattr("multi_league.core.readers.fly_reader.requests.post", post)
     with pytest.raises(FlyReaderNetworkError):
         getattr(reader, method)("SELECT 1", database="___ops", timeout_seconds=8, max_retries=3)
-    assert clock["now"] == 1060
+    # Recovery is capped by the reader (10 minutes, Joe 12-15), not by the env request.
+    assert clock["now"] == 1000 + reader.REFRESH_READ_RECOVERY_SECONDS
 
 
 def test_all_provider_refresh_workflows_enable_shared_recovery():
@@ -132,7 +133,7 @@ def test_all_provider_refresh_workflows_enable_shared_recovery():
     root = Path(__file__).resolve().parents[4]
     for provider in ("espn", "sleeper", "yahoo"):
         workflow = (root / ".github" / "workflows" / f"{provider}_incremental_refresh_worker.yml").read_text(encoding="utf-8")
-        assert "LEAGUE_UPDATE_READ_RECOVERY_SECONDS: '60'" in workflow
+        assert "LEAGUE_UPDATE_READ_RECOVERY_SECONDS: '600'" in workflow
 
 
 @pytest.mark.parametrize("method", ["query", "query_df_parquet"])

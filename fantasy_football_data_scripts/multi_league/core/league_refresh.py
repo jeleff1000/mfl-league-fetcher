@@ -728,22 +728,27 @@ def completed_weeks_to_refresh(
     return [week for week in sorted(weeks) if week >= first_week]
 
 
-# The workflow arms a hard stop sized for a full-season rebuild. A normal
-# scoped update keeps the two-minute promise by tightening its own budget once
-# it knows how much work it has; only large rebuilds use the longer window.
-UPDATE_DEADLINE_FULL_SECONDS = 210
-UPDATE_DEADLINE_SCOPED_SECONDS = 120
-SCOPED_UPDATE_MAX_WEEKS = 3
+# The workflow arms one hard stop: a hang ceiling that real work never reaches
+# (Joe 12-15: "refreshes shouldnt hit limits ... we cant introduce artificial
+# blockers"). The old 210s window, tightened to 120s for scoped updates, failed
+# healthy catch-up rebuilds (l_1st_and_30 from week 10, every_inch_matters_a2ab,
+# monsters_of_the_midway) and turned one-minute Fly stalls into failed updates
+# (l_24k_goldn_fan_club). A long-running update stays visibly alive through the
+# worker heartbeat (league_update_status.start_update_heartbeat).
+UPDATE_HANG_CEILING_SECONDS = 1500
+# Kept for callers/tests that size the workflow window.
+UPDATE_DEADLINE_FULL_SECONDS = UPDATE_HANG_CEILING_SECONDS
 
 
 def size_update_deadline(
     refresh_weeks: Iterable[int | str], *, arm_hard_exit: bool = True,
 ) -> float | None:
-    """Return this update's time budget in seconds, tightening scoped runs.
+    """Return this update's remaining time budget in seconds (never narrowed).
 
-    Reads and only ever narrows ``LEAGUE_UPDATE_DEADLINE_EPOCH``: runs
-    refreshing at most ``SCOPED_UPDATE_MAX_WEEKS`` weeks get the scoped budget
-    measured from the start of the workflow's update window (deadline - 210s).
+    The only bound is the workflow's hang ceiling in
+    ``LEAGUE_UPDATE_DEADLINE_EPOCH``; no amount of work earns a shorter one.
+    ``refresh_weeks`` and ``arm_hard_exit`` are accepted for the callers'
+    existing signature.
     """
     raw = os.environ.get("LEAGUE_UPDATE_DEADLINE_EPOCH", "")
     try:
@@ -752,22 +757,7 @@ def size_update_deadline(
         return None
     if not math.isfinite(deadline) or deadline <= 0:
         return None
-    weeks = {int(week) for week in refresh_weeks}
-    if len(weeks) > SCOPED_UPDATE_MAX_WEEKS:
-        return float(UPDATE_DEADLINE_FULL_SECONDS)
-    started = deadline - UPDATE_DEADLINE_FULL_SECONDS
-    scoped = started + UPDATE_DEADLINE_SCOPED_SECONDS
-    if scoped < deadline:
-        os.environ["LEAGUE_UPDATE_DEADLINE_EPOCH"] = str(int(scoped))
-        if arm_hard_exit:
-            # Same policy as the workflow's KILL: a hung scoped update still
-            # stops at two minutes, not at the rebuild window.
-            import threading
-
-            timer = threading.Timer(max(0.0, scoped - time.time()), lambda: os._exit(124))
-            timer.daemon = True
-            timer.start()
-    return float(UPDATE_DEADLINE_SCOPED_SECONDS)
+    return max(0.0, deadline - time.time())
 
 
 def refresh_weeks_for_run(

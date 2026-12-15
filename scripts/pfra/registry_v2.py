@@ -86,6 +86,46 @@ def placed(a, b):
     return len(np.unique(wa[hit])) / max(1, min(len(ca), len(cb)))
 
 
+NH, BANDS, MIN_DF, MAX_BUCKET = 63, 21, 3, 400     # 3-row bands: a pair sharing 60% of its terms collides 99.4% of the time
+
+
+def word_candidates(T, keys, idx, seed=7):
+    """pages sharing most of their PRINTED vocabulary -> candidate pairs (MinHash over each page's term codes that occur
+    on >= MIN_DF pages - handwriting OCR junk occurs once - banded LSH: BANDS bands of NH/BANDS rows, a pair is a
+    candidate when its signatures agree on any band; buckets larger than MAX_BUCKET are generic and skipped).
+    12-14: candidates came from the 30 embedding neighbours only (the docstring promised placed words too) - on 67k pages
+    a 5-copy form (the 1971-73 league defensive form) lost its copies to other ruled grids: gold 1 / 22 at scale, 19 / 22
+    on the gold pages alone"""
+    from collections import Counter
+    df = Counter()
+    for k in keys:
+        if k in T:
+            df.update(np.unique(T[k][0]).tolist())
+    rng = np.random.default_rng(seed)
+    P = np.int64(2_147_483_647)
+    a = rng.integers(1, P, NH, dtype=np.int64); b = rng.integers(0, P, NH, dtype=np.int64)
+    rows = NH // BANDS
+    buckets = [dict() for _ in range(BANDS)]
+    for k in keys:
+        if k not in T:
+            continue
+        c = np.unique(T[k][0]); c = c[[df[int(x)] >= MIN_DF for x in c]].astype(np.int64)
+        if len(c) < 5:
+            continue
+        sig = ((a[:, None] * c[None, :] + b[:, None]) % P).min(1)
+        for band in range(BANDS):
+            buckets[band].setdefault(tuple(sig[band * rows:(band + 1) * rows].tolist()), []).append(idx[k])
+    cand = set()
+    for bk in buckets:
+        for members in bk.values():
+            if 2 <= len(members) <= MAX_BUCKET:
+                m = sorted(members)
+                for i in range(len(m)):
+                    for j in range(i + 1, len(m)):
+                        cand.add((m[i], m[j]))
+    return cand
+
+
 def components(n, edges):
     parent = list(range(n))
 
@@ -130,6 +170,9 @@ def main():
                     cand.add((min(s + i, j), max(s + i, j)))
     print("embedding candidates", len(cand), flush=True)
     T = page_terms(pd.concat([words_census(a.census), words_heads(a.heads)]))
+    wc = word_candidates(T, keys, idx)
+    print("placed-word (MinHash) candidates", len(wc), "| new", len(wc - cand), flush=True)
+    cand |= wc
     edges, n_ver = [], 0
     for i, j in cand:
         ki, kj = keys[i], keys[j]

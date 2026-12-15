@@ -628,3 +628,53 @@ def test_calculate_lamar_skips_unsupported_wr_flex_columns_cleanly(tmp_path):
     assert updated == 2
     assert "replacement_ppg_w_r" not in cols
     assert all(row[1] is not None for row in lamar_rows)
+
+
+def _seven_team_standings() -> pd.DataFrame:
+    # Standings alone would seed fid_7 sixth and leave fid_6 out.
+    order = ["fid_1", "fid_2", "fid_3", "fid_4", "fid_5", "fid_7", "fid_6"]
+    return pd.DataFrame(
+        [
+            {"seed": i + 1, "manager": fid, "franchise_id": fid, "W": 10.0 - i, "L": 4.0 + i,
+             "PF": 1500.0 - 10 * i, "made_playoffs": i < 6, "bye": i < 2}
+            for i, fid in enumerate(order)
+        ]
+    )
+
+
+def test_authoritative_seeds_read_each_teams_latest_row_not_its_best_week():
+    """kmffl 2026 (Joe 12-15): stored seeds were stale on older rows. A per-team
+    best-seed read let fid_7 (6th at week 10) and fid_6 (6th at week 14) both into
+    a 6-team field; the latest row decides."""
+    stale_week = {"fid_1": 1, "fid_2": 2, "fid_3": 3, "fid_4": 4, "fid_5": 5, "fid_6": 7, "fid_7": 6}
+    latest_week = {"fid_1": 1, "fid_2": 2, "fid_3": 3, "fid_4": 4, "fid_5": 5, "fid_6": 6, "fid_7": 7}
+    df_to_date = pd.DataFrame(
+        [{"franchise_id": fid, "week": 10, "final_playoff_seed": seed} for fid, seed in stale_week.items()]
+        + [{"franchise_id": fid, "week": 14, "final_playoff_seed": seed} for fid, seed in latest_week.items()]
+    )
+
+    seeded, source = apply_authoritative_playoff_seeds(
+        _seven_team_standings(), df_to_date, num_playoff_teams=6, bye_teams=2
+    )
+
+    assert source == "final_playoff_seed"
+    assert seeded.loc[seeded["made_playoffs"], "franchise_id"].tolist() == [
+        "fid_1", "fid_2", "fid_3", "fid_4", "fid_5", "fid_6",
+    ]
+    assert not seeded.loc[seeded["franchise_id"] == "fid_7", "made_playoffs"].iloc[0]
+
+
+def test_authoritative_seeds_reject_a_field_without_exactly_one_team_per_seed():
+    latest_week = {"fid_1": 1, "fid_2": 2, "fid_3": 3, "fid_4": 4, "fid_5": 5, "fid_6": 6, "fid_7": 6}
+    df_to_date = pd.DataFrame(
+        [{"franchise_id": fid, "week": 14, "final_playoff_seed": seed} for fid, seed in latest_week.items()]
+    )
+    standings = _seven_team_standings()
+
+    seeded, source = apply_authoritative_playoff_seeds(standings, df_to_date, num_playoff_teams=6, bye_teams=2)
+
+    assert source is None
+    assert seeded.loc[seeded["made_playoffs"], "franchise_id"].tolist() == standings.loc[
+        standings["made_playoffs"], "franchise_id"
+    ].tolist()
+

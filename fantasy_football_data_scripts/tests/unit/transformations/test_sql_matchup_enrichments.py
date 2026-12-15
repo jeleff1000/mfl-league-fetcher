@@ -5329,3 +5329,66 @@ def test_schedule_name_link_fills_missing_opponents_but_never_overrides_a_pairin
             runner._conn.close()
     assert got[(1, "turk")] == "bhpb" and got[(3, "vj")] == "bhpb" and got[(3, "bhpb")] == "vj"
     assert got[(13, "turk")] == "darryl" and got[(13, "darryl")] == "turk"
+
+
+def test_cumulative_records_syncs_in_season_final_playoff_seed_to_latest_week(tmp_path):
+    """kmffl 2026 (Joe 12-15): each refresh froze that day's seed onto only the
+    rows it fetched, so older rows kept older freezes. In-season every row must
+    carry the latest seed; a season with a played playoff game is left to the
+    bracket tracer."""
+    db_name = "matchup_seed_sync_test"
+    conn = duckdb.connect(str(tmp_path / f"{db_name}.duckdb"))
+    conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+    conn.execute("CREATE TABLE public.league_settings (year INTEGER, playoff_start_week INTEGER, uses_median BOOLEAN)")
+    conn.execute("INSERT INTO public.league_settings VALUES (2026, 4, FALSE), (2025, 3, FALSE)")
+    conn.execute(
+        """
+        CREATE TABLE public.matchup (
+            franchise_id VARCHAR, year INTEGER, week INTEGER, win INTEGER, loss INTEGER, tie INTEGER,
+            team_points DOUBLE, is_playoffs INTEGER, is_consolation INTEGER, wins_to_date INTEGER,
+            losses_to_date INTEGER, ties_to_date INTEGER, points_scored_to_date DOUBLE,
+            playoff_seed_to_date INTEGER, final_playoff_seed INTEGER, playoff_seed INTEGER
+        )
+        """
+    )
+    # 2026 in progress (playoffs start week 4): weeks 1-2 carry an older freeze,
+    # week 3 was just fetched (NULL).
+    stale = {"A": 1, "B": 3, "C": 4, "D": 2}
+    rows = []
+    for week, results in {1: [("A", 1, 100.0), ("B", 1, 90.0), ("C", 0, 85.0), ("D", 0, 80.0)],
+                          2: [("A", 1, 95.0), ("B", 0, 80.0), ("C", 0, 70.0), ("D", 1, 110.0)],
+                          3: [("A", 0, 88.0), ("B", 1, 99.0), ("C", 0, 77.0), ("D", 1, 102.0)]}.items():
+        for fid, win, pts in results:
+            rows.append((fid, 2026, week, win, 1 - win, 0, pts, 0, 0, None, None, None, None, None,
+                         stale[fid] if week < 3 else None, None))
+    # 2025 with a played playoff game: the tracer's seeds stay as written.
+    rows += [
+        ("A", 2025, 1, 1, 0, 0, 100.0, 0, 0, None, None, None, None, None, 2, 2),
+        ("B", 2025, 1, 0, 1, 0, 90.0, 0, 0, None, None, None, None, None, 1, 1),
+        ("A", 2025, 3, 1, 0, 0, 120.0, 1, 0, None, None, None, None, None, 1, 1),
+        ("B", 2025, 3, 0, 1, 0, 110.0, 1, 0, None, None, None, None, None, 2, 2),
+    ]
+    conn.executemany(f"INSERT INTO public.matchup VALUES ({', '.join('?' * 16)})", rows)
+    conn.close()
+
+    runner = _MatchupRunner(db_name=db_name, data_dir=str(tmp_path))
+    try:
+        runner.cumulative_records()
+        seeds_2026 = runner.conn.execute(
+            """
+            SELECT franchise_id, list(DISTINCT final_playoff_seed ORDER BY final_playoff_seed),
+                   arg_max(playoff_seed_to_date, week)
+            FROM public.matchup WHERE year = 2026 GROUP BY franchise_id ORDER BY franchise_id
+            """
+        ).fetchall()
+        seeds_2025 = runner.conn.execute(
+            "SELECT franchise_id, week, final_playoff_seed FROM public.matchup WHERE year = 2025 ORDER BY week, franchise_id"
+        ).fetchall()
+    finally:
+        if runner._conn is not None:
+            runner._conn.close()
+
+    # After week 3: D 2-1 292, A 2-1 283, B 2-1 269, C 0-3. One seed per team, on every row.
+    assert seeds_2026 == [("A", [2], 2), ("B", [3], 3), ("C", [4], 4), ("D", [1], 1)]
+    assert seeds_2025 == [("A", 1, 2), ("B", 1, 1), ("A", 3, 1), ("B", 3, 2)]
+

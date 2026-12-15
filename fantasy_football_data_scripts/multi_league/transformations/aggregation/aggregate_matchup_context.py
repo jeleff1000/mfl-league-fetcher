@@ -158,7 +158,13 @@ def _build_seed_snapshot_select(
         f"            CASE WHEN {regular_row_condition} THEN week END\n"
         "        )"
     )
-    seed_expr = f"COALESCE(MAX(final_playoff_seed), {fallback_expr})" if has_final_playoff_seed else fallback_expr
+    # final_playoff_seed is one value per franchise-season, but a refreshed
+    # season can carry older freezes on older rows: the latest week decides.
+    seed_expr = (
+        f"COALESCE(ARG_MAX(final_playoff_seed, week) FILTER (WHERE final_playoff_seed IS NOT NULL), {fallback_expr})"
+        if has_final_playoff_seed
+        else fallback_expr
+    )
     return f",\n        {seed_expr} AS playoff_seed_to_date"
 
 
@@ -936,7 +942,10 @@ def rebuild_matchup_season_fleet(conn, *, target_table: str) -> dict[str, int]:
         "proj_avg_error": "AVG(CASE WHEN m.abs_proj_score_error IS NOT NULL THEN CAST(m.abs_proj_score_error AS DOUBLE) END)" if has("abs_proj_score_error") else "CAST(NULL AS DOUBLE)",
     }
     if has("final_playoff_seed"):
-        base_exprs["_final_playoff_seed"] = "MAX(m.final_playoff_seed)"
+        # Latest week decides (see _build_seed_snapshot_select).
+        base_exprs["_final_playoff_seed"] = (
+            "ARG_MAX(m.final_playoff_seed, m.week) FILTER (WHERE m.final_playoff_seed IS NOT NULL)"
+        )
     if has("playoff_seed_to_date"):
         snapshot_cols.append("playoff_seed_to_date")
     for col in mean_cols:

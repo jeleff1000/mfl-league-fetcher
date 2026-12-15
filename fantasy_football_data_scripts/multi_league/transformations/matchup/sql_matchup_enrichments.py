@@ -6891,8 +6891,51 @@ class MatchupEnrichmentsMixin:
                       AND {self._db_filter("m")}
                 """
                 total += self._execute(sql_freeze_seed, "cumulative_records: Freeze final playoff seeds")
+                total += self._sync_in_season_final_playoff_seeds(matchup_table, matchup_cols)
 
         return total
+
+    def _sync_in_season_final_playoff_seeds(self, matchup_table: str, matchup_cols: set[str]) -> int:
+        """Give every row of an in-progress season its franchise's latest final_playoff_seed.
+
+        The freeze above only fills NULL rows (so it never overwrites the bracket
+        tracer's authoritative seeds). In-season that left a staircase: each
+        refresh's newly fetched weeks got that day's seed while older rows kept
+        older freezes. kmffl 2026: weeks 1-10 carried the week-11 seed and week w
+        carried week w+1's, so matchup_season's MAX picked stale seeds and the
+        playoff sim's per-team seed read could see a mixed field. The field is
+        one value per franchise-season; until a playoff game has been played (the
+        bracket tracer owns the season after that) the latest row's value wins.
+        """
+        if "final_playoff_seed" not in matchup_cols:
+            return 0
+        playoffs_played = ""
+        if "is_playoffs" in matchup_cols and "team_points" in matchup_cols:
+            playoffs_played = f"""
+              AND NOT EXISTS (
+                  SELECT 1 FROM {matchup_table} p
+                  WHERE p.year = m.year
+                    AND COALESCE(CAST(p.is_playoffs AS INT), 0) = 1
+                    AND COALESCE(p.team_points, 0) > 0
+                    AND {self._db_filter("p")}
+              )"""
+        sql = f"""
+            UPDATE {matchup_table} m SET final_playoff_seed = latest.seed
+            FROM (
+                SELECT year, franchise_id,
+                    ARG_MAX(final_playoff_seed, TRY_CAST(week AS INTEGER)) AS seed
+                FROM {matchup_table}
+                WHERE franchise_id IS NOT NULL
+                  AND final_playoff_seed IS NOT NULL
+                  AND {self._db_filter()}
+                GROUP BY year, franchise_id
+            ) latest
+            WHERE m.year = latest.year
+              AND m.franchise_id = latest.franchise_id
+              AND m.final_playoff_seed IS DISTINCT FROM latest.seed
+              AND {self._db_filter("m")}{playoffs_played}
+        """
+        return self._execute(sql, "cumulative_records: Sync in-season final playoff seeds to the latest week")
 
     def manager_season_ppg(self) -> int:
         """Calculate running season PPG (mean + median) per manager.

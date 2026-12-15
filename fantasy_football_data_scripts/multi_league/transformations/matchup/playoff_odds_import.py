@@ -1718,18 +1718,27 @@ def apply_authoritative_playoff_seeds(
         if candidate not in df_to_date.columns:
             continue
 
-        candidate_df = df_to_date[[id_col, candidate]].copy()
+        # One seed per team: its LATEST row's value. Taking each team's best
+        # seed across weeks mixed stale in-season freezes (kmffl 2026 rows
+        # carried a different seed per refresh) and could admit more than N
+        # teams into an N-team field.
+        week_col = "week" if "week" in df_to_date.columns else None
+        candidate_df = df_to_date[[id_col, candidate] + ([week_col] if week_col else [])].copy()
         candidate_df[candidate] = pd.to_numeric(candidate_df[candidate], errors="coerce")
-        candidate_df = candidate_df[
-            candidate_df[id_col].notna() & candidate_df[candidate].between(1, num_playoff_teams, inclusive="both")
-        ]
+        candidate_df = candidate_df[candidate_df[id_col].notna() & candidate_df[candidate].notna()]
         if candidate_df.empty:
             continue
+        if week_col:
+            candidate_df[week_col] = pd.to_numeric(candidate_df[week_col], errors="coerce")
+            candidate_df = candidate_df.sort_values([id_col, week_col], kind="stable")
+        latest = candidate_df.drop_duplicates(subset=[id_col], keep="last")
+        latest = latest[latest[candidate].between(1, num_playoff_teams, inclusive="both")]
+        if latest.empty:
+            continue
 
-        grouped = candidate_df.sort_values([id_col, candidate]).drop_duplicates(subset=[id_col], keep="first")
-        candidate_map = {str(row[id_col]): int(row[candidate]) for _, row in grouped.iterrows()}
-        candidate_values = sorted(set(candidate_map.values()))
-        if len(candidate_map) >= num_playoff_teams and candidate_values == list(range(1, num_playoff_teams + 1)):
+        candidate_map = {str(row[id_col]): int(row[candidate]) for _, row in latest.iterrows()}
+        # Exactly one team per seed 1..N.
+        if sorted(candidate_map.values()) == list(range(1, num_playoff_teams + 1)):
             seed_map = candidate_map
             source_col = candidate
             break

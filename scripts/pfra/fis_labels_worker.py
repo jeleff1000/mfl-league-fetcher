@@ -33,7 +33,7 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f1"
+VER = "f2"     # f2 (12-15): header / grouped-heading / column-by-heading-text fixes, fis_cols; f1 = the smoke run
 MIN_SECTIONS = 4
 TOP_PER_TEAM = 3
 

@@ -414,8 +414,10 @@ def _cands(literal, votes, total=False):
 
 def solve(body, total, limit=20000, fixed=None):
     """the column solver: choose one candidate per player cell (and for the TOTALS cell) so the rows sum to the total.
-    Unique solution with the fewest changes from the agreed literals -> {index: value} (+ 'TOTAL'), else None"""
-    import itertools
+    Unique solution with the fewest changes from the agreed literals -> {index: value} (+ 'TOTAL'), else None.
+    12-19: dynamic programming over running sums (layer k: sum -> {changes: number of choices}) instead of enumerating
+    every combination - the same answer (tests/test_fis_labels.py checks it against enumeration), the same search
+    limit, orders of magnitude faster when the landing re-checks every folded page."""
     cells = [(i, _cands(l, v)) for i, l, v in body]
     tot = [int(fixed)] if fixed is not None else _cands(*total, total=True)     # fixed: an outside total (team sheet)
     if not tot or any(not c for _, c in cells):
@@ -425,20 +427,38 @@ def solve(body, total, limit=20000, fixed=None):
         n *= len(c)
     if n * len(tot) > limit:
         return None
-    best, nbest, sols = None, 10 ** 9, 0
-    for t in tot:
-        for combo in itertools.product(*[c for _, c in cells]):
-            if sum(combo) != t:
-                continue
-            ch = sum(1 for (_, c), v in zip(cells, combo) if v != c[0]) + (t != tot[0])
-            if ch < nbest:
-                best, nbest, sols = (combo, t), ch, 1
-            elif ch == nbest:
-                sols += 1
+    layers = [{0: {0: 1}}]
+    for _, c in cells:
+        nxt = {}
+        for sm, by_cost in layers[-1].items():
+            for j, v in enumerate(c):
+                d = nxt.setdefault(sm + v, {})
+                for cost, cnt in by_cost.items():
+                    k = cost + (j > 0)
+                    d[k] = d.get(k, 0) + cnt
+        layers.append(nxt)
+    best, sols, pick = None, 0, None
+    for ti, t in enumerate(tot):
+        for cost, cnt in layers[-1].get(t, {}).items():
+            ch = cost + (ti > 0)
+            if best is None or ch < best:
+                best, sols, pick = ch, cnt, (t, cost)
+            elif ch == best:
+                sols += cnt
     if best is None or sols != 1:
         return None
-    sol = {i: v for (i, _), v in zip(cells, best[0])}
-    sol["TOTAL"] = best[1]
+    t, cost = pick
+    sm, vals = t, []
+    for k in range(len(cells), 0, -1):          # the one path back (its count is 1 at every step)
+        c = cells[k - 1][1]
+        for j, v in enumerate(c):
+            pc = cost - (j > 0)
+            if layers[k - 1].get(sm - v, {}).get(pc, 0) > 0:
+                vals.append(v); sm, cost = sm - v, pc
+                break
+    vals.reverse()
+    sol = {i: v for (i, _), v in zip(cells, vals)}
+    sol["TOTAL"] = t
     return sol
 
 

@@ -13,6 +13,11 @@ on:
         description: Release tag holding crops.npz + fis.npz + init.pt + bundle.json (fis_grid/digit_bundle.py)
         required: true
         type: string
+      shards:
+        description: JSON list (the fleet dispatcher's batch field; one training job)
+        required: false
+        type: string
+        default: "[0]"
       epochs:
         description: Epochs
         required: false
@@ -36,7 +41,7 @@ jobs:
     strategy:
       max-parallel: 1
       matrix:
-        run: [0]
+        run: ${{ fromJSON(inputs.shards) }}
     steps:
       - uses: actions/checkout@v4
         with:

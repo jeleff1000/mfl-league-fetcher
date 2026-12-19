@@ -55,7 +55,8 @@ def main():
     rng.shuffle(tr_easy); tr = np.concatenate([tr_hard, tr_easy[: a.easy]])
     f = np.load(b / "fis.npz")
     Fi, Fl = f["imgs"], f["labels"].astype(str)
-    fi = rng.permutation(len(Fi)); ftr, fte = fi[: a.fis], fi[a.fis: a.fis + 3000]
+    fi = rng.permutation(len(Fi)); n_tr = min(a.fis, int(len(Fi) * 0.8))     # always a held-out FIS set (forgetting check)
+    ftr, fte = fi[:n_tr], fi[n_tr:n_tr + 3000]
     Xtr = list(X[tr]) + list(Fi[ftr]); Ytr = list(Y[tr]) + list(Fl[ftr])
     Xte, Yte = list(X[te]), list(Y[te]); Hte = np.where(H[te])[0]
     Xh, Yh = [Xte[i] for i in Hte], [Yte[i] for i in Hte]

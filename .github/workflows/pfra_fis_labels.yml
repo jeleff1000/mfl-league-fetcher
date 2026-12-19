@@ -21,6 +21,11 @@ on:
         required: true
         type: string
         default: pfra-def-models-v1
+      model_file:
+        description: Digit model file inside the models tar (crnn_team_r1.pt; f4 - crnn_team_r2.pt)
+        required: false
+        type: string
+        default: crnn_team_r1.pt
       names_tag:
         description: Release tag holding models.tar (names/s0synth.pt, names/s1synth.pt) + models.json
         required: true
@@ -97,7 +102,7 @@ jobs:
           ls -R models names | head -20
       - name: Read pages
         run: |
-          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/crnn_team_r1.pt --names names/names --out out $MEMBERS
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} --names names/names --out out $MEMBERS
       - uses: actions/upload-artifact@v4
         if: always()
         with:

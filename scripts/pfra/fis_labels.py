@@ -563,6 +563,55 @@ def lg_proofs(C, K):
     return pd.DataFrame(out, columns=["key", "panel", "section", "row", "rule"])
 
 
+def training_crops(img, G, C, K, key, n_easy=30):
+    """the digit reader's next training cells (12-19, cut on the fleet): crops of cells the page's own arithmetic
+    confirms - PROVEN / SOLVED columns of heading-OK sections and proven longs - cut exactly as read_cells cuts them
+    (middle padding), labelled with the confirmed value. HARD = the reading differed (or was unagreed): kept whole;
+    easy ones sampled (n_easy a page). -> [(48x160 uint8, value, hard, key)]"""
+    import random
+    try:
+        import def_read as DR
+    except ImportError:
+        import def_worker as DR
+    if C is None or not len(C) or K is None or not len(K):
+        return []
+    heads = {(s["panel"], s["section"]): heading_check(s["section"], s["heads"]) for s in G}
+    ok = {(r.panel, r.section, r.col) for r in K[K.check.isin(["PROVEN", "SOLVED"])].itertuples()
+          if not heads.get((r.panel, r.section), "").startswith("WRONG")}
+    lg = lg_proofs(C.assign(key=key), K.assign(key=key))
+    lgk = {(r.panel, r.section, int(r.row)) for r in lg.itertuples()
+           if not heads.get((r.panel, r.section), "").startswith("WRONG")}
+    geo = {(s["panel"], s["section"]): s for s in G}
+    cimg = DR.clean(img)
+    hard, easy = [], []
+    for r in C.itertuples():
+        v = _val(r)
+        if v is None:
+            continue
+        if not ((r.panel, r.section, r.col) in ok or (r.col == "LG" and not as_bool(pd.Series([r.total]))[0]
+                                                    and (r.panel, r.section, int(r.row)) in lgk)):
+            continue
+        s = geo.get((r.panel, r.section))
+        if s is None:
+            continue
+        rows = list(s["rows"]) + ([s["totals"]] if s["totals"] else [])
+        if int(r.row) >= len(rows):
+            continue
+        x0, x1 = s["cols"][SECTIONS[r.section].index(r.col)]
+        y0, y1 = rows[int(r.row)]
+        cc = DR.strip_rules(cimg[y0 + 4:y1 - 3, x0 + 4:x1 - 3])
+        if not cc.size or not DR.has_ink(cc):
+            continue
+        t = DR.trim(DR.stretch(cc), vpad=0.30, hpad=0.20)
+        if t is None:
+            continue
+        lit = r.literal if isinstance(r.literal, str) and r.literal else None
+        item = (DR.norm_img(t), str(v), lit is None or lit != str(v), key)
+        (hard if item[2] else easy).append(item)
+    random.Random(key).shuffle(easy)
+    return hard + easy[:n_easy]
+
+
 def page_words(key):
     """the page's printed words: headings-pass upright words, else census Tesseract words"""
     import duckdb

@@ -13,6 +13,8 @@ Outputs (--out): fis_cells.parquet (key, panel, section, row, col, total, litera
 panel, section, col, check, cells), fis_status.json (key -> OK | NO_SECTIONS n | ERROR ...), fis_meta.json,
         fis_cols.parquet (key, panel, section, col, x0, x1, heads, heading = fis_labels.heading_check),
         fis_rows.parquet (key, panel, section, row, y0, y1, total, nx0, nx1 = name column, ph = rendered height),
+        f3: fis_ident.parquet (per label row: vote and section-membership identity, raw margins), fis_lg.parquet
+        (proven long cells), fis_crops.npz (arithmetic-confirmed training crops for the digit reader),
         with --names: fis_names_<tag>.parquet (key, occ16, page, side, sec, row, ink, boxscore_id, nfl_team,
         NFL_player_id, player, ll, form) - every inked label-row name cell scored against both rosters
     python fis_labels_worker.py --pages shard_00.tar --model crnn_team_r1.pt --out out
@@ -34,7 +36,7 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f2"     # f2 (12-15): header / grouped-heading / column-by-heading-text fixes, fis_cols; f1 = the smoke run
+VER = "f3"     # f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 TOP_PER_TEAM = 3
 
@@ -78,7 +80,7 @@ def name_scores(img, G, m, nets):
     for tag, net in nets.items():
         with torch.no_grad():
             LP = torch.cat([net(GW.to_tensor(crops[i:i + 256])).log_softmax(-1) for i in range(0, len(crops), 256)])
-        recs = []
+        recs, full = [], []
         for j, (side, sec, row, ink) in enumerate(meta):
             for team, cs in cand.items():
                 if not cs:
@@ -92,8 +94,31 @@ def name_scores(img, G, m, nets):
                 # of the rows (12-15 test: 34 of 34; 12k pages would be ~33M rows per model otherwise)
                 top = sorted(best.items(), key=lambda kv: -kv[1][0])[:TOP_PER_TEAM]
                 recs += [(side, sec, row, ink, m.get("game"), team, nid, pl, v, f) for nid, (v, pl, f) in top]
-        out[tag] = recs
+                full += [(side, sec, row, ink, m.get("game"), team, nid, pl, v, f) for nid, (v, pl, f) in best.items()]
+        out[tag] = (recs, full)
     return out
+
+
+SCORE_COLS = ["side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id", "player", "ll", "form"]
+
+
+def members_of(m):
+    """the bundle's membership sets ({'TEAM|SECTION': [NFL_player_id, ...]}) -> {(team, section): set} or None"""
+    mm = m.get("members")
+    if not mm:
+        return None
+    return {tuple(k.split("|", 1)): set(v) for k, v in mm.items()}
+
+
+def page_ident(key, m, ns):
+    """identity of every label row from the page's FULL scores (vote + section membership, raw margins)"""
+    import label_identity as LI
+    full = {tag: pd.DataFrame(f, columns=SCORE_COLS).assign(occ16=key[:16], page=int(key[17:]))
+            for tag, (_, f) in ns.items() if f}
+    if len(full) < len(ns) or not full:
+        return None
+    idt = LI.page_identity(full, members_of(m))
+    return idt.assign(key=key, boxscore_id=m.get("game")) if len(idt) else None
 
 
 def main():
@@ -101,6 +126,8 @@ def main():
     ap.add_argument("--pages", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
+    ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
+                                           "games (a re-read of an existing bundle: the sets ride separately)")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     net = DR.load_net(a.model)
@@ -112,8 +139,13 @@ def main():
         for p in sorted(Path(a.names).glob("*.pt")):
             n = GW.NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
     status, cells, checks, nsc, colrecs, rowrecs = {}, [], [], {t: [] for t in nets}, [], []
+    idents, crops, lgs = [], [], []
+    mem_all = json.load(open(a.members_json)) if a.members_json else {}
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))
+        for m in meta.values():
+            if "members" not in m and m.get("game") in mem_all:
+                m["members"] = mem_all[m["game"]]
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
             try:
                 st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net)
@@ -130,8 +162,15 @@ def main():
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
                                          heads=h, heading=hc)
                                     for code, (a, b), h in zip(FL.SECTIONS[sec["section"]], sec["cols"], sec["heads"])]
-                    for tag, recs in (name_scores(img, G, m, nets) if nets else {}).items():
+                    ns = name_scores(img, G, m, nets) if nets else {}
+                    for tag, (recs, _full) in ns.items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
+                    if ns:
+                        idt = page_ident(key, m, ns)
+                        if idt is not None:
+                            idents.append(idt)
+                    crops += FL.training_crops(img, G, C, K, key)
+                    lgs.append(FL.lg_proofs(C.assign(key=key), K.assign(key=key)))
             except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
                 st = f"ERROR {e!r}"[:200]
             status[key] = st
@@ -151,6 +190,20 @@ def main():
                  ).to_parquet(out / "fis_cols.parquet", index=False)
     pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]
                  ).to_parquet(out / "fis_rows.parquet", index=False)
+    IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",
+           "mem_team", "mem_nid", "mem_player", "mem_margin"]
+    (pd.concat(idents, ignore_index=True).reindex(columns=IDC) if idents else pd.DataFrame({c: pd.Series(
+        dtype="float64" if c.endswith("margin") else "int64" if c == "page" else str) for c in IDC})
+     ).to_parquet(out / "fis_ident.parquet", index=False)
+    (pd.concat(lgs, ignore_index=True) if lgs else pd.DataFrame({"key": pd.Series(dtype=str), "panel": pd.Series(dtype=str),
+        "section": pd.Series(dtype=str), "row": pd.Series(dtype="int64"), "rule": pd.Series(dtype=str)})
+     ).to_parquet(out / "fis_lg.parquet", index=False)
+    # training crops of arithmetic-confirmed cells (the digit reader's next round trains on Actions from these)
+    import numpy as np
+    np.savez_compressed(out / "fis_crops.npz",
+                        imgs=np.stack([c[0] for c in crops]) if crops else np.zeros((0, 48, 160), np.uint8),
+                        labels=np.array([c[1] for c in crops], dtype="U8"), hard=np.array([c[2] for c in crops], bool),
+                        keys=np.array([c[3] for c in crops], dtype="U24"))
     for tag, recs in nsc.items():
         pd.DataFrame(recs, columns=["key", "occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id",
                                     "player", "ll", "form"]).to_parquet(out / f"fis_names_{tag}.parquet", index=False)

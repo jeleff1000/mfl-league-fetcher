@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: "[0]"
+      fis_gate:
+        description: Max drop on the grid-reader FIS cells for an epoch to be saved (-1 = off, for a label-reader-only model)
+        required: false
+        type: string
+        default: "0.005"
       epochs:
         description: Epochs
         required: false
@@ -69,7 +74,7 @@ jobs:
           PY
       - name: Train
         run: |
-          cd scripts/pfra && python digit_train.py --bundle ../../bundle --epochs ${{ inputs.epochs }} --threads "$(nproc)" --out ../../out
+          cd scripts/pfra && python digit_train.py --bundle ../../bundle --epochs ${{ inputs.epochs }} --fis-gate ${{ inputs.fis_gate }} --threads "$(nproc)" --out ../../out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

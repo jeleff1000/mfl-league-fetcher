@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--bundle", required=True); ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--easy", type=int, default=120000)
     ap.add_argument("--fis", type=int, default=12000); ap.add_argument("--out", required=True)
+    ap.add_argument("--fis-gate", type=float, default=0.005,
+                    help="max drop on the grid-reader FIS cells an epoch may have to be saved; < 0 = off (12-19: a model "
+                         "used ONLY by the label reader - other crop pipeline - is judged on the label crops alone)")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     rng = np.random.default_rng(0)
@@ -82,7 +85,7 @@ def main():
         r = dict(epoch=ep, loss=round(L, 1), held_out=acc(net, Xte, Yte), hard=acc(net, Xh, Yh), fis=acc(net, Xf, Yf),
                  secs=round(time.time() - t0))
         hist.append(r); print(r, flush=True)
-        if r["held_out"] >= best and (base["fis"] is None or r["fis"] >= base["fis"] - 0.005):
+        if r["held_out"] >= best and (a.fis_gate < 0 or base["fis"] is None or r["fis"] >= base["fis"] - a.fis_gate):
             best = r["held_out"]; torch.save(net.state_dict(), out / "crnn_team_r2.pt"); print("saved", flush=True)
     json.dump(dict(start=base, epochs=hist, best_held_out=best, saved=(out / "crnn_team_r2.pt").exists()),
               open(out / "metrics.json", "w"), indent=1)

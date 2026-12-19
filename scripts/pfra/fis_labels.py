@@ -235,6 +235,20 @@ def geometry(img, words, why=None):
             hw = [((x0 + x1) / 2 * W, x0 * W, x1 * W, str(t)) for t, x0, y0, x1, y1 in
                   words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
                   if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and val[0][0] - 4 <= (x0 + x1) / 2 * W <= val[-1][1] + 4]
+            # the FIRST value column merged into the name column (its rule unseen; 12-19: 8.4% of sections WRONG, most
+            # starting one column late - PUNT RETURNS at FC, PASS RECEIVING at YARDS, RUSHING at NET YARDS): the first
+            # code's printed heading inside the name interval cuts it off as its own column
+            if name_iv is not None:
+                first = SECTIONS[s][0]
+                inn = [(x0 * W, x1 * W) for t, x0, y0, x1, y1 in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                       if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and name_iv[0] + 8 < (x0 + x1) / 2 * W < name_iv[1]
+                       and any(tok.startswith(v) and len(tok) <= len(v) + 2 for tok in _tokens(t) for v in HEAD_VOCAB[first])]
+                if inn and val:
+                    wmed0 = float(np.median([b - a for a, b in val]))
+                    cut = int(max(name_iv[0] + 40, (inn[-1][0] + inn[-1][1]) / 2 - wmed0 / 2))
+                    if cut < name_iv[1] - 0.5 * wmed0:
+                        val = [(cut, name_iv[1])] + val; name_iv = (name_iv[0], cut)
+                        hw = hw + [((a + b) / 2, a, b, first) for a, b in inn[-1:]]
             cols = _cols_by_headings(val, ncol, sorted(hw), W, SECTIONS[s])
             if cols is None:
                 why.append((p, s, f"columns: {len(val)} value intervals for {ncol}")); continue

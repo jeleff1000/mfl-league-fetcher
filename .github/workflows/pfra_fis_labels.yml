@@ -20,12 +20,12 @@ on:
         description: Release tag holding models.tar (crnn_team_r1.pt, the digit reader) + models.json
         required: true
         type: string
-        default: pfra-def-models-v1
+        default: pfra-fis-models-r2-202612191547
       model_file:
         description: Digit model file inside the models tar (crnn_team_r1.pt; f4 - crnn_team_r2.pt)
         required: false
         type: string
-        default: crnn_team_r1.pt
+        default: crnn_team_r2.pt
       names_tag:
         description: Release tag holding models.tar (names/s0synth.pt, names/s1synth.pt) + models.json
         required: true
@@ -33,6 +33,11 @@ on:
         default: pfra-grid-models-v2
       members_tag:
         description: Release tag holding members.json (section membership sets per game; f3 identity) - empty = none
+        required: false
+        type: string
+        default: ""
+      worker_ver:
+        description: The worker version this dispatch is for (not used by the steps; a re-read by a new version is a new fleet job)
         required: false
         type: string
         default: ""

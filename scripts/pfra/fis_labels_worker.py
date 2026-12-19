@@ -36,7 +36,7 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f4"     # f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f5"     # f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 TOP_PER_TEAM = 3
 

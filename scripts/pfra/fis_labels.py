@@ -231,25 +231,29 @@ def geometry(img, words, why=None):
                 totals = body[-1]; body = body[:-1]
             if not body and totals is None:
                 why.append((p, s, "rows: no player rows and no TOTALS row")); continue
-            # the value COLUMNS, placed by the typed column headings in the header band (12-15)
-            hw = [((x0 + x1) / 2 * W, x0 * W, x1 * W, str(t)) for t, x0, y0, x1, y1 in
-                  words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
-                  if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and val[0][0] - 4 <= (x0 + x1) / 2 * W <= val[-1][1] + 4]
             # the FIRST value column merged into the name column (its rule unseen; 12-19: 8.4% of sections WRONG, most
             # starting one column late - PUNT RETURNS at FC, PASS RECEIVING at YARDS, RUSHING at NET YARDS): the first
-            # code's printed heading inside the name interval cuts it off as its own column
+            # code's printed heading inside the name interval cuts it off as its own column (f5: an OCR digit for a
+            # letter in that heading - 'AT7.' - still names it)
+            carved = []
             if name_iv is not None:
                 first = SECTIONS[s][0]
                 inn = [(x0 * W, x1 * W) for t, x0, y0, x1, y1 in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
                        if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and name_iv[0] + 8 < (x0 + x1) / 2 * W < name_iv[1]
-                       and any(tok.startswith(v) and len(tok) <= len(v) + 2 for tok in _tokens(t) for v in HEAD_VOCAB[first])]
+                       and any(_clean_tok(tok, v) for tok in _tokens(t) for v in HEAD_VOCAB[first])]
                 if inn and val:
                     wmed0 = float(np.median([b - a for a, b in val]))
                     cut = int(max(name_iv[0] + 40, (inn[-1][0] + inn[-1][1]) / 2 - wmed0 / 2))
                     if cut < name_iv[1] - 0.5 * wmed0:
                         val = [(cut, name_iv[1])] + val; name_iv = (name_iv[0], cut)
-                        hw = hw + [((a + b) / 2, a, b, first) for a, b in inn[-1:]]
-            cols = _cols_by_headings(val, ncol, sorted(hw), W, SECTIONS[s])
+                        carved = [((a + b) / 2, a, b, first) for a, b in inn[-1:]]
+            # the value COLUMNS, placed by the typed column headings in the header band (12-15), collected over the FINAL
+            # value intervals (f5, 12-19: collected before the cut above, a carved interval saw only its first heading -
+            # 'NET YARDS' behind 'ATT' in the same carved interval was never split and every column read one place off)
+            hw = [((x0 + x1) / 2 * W, x0 * W, x1 * W, str(t)) for t, x0, y0, x1, y1 in
+                  words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                  if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and val[0][0] - 4 <= (x0 + x1) / 2 * W <= val[-1][1] + 4]
+            cols = _cols_by_headings(val, ncol, sorted(hw + carved), W, SECTIONS[s])
             if cols is None:
                 why.append((p, s, f"columns: {len(val)} value intervals for {ncol}")); continue
             name_col = (name_iv[0], cols[0][0]) if name_iv else (px0, cols[0][0])
@@ -308,7 +312,7 @@ def _cols_by_headings(val, ncol, hw, W, codes=None):
         if not codes:
             return 0
         return sum(1 for j, code in enumerate(codes)
-                   if any(any(t.startswith(v) for v in HEAD_VOCAB[code]) for t in toks[i + j]))
+                   if any(any(_starts(t, v) for v in HEAD_VOCAB[code]) for t in toks[i + j]))
     best = max(range(len(out) - ncol + 1), key=lambda i: (named(i), sum(has[i:i + ncol]), i))
     return out[best:best + ncol]
 
@@ -323,6 +327,23 @@ HEAD_VOCAB = {"ATT": ("ATT",), "COMP": ("COMP", "CMP"), "YDS": ("YARD", "YDS", "
 def _tokens(text):
     """OCR words -> tokens: punctuation dropped WITHOUT splitting ('L.G.' -> LG; 'COMP.YAADS' stays one merged token)"""
     return [t for t in re.sub(r"[^A-Z0-9 ]", "", str(text).upper()).split() if t]
+
+
+_OCR_DIGIT = str.maketrans({"0": "O", "1": "I", "5": "S", "7": "T", "8": "B"})
+
+
+def _deconfuse(tok):
+    """an OCR digit read for a letter inside a word ('AT7' -> 'ATT', f5 12-19); a token with no letter stays ('20')"""
+    return tok.translate(_OCR_DIGIT) if any(ch.isalpha() for ch in tok) else tok
+
+
+def _starts(tok, v):
+    return tok.startswith(v) or _deconfuse(tok).startswith(v)
+
+
+def _clean_tok(tok, v):
+    """the heading word itself (at most 2 letters of noise), an OCR digit for a letter allowed"""
+    return len(tok) <= len(v) + 2 and _starts(tok, v)
 
 
 def heading_check(section, heads):

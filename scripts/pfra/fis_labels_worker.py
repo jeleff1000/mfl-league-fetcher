@@ -36,16 +36,25 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f8"     # f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f10"    # f10 (12-20): the AAFC 1946-49 sheets (pages the bundle marks 'aafc': form type 39) read by their REGISTERED TEMPLATE (aafc_form.py: one table a page by the whole table, two tables a page - the 1946 printing, same column map - by the header band; form dropout, row lattice, TEAM TOTALS by label / last arithmetic band past band 10) and emitted as FIS sections (f9 never shipped); f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 MIN_TITLED = 2
 _GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
 GEO = json.load(open(_GEO)) if _GEO.exists() else None
+import aafc_form as AF  # noqa: E402
+_AAFC = Path(__file__).resolve().with_name("aafc_1947_49")
+AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
 
 
-def read_one(pdf: bytes, rot: int, words, net):
+def read_one(pdf: bytes, rot: int, words, net, m=None):
     img = DR.render(pdf, rot)
+    if AAFC is not None and m is not None and m.get("aafc") and AF.SEASONS[0] <= (AF.season_of(m) or 0) <= AF.SEASONS[1]:
+        # f10: the AAFC 1946-49 sheets (form type 39) by their registered template; a page that does not register is read
+        # as before (its FIS-geometry sections land only past the printing gate)
+        st, C, D, G = AF.read(img, words or [], net, AAFC)
+        if C is not None:
+            return st, C, FL.checks(C), D, G
     img = cv2.resize(img, (FL.W0, int(round(img.shape[0] * FL.W0 / img.shape[1]))), interpolation=cv2.INTER_AREA)
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
     G = FL.geometry(img, W)
@@ -160,7 +169,7 @@ def main():
                 m["members"] = mem_all[m["game"]]
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
             try:
-                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net)
+                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m)
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
                     for sec in G:          # where each row was cut (page rendered W0 wide): crops can be re-cut later

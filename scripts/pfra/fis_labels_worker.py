@@ -36,9 +36,11 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f7"     # f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f8"     # f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 MIN_TITLED = 2
+_GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
+GEO = json.load(open(_GEO)) if _GEO.exists() else None
 TOP_PER_TEAM = 3
 
 
@@ -47,6 +49,10 @@ def read_one(pdf: bytes, rot: int, words, net):
     img = cv2.resize(img, (FL.W0, int(round(img.shape[0] * FL.W0 / img.shape[1]))), interpolation=cv2.INTER_AREA)
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
     G = FL.geometry(img, W)
+    if 2 <= len(G) < 16 and GEO:
+        # f8: the standard form is one printing - the sections the rules could not place, at the reference box map
+        # (only where the rules placed >= 2 standard sections: the page proved it is that printing, never the 1960s one)
+        G = G + FL.geometry_registered(img, W, GEO, skip={(s["panel"], s["section"]) for s in G})
     if len(G) < MIN_SECTIONS:
         # f7: the 1960s printing (titled sections; the team sheet's lower half holds only RUSHING + PASSING: 2 x 2)
         GT = FL.geometry_titled(img, W)
@@ -167,7 +173,7 @@ def main():
                         hc = FL.heading_check(sec["section"], sec["heads"], FL.codes_of(sec),
                                               FL.TITLED_VOCAB if sec.get("codes") else None)
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
-                                         heads=h, heading=hc, layout="titled" if sec.get("codes") else "standard")
+                                         heads=h, heading=hc, layout=sec.get("layout") or ("titled" if sec.get("codes") else "standard"))
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     ns = name_scores(img, G, m, nets) if nets else {}
                     for tag, (recs, _full) in ns.items():

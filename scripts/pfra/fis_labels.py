@@ -285,6 +285,98 @@ def geometry(img, words, why=None):
     return out
 
 
+def _anchors(words):
+    """{panel: {'<section>|L': (y0 frac, x0 frac | None), '<section>|T': (its TOTALS label y0 frac, None)}}"""
+    out = {}
+    for p, L in labels(words).items():
+        d, cur = {}, None
+        for s, y0, y1 in L:
+            if s == "TOTALS":
+                if cur is not None and f"{cur}|T" not in d:
+                    d[f"{cur}|T"] = (y0, None)
+            else:
+                lx = label_x(words, s, p, y0)
+                d[f"{s}|L"] = (y0, lx[0] if lx else None); cur = s
+        out[p] = d
+    return out
+
+
+def geometry_registered(img, words, geo, skip=(), why=None):
+    """f8 (12-20, form processing: a known printed form read at known box positions). The standard FIS form is ONE
+    printing 1960-90 (column edges within 2% of the section span, printed rows fixed per section); a reference page
+    whose 16 sections the rule geometry built and whose 66 columns its printed totals proved (geo = fis_ref_geom.json)
+    gives the box map, and each page is REGISTERED to it by its printed labels: per panel, x by the section labels'
+    left edges (scale + shift, >= 2 labels); per section, y by its label and its TOTALS label (else the next section's
+    label), scale within 0.8-1.25. Builds only sections not in `skip` (the rule geometry, where it works, is the more
+    precise: 1,414 vs 970 columns proven on 1,925 sections both built, 80 pages) - on sections the rule geometry could
+    not build, 639 of 1,189 columns proved (80 pages). -> sections (layout 'registered', heads for heading_check)"""
+    H, W = img.shape
+    why = why if why is not None else []
+    RA, PA = geo["anchors"], _anchors(words)
+    W0g, PH = float(geo["W0"]), float(geo["ph"])
+    out = []
+    for p in ("V", "H"):
+        ra, pa = RA.get(p, {}), PA.get(p, {})
+        xs = [(ra[f"{s}|L"][1], pa[f"{s}|L"][1]) for s in ORDER if f"{s}|L" in ra and f"{s}|L" in pa
+              and ra[f"{s}|L"][1] is not None and pa[f"{s}|L"][1] is not None]
+        if len(xs) < 2:
+            why.append((p, "-", "registered: < 2 section labels placed")); continue
+        ax, bx = np.polyfit([a for a, b in xs], [b for a, b in xs], 1)
+        for i, s in enumerate(ORDER):
+            if (p, s) in skip:
+                continue
+            ref = geo["sections"].get(f"{p}|{s}")
+            if ref is None or f"{s}|L" not in ra or f"{s}|L" not in pa:
+                why.append((p, s, "registered: no label")); continue
+            r0, p0 = ra[f"{s}|L"][0], pa[f"{s}|L"][0]
+            if f"{s}|T" in ra and f"{s}|T" in pa:
+                r1, p1 = ra[f"{s}|T"][0], pa[f"{s}|T"][0]
+            else:
+                nx = next((t for t in ORDER[i + 1:] if f"{t}|L" in ra and f"{t}|L" in pa), None)
+                if nx is None:
+                    why.append((p, s, "registered: no second anchor")); continue
+                r1, p1 = ra[f"{nx}|L"][0], pa[f"{nx}|L"][0]
+            sy = (p1 - p0) / (r1 - r0) if r1 != r0 else 0
+            if not 0.8 <= sy <= 1.25:
+                why.append((p, s, "registered: scale off")); continue
+            fy = lambda v: int(round((p0 + (v / PH - r0) * sy) * H))           # noqa: E731
+            fx = lambda v: int(round((ax * (v / W0g) + bx) * W))               # noqa: E731
+            cols = [(fx(a), fx(b)) for a, b in ref["cols"]]
+            rows = [(fy(a), fy(b)) for a, b in ref["rows"]]
+            totals = (fy(ref["totals"][0][0]), fy(ref["totals"][0][1])) if ref["totals"] else None
+            hy0, hy1 = int(round(p0 * H)) - 12, rows[0][0] + 4
+            hw = [((a0 + a1) / 2 * W, str(t)) for t, a0, b0, a1, b1 in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                  if hy0 <= (b0 + b1) / 2 * H <= hy1]
+            # x by the COLUMN HEADINGS (each printed heading sits over its column; 12-20: by the section labels alone,
+            # 253 of 421 proven columns on pages the rules failed sat under ANOTHER column's heading): each code named by
+            # a unique word of its own vocabulary nearest its first placement -> scale + shift of the reference column
+            # centres onto the heading words (>= 2 codes; 1 code: shift only)
+            codes = SECTIONS[s]
+            uniq = [c for c in codes if sum(1 for d in codes if set(HEAD_VOCAB[d]) & set(HEAD_VOCAB[c])) == 1]
+            pairs = []
+            for c in uniq:
+                j = codes.index(c); a, b = cols[j]; w = b - a
+                cand = [x for x, t in hw if abs(x - (a + b) / 2) <= 0.9 * w
+                        and any(_clean_tok(tok, v) for tok in _tokens(t) for v in HEAD_VOCAB[c])]
+                if cand:
+                    pairs.append(((ref["cols"][j][0] + ref["cols"][j][1]) / 2, min(cand, key=lambda x: abs(x - (a + b) / 2))))
+            if len(pairs) >= 2 and max(r for r, _ in pairs) - min(r for r, _ in pairs) > 0:
+                kx, cx = np.polyfit([r for r, _ in pairs], [q for _, q in pairs], 1)
+                if 0.85 * ax * W / W0g <= kx <= 1.15 * ax * W / W0g:
+                    cols = [(int(round(kx * a + cx)), int(round(kx * b + cx))) for a, b in ref["cols"]]
+            elif len(pairs) == 1:
+                r, q = pairs[0]; d = q - (ax * (r / W0g) + bx) * W
+                cols = [(int(round(a + d)), int(round(b + d))) for a, b in cols]
+            heads = [" ".join(t for x, t in hw if xa <= x <= xb) for xa, xb in cols]
+            # stands only on POSITIVE heading evidence (the titled lesson: a column shifted by one keeps its own total)
+            mine = sum(1 for code, h in zip(codes, heads) if any(_clean_tok(tok, v) for tok in _tokens(h) for v in HEAD_VOCAB[code]))
+            if mine < 2 or heading_check(s, heads).startswith("WRONG"):
+                why.append((p, s, f"registered: headings confirm {mine}")); continue
+            out.append(dict(panel=p, section=s, header=(hy0, hy1), rows=rows, totals=totals, cols=cols,
+                            name_col=(fx(ref["nx0"]), cols[0][0]), heads=heads, layout="registered"))
+    return out
+
+
 def _heading_tokens(words, section, x0, x1, band, H, W):
     """how many clean column-heading tokens of `section` (HEAD_VOCAB) lie in a band (y0, y1) px between x0 and x1"""
     n = 0

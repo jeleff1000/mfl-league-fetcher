@@ -434,7 +434,8 @@ def geometry_titled(img, words, why=None):
     hy_all = [y for y in rules(img, "h", int(0.02 * W), int(0.98 * W), 0, H, 0.5)]
     bands_all = [(a, b) for a, b in zip(hy_all, hy_all[1:]) if b - a > 0.006 * H]
     names = name_headers([min(p[1] for p in g) for g in hdr], T, H)
-    mid = [x for x in rules(img, "v", int(0.42 * W), int(0.58 * W), int(min(p[1] for p in pl)), H - 1, 0.35)]
+    y_first = min(min(p[1] for p in g) for g in hdr)          # (a title with no PLAYER word read: pl may be empty)
+    mid = [x for x in rules(img, "v", int(0.42 * W), int(0.58 * W), int(y_first), H - 1, 0.35)]
     divider = min(mid, key=lambda x: abs(x - W / 2)) if mid else W // 2
     out = []
     for k, g in enumerate(hdr):

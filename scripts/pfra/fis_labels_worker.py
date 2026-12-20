@@ -36,8 +36,9 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f6"     # f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f7"     # f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
+MIN_TITLED = 2
 TOP_PER_TEAM = 3
 
 
@@ -47,7 +48,12 @@ def read_one(pdf: bytes, rot: int, words, net):
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
     G = FL.geometry(img, W)
     if len(G) < MIN_SECTIONS:
-        return f"NO_SECTIONS {len(G)}", None, None, img, G
+        # f7: the 1960s printing (titled sections; the team sheet's lower half holds only RUSHING + PASSING: 2 x 2)
+        GT = FL.geometry_titled(img, W)
+        if len(GT) >= MIN_TITLED and len(GT) > len(G):
+            G = GT
+        else:
+            return f"NO_SECTIONS {len(G)}", None, None, img, G
     C = FL.read_cells(img, G, net)
     K = FL.checks(C)
     return "OK", C, K, img, G
@@ -158,10 +164,10 @@ def main():
                                          nx1=int(sec["name_col"][1]), ph=int(img.shape[0]))
                                     for i, (a, b) in enumerate(rr)]
                     for sec in G:          # where each column was placed, the headings read over it, its name check
-                        hc = FL.heading_check(sec["section"], sec["heads"])
+                        hc = FL.heading_check(sec["section"], sec["heads"], FL.codes_of(sec))
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
-                                         heads=h, heading=hc)
-                                    for code, (a, b), h in zip(FL.SECTIONS[sec["section"]], sec["cols"], sec["heads"])]
+                                         heads=h, heading=hc, layout="titled" if sec.get("codes") else "standard")
+                                    for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     ns = name_scores(img, G, m, nets) if nets else {}
                     for tag, (recs, _full) in ns.items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
@@ -186,7 +192,7 @@ def main():
         "panel": pd.Series(dtype=str), "section": pd.Series(dtype=str), "col": pd.Series(dtype=str),
         "check": pd.Series(dtype=str), "cells": pd.Series(dtype="int64"), "key": pd.Series(dtype=str)})
      ).to_parquet(out / "fis_checks.parquet", index=False)
-    pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading"]
+    pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading", "layout"]
                  ).to_parquet(out / "fis_cols.parquet", index=False)
     pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]
                  ).to_parquet(out / "fis_rows.parquet", index=False)

@@ -338,9 +338,160 @@ def _cols_by_headings(val, ncol, hw, W, codes=None):
 
 HEAD_VOCAB = {"ATT": ("ATT",), "COMP": ("COMP", "CMP"), "YDS": ("YARD", "YDS", "NET"), "AVG": ("AVG", "AVE"),
               "LG": ("LG", "LONG", "GAIN"), "TD": ("TD",), "INT": ("INT", "HAD"), "TKD": ("TKD", "YDS"), "NO": ("NO",),
-              "FC": ("FC",), "TB": ("TB",), "IN20": ("IN", "20"), "FUM": ("FUM",), "OWNREC": ("OWN", "REC"),
+              "FC": ("FC", "FAIR"), "TB": ("TB",), "IN20": ("IN", "20"), "FUM": ("FUM",), "OWNREC": ("OWN", "REC"),
               "OWNYDS": ("YDS", "YARD"), "OWNTD": ("TD",), "OPPREC": ("OPP", "REC"), "OPPYDS": ("YDS", "YARD"),
-              "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS")}
+              "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS"),
+              "YLOST": ("LOST",), "BLK": ("BLKD", "BLK"), "FTD": ("TD",)}      # f7: the 1960s printing's own columns
+
+# f7 (12-20): the 1960s NFL printing (form types 7 / 62, 1962-68 - the team sheet's lower half and the second page):
+# each section's TITLE is printed ACROSS the page over BOTH teams' tables ('INDIVIDUAL RUSHING', 'PASS RECEIVING'),
+# each team's table is headed PLAYER + its columns (home team left), a TOTALS row is labelled in the name column where
+# the form prints one. Its column orders (read off the forms: Super Bowl I's sheet, 1964-67 second pages):
+TITLED = {"RUSHING": ["ATT", "YDS", "AVG", "LG", "YLOST", "TD"],
+          "PASSING": ["ATT", "COMP", "YDS", "LG", "TD", "INT", "TKD"],          # Yd. L. Att. = times / yards lost
+          "PASS RECEIVING": ["NO", "YDS", "LG", "TD"],
+          "PUNTING": ["NO", "YDS", "AVG", "BLK", "LG"],
+          "PUNT RETURNS": ["NO", "YDS", "LG", "FC", "TD"],
+          "KICKOFF RETURNS": ["NO", "YDS", "LG", "TD"],
+          "INTERCEPTIONS": ["NO", "YDS", "LG", "TD"],
+          "FUMBLES": ["FUM", "OWNREC", "OWNYDS", "OPPREC", "OPPYDS", "FTD"]}   # Yds. Adv. / Yds. Ret'd; one TD column
+
+
+def codes_of(s):
+    """a built section's column codes: its own (a titled printing) or the standard form's"""
+    return s.get("codes") or SECTIONS[s["section"]]
+
+
+def titles(words):
+    """section titles printed across the page: a word / line whose text is a section name (after a short prefix such
+    as INDIVIDUAL), centred on the page (x centre 0.3-0.7) -> [(section, y0, y1)] top to bottom"""
+    from rapidfuzz import fuzz
+    out = []
+    for r in words.itertuples():
+        t = _norm(r.text)
+        if len(t) < 6 or not 0.3 <= (r.x0 + r.x1) / 2 <= 0.7:
+            continue
+        for s in sorted(ORDER, key=len, reverse=True):
+            extra = len(t.replace(" ", "")) - len(s.replace(" ", ""))
+            sc = fuzz.ratio(s, t) if extra <= 0 else fuzz.partial_ratio(s, t)
+            if sc >= 88 and extra <= 12:
+                out.append((s, float(r.y0), float(r.y1))); break
+    return sorted(set(out), key=lambda x: x[1])
+
+
+def _word_hits(words, target, y0, y1, H, min_score=80):
+    """words matching `target` (fuzzy) with their centre between y0 and y1 px -> [(x centre px fraction, y centre px)]"""
+    from rapidfuzz import fuzz
+    return [((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2 * H) for r in words.itertuples()
+            if y0 <= (r.y0 + r.y1) / 2 * H <= y1 and fuzz.ratio(_norm(r.text), target) >= min_score]
+
+
+TITLED_ORDER = ["RUSHING", "PASSING", "PASS RECEIVING", "PUNTING", "PUNT RETURNS", "KICKOFF RETURNS", "INTERCEPTIONS",
+                "FUMBLES"]          # the printing's section order down its two pages (team sheet lower half, then page 2)
+
+
+def name_headers(ys, T, H):
+    """header rows (y px, top to bottom) -> their section names: the title printed just above (within 5% of the page
+    height); a header whose title went unread is named by TITLED_ORDER only when the unnamed headers between two named
+    ones are exactly the sections the order puts there (else it stays None - never guessed)"""
+    names = []
+    for y in ys:
+        t = [ts for ts, ty0, ty1 in T if 0 <= y - ty1 * H <= 0.05 * H]
+        names.append(t[-1] if t else None)
+    idx = [TITLED_ORDER.index(n) if n in TITLED_ORDER else None for n in names]
+    known = [k for k, v in enumerate(idx) if v is not None]
+    for a_, b_ in zip(known, known[1:]):
+        gap = list(range(a_ + 1, b_))
+        if gap and idx[b_] - idx[a_] - 1 == len(gap):
+            for j, k in enumerate(gap):
+                names[k] = TITLED_ORDER[idx[a_] + 1 + j]
+    return names
+
+
+def geometry_titled(img, words, why=None):
+    """the 1960s printing's sections (TITLED) -> the same section dicts as geometry() (+ 'codes'); panel 'V' = the LEFT
+    table, 'H' = the right (a position tag, as in geometry(); identity decides the teams). Driven by the HEADER ROWS
+    (PLAYER words, OCR reads them on one side or both): a header row is named by the title just above it; one whose
+    title went unread takes its name from TITLED_ORDER when the unnamed headers between two named ones are exactly the
+    sections the order puts there. Body rows run to the next header's title row; a TOTALS row ends a section."""
+    H, W = img.shape
+    why = why if why is not None else []
+    T = titles(words)
+    pl = sorted(_word_hits(words, "PLAYER", 0, H, H), key=lambda p: p[1])
+    hdr = []                                        # header rows: PLAYER words within 1% of the page height
+    for x, y in pl:
+        if hdr and abs(y - hdr[-1][-1][1]) <= 0.01 * H:
+            hdr[-1].append((x, y))
+        else:
+            hdr.append([(x, y)])
+    # a title read with no PLAYER words under it (OCR missed both): its header row is the band just below the title
+    for ts, ty0, ty1 in T:
+        if not any(0 <= min(p[1] for p in g) - ty1 * H <= 0.05 * H for g in hdr):
+            hdr.append([(0.5, ty1 * H + 0.012 * H)])
+    hdr.sort(key=lambda g: min(p[1] for p in g))
+    if not hdr:
+        why.append(("-", "-", "titled: no PLAYER header rows")); return []
+    hy_all = [y for y in rules(img, "h", int(0.02 * W), int(0.98 * W), 0, H, 0.5)]
+    bands_all = [(a, b) for a, b in zip(hy_all, hy_all[1:]) if b - a > 0.006 * H]
+    names = name_headers([min(p[1] for p in g) for g in hdr], T, H)
+    mid = [x for x in rules(img, "v", int(0.42 * W), int(0.58 * W), int(min(p[1] for p in pl)), H - 1, 0.35)]
+    divider = min(mid, key=lambda x: abs(x - W / 2)) if mid else W // 2
+    out = []
+    for k, g in enumerate(hdr):
+        s = names[k]
+        if s is None or s not in TITLED:
+            why.append(("-", str(s), "titled: header row not named")); continue
+        y = min(p[1] for p in g)
+        hi = next((j for j, (a_, b_) in enumerate(bands_all) if a_ - 6 <= y <= b_ + 6), None)
+        if hi is None:
+            why.append(("-", s, "titled: PLAYER in no band")); continue
+        header = bands_all[hi]
+        stop = min(p[1] for p in hdr[k + 1]) if k + 1 < len(hdr) else H
+        nxt = [j for j, (a_, b_) in enumerate(bands_all) if a_ - 6 <= stop <= b_ + 6]
+        last = (nxt[0] - 1) if nxt else len(bands_all)          # the band above the next header holds its title
+        body = [bb for bb in bands_all[hi + 1:last] if bb[1] <= stop]
+        tot = _word_hits(words, "TOTALS", header[1], stop, H)
+        totals = None
+        if tot:
+            ty = min(t[1] for t in tot)
+            tb = [bb for bb in body if bb[0] - 6 <= ty <= bb[1] + 6]
+            if tb:
+                totals = tb[0]; body = [bb for bb in body if bb[1] <= totals[0] + 2]
+        if not body and totals is None:
+            why.append(("-", s, "titled: no rows")); continue
+        y_end = (totals or body[-1])[1]
+        codes = TITLED[s]
+
+        def _tables(dotted):
+            vxs = sorted(set([0] + rules(img, "v", 0, W, header[0], y_end, 0.35, dotted=dotted) + [W - 1]))
+            iv = [(a_, b_) for a_, b_ in zip(vxs, vxs[1:]) if b_ - a_ > 8]
+            return [v for v in iv if v[1] <= divider + 4], [v for v in iv if v[0] >= divider - 4]
+        tabs = _tables(False)
+        if any(len(t) < len(codes) for t in tabs):       # faint copies: the column rules as chains of dots (as geometry)
+            td = _tables(True)
+            tabs = tuple(d if len(t) < len(codes) and len(d) > len(t) else t for t, d in zip(tabs, td))
+        for panel, tab in (("V", tabs[0]), ("H", tabs[1])):
+            if len(tab) < 2:
+                why.append((panel, s, "titled: no table")); continue
+            ni = max(range(min(2, len(tab))), key=lambda j: tab[j][1] - tab[j][0])     # PLAYER: the widest early interval
+            name_iv, val = tab[ni], tab[ni + 1:]
+            if val:
+                m2 = float(np.median([b_ - a_ for a_, b_ in val]))
+                val = [(a_, b_) for a_, b_ in val if b_ - a_ >= 0.45 * m2]
+            if not val:
+                why.append((panel, s, "titled: no value intervals")); continue
+            hw = [((x0 + x1) / 2 * W, x0 * W, x1 * W, str(t)) for t, x0, y0, x1, y1 in
+                  words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                  if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and val[0][0] - 4 <= (x0 + x1) / 2 * W <= val[-1][1] + 4]
+            cols = val if len(val) == len(codes) else _cols_by_headings(val, len(codes), sorted(hw), W, codes)
+            if cols is None:
+                why.append((panel, s, f"titled: {len(val)} value intervals for {len(codes)}")); continue
+            heads = [" ".join(str(t) for t, x0, y0, x1, y1 in words[["text", "x0", "y0", "x1", "y1"]].itertuples(index=False)
+                              if header[0] - 4 <= (y0 + y1) / 2 * H <= header[1] + 4 and a_ <= (x0 + x1) / 2 * W <= b_)
+                     for a_, b_ in cols]
+            out.append(dict(panel=panel, section=s, header=header, rows=body, totals=totals, cols=cols,
+                            name_col=(name_iv[0], cols[0][0]), heads=heads, codes=codes))
+    return out
 
 
 def _tokens(text):
@@ -365,12 +516,12 @@ def _clean_tok(tok, v):
     return len(tok) <= len(v) + 2 and _starts(tok, v)
 
 
-def heading_check(section, heads):
+def heading_check(section, heads, codes=None):
     """the column NAMES against the headings read over them (12-15: a whole column read one place off still adds up to
     its own printed total - the totals proof cannot see it). A column is WRONG when its heading words name another
     column of the section and none of its own; unread headings are no evidence.
     -> 'OK' | 'UNREAD' (no column's heading read) | 'WRONG <col>'"""
-    codes = SECTIONS[section]
+    codes = codes or SECTIONS[section]
     seen = 0
     for code, h in zip(codes, heads):
         toks = _tokens(h)
@@ -388,7 +539,7 @@ def heading_check(section, heads):
 
 
 ADDITIVE = {"ATT", "YDS", "TD", "COMP", "INT", "NO", "FC", "TB", "IN20", "FUM", "OWNREC", "OWNYDS", "OWNTD", "OPPREC",
-            "OPPYDS", "OPPTD", "OUTBDS"}      # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
+            "OPPYDS", "OPPTD", "OUTBDS", "YLOST", "BLK", "FTD"}   # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
 
 
 def read_cells(img, G, net):
@@ -411,7 +562,7 @@ def read_cells(img, G, net):
                     crops[(i, c)] = cc
         tot_row = len(s["rows"])
         for (i, c), ls in DR.vote(net, crops).items():
-            col = SECTIONS[s["section"]][c]
+            col = codes_of(s)[c]
             # 12-14 (Joe's read sheets): averages are decimals ('3.8' was read and then rejected as not an integer)
             lit = "0" if ls == ["-", "-", "-"] else DR.agreed(ls, r"-?\d{1,3}(\.\d{1,2})?" if col == "AVG" else r"-?\d{1,3}")
             # a MINUS the digit reader does not emit ('-3' read '3': a rushing total then fails by 6)
@@ -629,7 +780,7 @@ def training_crops(img, G, C, K, key, n_easy=30):
         import def_worker as DR
     if C is None or not len(C) or K is None or not len(K):
         return []
-    heads = {(s["panel"], s["section"]): heading_check(s["section"], s["heads"]) for s in G}
+    heads = {(s["panel"], s["section"]): heading_check(s["section"], s["heads"], codes_of(s)) for s in G}
     ok = {(r.panel, r.section, r.col) for r in K[K.check.isin(["PROVEN", "SOLVED"])].itertuples()
           if not heads.get((r.panel, r.section), "").startswith("WRONG")}
     lg = lg_proofs(C.assign(key=key), K.assign(key=key))
@@ -651,7 +802,7 @@ def training_crops(img, G, C, K, key, n_easy=30):
         rows = list(s["rows"]) + ([s["totals"]] if s["totals"] else [])
         if int(r.row) >= len(rows):
             continue
-        x0, x1 = s["cols"][SECTIONS[r.section].index(r.col)]
+        x0, x1 = s["cols"][codes_of(s).index(r.col)]
         y0, y1 = rows[int(r.row)]
         cc = DR.strip_rules(cimg[y0 + 4:y1 - 3, x0 + 4:x1 - 3])
         if not cc.size or not DR.has_ink(cc):
@@ -693,6 +844,9 @@ def cmd_draw(a):
         why = []
         words = page_words(k)
         G = geometry(img, words, why)
+        if len(G) < 4:                             # f7: the worker's fallback - the 1960s titled printing
+            GT = geometry_titled(img, words, why)
+            G = GT if len(GT) >= 2 and len(GT) > len(G) else G
         lab = labels(words)
         found = {(s["panel"], s["section"]) for s in G}
         missing = [(p, s) for p in ("V", "H") for s in ORDER if (p, s) not in found]
@@ -716,7 +870,7 @@ def cmd_draw(a):
             except ImportError:
                 import def_worker as DR
             if not hasattr(cmd_draw, "net"):
-                cmd_draw.net = DR.load_net(str(PFP.DERIVED / "grid_ed0" / "work" / "crnn_team_r1.pt"))
+                cmd_draw.net = DR.load_net(str(getattr(a, "model", None) or PFP.DERIVED / "digit_models" / "50529323674" / "crnn_team_r2.pt"))
             C = read_cells(img, G, cmd_draw.net)
             K = checks(C)
             C.to_parquet(out / f"fis_cells_{k}.parquet", index=False)

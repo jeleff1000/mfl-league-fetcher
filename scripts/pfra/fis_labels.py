@@ -357,6 +357,12 @@ TITLED = {"RUSHING": ["ATT", "YDS", "AVG", "LG", "YLOST", "TD"],
           "FUMBLES": ["FUM", "OWNREC", "OWNYDS", "OPPREC", "OPPYDS", "FTD"]}   # Yds. Adv. / Yds. Ret'd; one TD column
 
 
+# the 1960s printing's own heading words (f7 readings, 12-20): PASSING 'Yds. Gain' (often read 'Gain' alone - the
+# standard vocabulary's LG word), 'Yd. L. Att.' over times / yards lost, RUSHING 'Yds. Lost' (OCR 'Loet', 'Last', 'iost')
+TITLED_VOCAB = {**HEAD_VOCAB, "YDS": HEAD_VOCAB["YDS"] + ("GAIN",), "TKD": HEAD_VOCAB["TKD"] + ("YD",),
+                "YLOST": ("LOST", "LOS", "LOE", "LAS", "IOS")}
+
+
 def codes_of(s):
     """a built section's column codes: its own (a titled printing) or the standard form's"""
     return s.get("codes") or SECTIONS[s["section"]]
@@ -437,11 +443,14 @@ def geometry_titled(img, words, why=None):
     y_first = min(min(p[1] for p in g) for g in hdr)          # (a title with no PLAYER word read: pl may be empty)
     mid = [x for x in rules(img, "v", int(0.42 * W), int(0.58 * W), int(y_first), H - 1, 0.35)]
     divider = min(mid, key=lambda x: abs(x - W / 2)) if mid else W // 2
-    out = []
+    out, seen = [], set()
     for k, g in enumerate(hdr):
         s = names[k]
         if s is None or s not in TITLED:
             why.append(("-", str(s), "titled: header row not named")); continue
+        if s in seen:                                   # one section of a name per page (cells are keyed by it)
+            why.append(("-", s, "titled: a second header row of the same name")); continue
+        seen.add(s)
         y = min(p[1] for p in g)
         hi = next((j for j, (a_, b_) in enumerate(bands_all) if a_ - 6 <= y <= b_ + 6), None)
         if hi is None:
@@ -517,12 +526,13 @@ def _clean_tok(tok, v):
     return len(tok) <= len(v) + 2 and _starts(tok, v)
 
 
-def heading_check(section, heads, codes=None):
+def heading_check(section, heads, codes=None, vocab=None):
     """the column NAMES against the headings read over them (12-15: a whole column read one place off still adds up to
     its own printed total - the totals proof cannot see it). A column is WRONG when its heading words name another
     column of the section and none of its own; unread headings are no evidence.
     -> 'OK' | 'UNREAD' (no column's heading read) | 'WRONG <col>'"""
     codes = codes or SECTIONS[section]
+    V = vocab or HEAD_VOCAB
     seen = 0
     for code, h in zip(codes, heads):
         toks = _tokens(h)
@@ -531,8 +541,8 @@ def heading_check(section, heads, codes=None):
         seen += 1
         # its OWN name anywhere in a token (OCR merges neighbours: 'TDLG.' over LG, 'COMP.YAADS' over YARDS); ANOTHER
         # column's name only as a clean token (the word itself, at most 2 letters of noise)
-        mine = any(any(v in t for v in HEAD_VOCAB[code]) for t in toks)
-        other = any(any(t.startswith(v) and len(t) <= len(v) + 2 for v in HEAD_VOCAB[c]) for c in codes if c != code
+        mine = any(any(v in t for v in V[code]) for t in toks)
+        other = any(any(t.startswith(v) and len(t) <= len(v) + 2 for v in V[c]) for c in codes if c != code
                     for t in toks)
         if other and not mine:
             return f"WRONG {code}"

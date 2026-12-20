@@ -164,7 +164,8 @@ def main():
                                          nx1=int(sec["name_col"][1]), ph=int(img.shape[0]))
                                     for i, (a, b) in enumerate(rr)]
                     for sec in G:          # where each column was placed, the headings read over it, its name check
-                        hc = FL.heading_check(sec["section"], sec["heads"], FL.codes_of(sec))
+                        hc = FL.heading_check(sec["section"], sec["heads"], FL.codes_of(sec),
+                                              FL.TITLED_VOCAB if sec.get("codes") else None)
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
                                          heads=h, heading=hc, layout="titled" if sec.get("codes") else "standard")
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]

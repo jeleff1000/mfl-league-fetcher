@@ -94,7 +94,7 @@ def bands(lab):
     return out
 
 
-def rules(img, axis, x0, x1, y0, y1, frac=0.5):
+def rules(img, axis, x0, x1, y0, y1, frac=0.5, dotted=False):
     """printed rules inside a box: axis 'h' -> y positions, 'v' -> x positions (de-dithered first)"""
     b = cv2.GaussianBlur(img, (0, 0), 1.5)
     # LOCAL contrast (12-14: a 1976 page's grey rules never pass a fixed < 170 cut): a pixel is ink when it is darker
@@ -109,6 +109,11 @@ def rules(img, axis, x0, x1, y0, y1, frac=0.5):
         bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((1, 15), np.uint8))
         m = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((1, max(30, (x1 - x0) // 6)), np.uint8)); prof = m.mean(1)
     else:
+        if dotted:
+            # DOTTED column rules (f6, 12-19: faint 1970s copies print their column rules as chains of dots - the long
+            # opening erased them, 'columns: 0 rules'). A FALLBACK only: closed always, it found extra columns in
+            # handwriting on good pages (188 of 708 OK sections turned WRONG on 60 pages)
+            bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((15, 1), np.uint8))
         m = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((max(20, (y1 - y0) // 3), 1), np.uint8)); prof = m.mean(0)
     if prof.max() <= 0:
         return []
@@ -157,6 +162,12 @@ def geometry(img, words, why=None):
             #   the NAME column; one value column short at the outer edge = a cut page: closed at the median width
             iv = [(a, b) for a, b in zip(vxs, vxs[1:]) if b - a > 8]
             if len(iv) < 2:
+                # f6: no columns from the plain search - the column rules may be DOTTED (faint 1970s copies): retry
+                # closing the dots (only here, never where the plain search found columns)
+                vxs = rules(img, "v", px0, px1, int(ly0 * H) - 8, int(ty1 * H) + 12 if ty1 else int(nxt * H) - 4,
+                            0.35, dotted=True)
+                iv = [(a, b) for a, b in zip(vxs, vxs[1:]) if b - a > 8]
+            if len(iv) < 2:
                 why.append((p, s, f"columns: {len(vxs)} rules")); continue
             wide = max(range(len(iv)), key=lambda i: iv[i][1] - iv[i][0])
             name_iv = iv[wide] if wide <= 1 else None
@@ -172,7 +183,15 @@ def geometry(img, words, why=None):
                 if hold:
                     name_iv, val = iv[hold[0]], iv[hold[0] + 1:]
                 elif lxc < iv[0][0]:
-                    name_iv, val = (min(int(lx[0] * W) - 10, iv[0][0] - 1), iv[0][0]), iv
+                    # the name column's left rule was not seen inside the panel: look for it just LEFT of the label,
+                    # up to 80 px past the panel's own edge (f6, 12-19: on the right-hand panel that rule often sits a
+                    # few px left of the page's middle, outside the panel's search; the column then began at the
+                    # label and names were cut to '...NING' - 27,954 such rows were named 60% vs 80%); else, as
+                    # before, the label's left edge
+                    left = int(lx[0] * W) - 10
+                    lr = [x for x in rules(img, "v", max(0, min(left - 300, px0 - 80)), left, int(ly0 * H) - 8,
+                                           int(ty1 * H) + 12 if ty1 else int(nxt * H) - 4, 0.35) if x < left - 20]
+                    name_iv, val = (min(lr[-1] if lr else left, iv[0][0] - 1), iv[0][0]), iv
             med = float(np.median([b - a for a, b in val])) if val else 0
             val = [(a, b) for a, b in val if b - a >= 0.45 * med]
             if not val:

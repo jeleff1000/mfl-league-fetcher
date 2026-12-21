@@ -854,6 +854,37 @@ def checks(C):
     return pd.DataFrame(out, columns=["panel", "section", "col", "check", "cells"])
 
 
+def _pick(ca, cb) -> int:
+    if ca == "PROVEN":
+        return 0
+    if cb in ("PROVEN", "SOLVED"):
+        return 1
+    if ca == "SOLVED":
+        return 0
+    return 1 if cb is not None else 0
+
+
+def pick_columns(C, K, C2, K2, tags=("r2", "r3")):
+    """TWO READERS, THE ARITHMETIC PICKS (f11, 12-20): the same cells read by two digit models; per additive column the
+    PRIMARY's reading where its column PROVES, else the second's where it PROVES or SOLVES, else the primary's SOLVED,
+    else the second's as read (it reads hard cells better). Columns no check covers (LG, AVG, ...) keep the primary's.
+    Measured on the 421 yardstick pages (pilots BASE / D1220): proven columns 13,440 / 13,941 -> 14,251; Joe's 26 truth
+    columns 0 / 9 -> 9 right (1 wrong); Joe's keyed cards right 47 / 65 -> 65, unread 18 / 8 -> 8.
+    -> (C, K): K.model = the reader kept, K.other = the other reader's check of that column"""
+    key = ["panel", "section", "col"]
+    a = {tuple(r[:3]): r[3] for r in K[key + ["check"]].itertuples(index=False)}
+    b = {tuple(r[:3]): r[3] for r in K2[key + ["check"]].itertuples(index=False)}
+    pick = {k: _pick(a.get(k), b.get(k)) for k in set(a) | set(b)}
+    m1 = [pick.get(tuple(r), 0) == 0 for r in C[key].itertuples(index=False)]
+    m2 = [pick.get(tuple(r), 0) == 1 for r in C2[key].itertuples(index=False)]
+    Co = pd.concat([C[m1], C2[m2]], ignore_index=True)
+    ka = K[[pick[tuple(r)] == 0 for r in K[key].itertuples(index=False)]].assign(model=tags[0])
+    kb = K2[[pick[tuple(r)] == 1 for r in K2[key].itertuples(index=False)]].assign(model=tags[1])
+    Ko = pd.concat([ka, kb], ignore_index=True)
+    Ko["other"] = [(b if m == tags[0] else a).get((p, s, c)) for p, s, c, m in zip(Ko.panel, Ko.section, Ko.col, Ko.model)]
+    return Co, Ko
+
+
 COUNT = {"RUSHING": "ATT", "PASSING": "COMP", "PASS RECEIVING": "NO", "INTERCEPTIONS": "NO", "PUNTING": "NO",
          "PUNT RETURNS": "NO", "KICKOFF RETURNS": "NO"}     # one of these in a row = one play: its long IS its yards
 

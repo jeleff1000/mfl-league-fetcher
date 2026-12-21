@@ -36,7 +36,7 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f10"    # f10 (12-20): the AAFC 1946-49 sheets (pages the bundle marks 'aafc': form type 39) read by their REGISTERED TEMPLATE (aafc_form.py: one table a page by the whole table, two tables a page - the 1946 printing, same column map - by the header band; form dropout, row lattice, TEAM TOTALS by label / last arithmetic band past band 10) and emitted as FIS sections (f9 never shipped); f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f11"    # f11 (12-20): TWO digit readers, the column arithmetic picks (fis_labels.pick_columns: r2 where its column proves, else r3 where it proves / solves; yardstick pilot 421 pages: proven columns 13,440 -> 14,251, Joe's truth columns 0 -> 9 right of 26, keyed cards 47 -> 65 right); f10 (12-20): the AAFC 1946-49 sheets (pages the bundle marks 'aafc': form type 39) read by their REGISTERED TEMPLATE (aafc_form.py: one table a page by the whole table, two tables a page - the 1946 printing, same column map - by the header band; form dropout, row lattice, TEAM TOTALS by label / last arithmetic band past band 10) and emitted as FIS sections (f9 never shipped); f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 MIN_TITLED = 2
 _GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
@@ -47,7 +47,7 @@ AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
 
 
-def read_one(pdf: bytes, rot: int, words, net, m=None):
+def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None):
     img = DR.render(pdf, rot)
     if AAFC is not None and m is not None and m.get("aafc") and AF.SEASONS[0] <= (AF.season_of(m) or 0) <= AF.SEASONS[1]:
         # f10: the AAFC 1946-49 sheets (form type 39) by their registered template; a page that does not register is read
@@ -71,6 +71,9 @@ def read_one(pdf: bytes, rot: int, words, net, m=None):
             return f"NO_SECTIONS {len(G)}", None, None, img, G
     C = FL.read_cells(img, G, net)
     K = FL.checks(C)
+    if net2 is not None:            # f11: the second reader; each column keeps the reading its arithmetic prefers
+        C2 = FL.read_cells(img, G, net2)
+        C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
     return "OK", C, K, img, G
 
 
@@ -146,6 +149,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--model", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--model2", help="f11: a second digit model - every cell read by both, each additive column keeps the "
+                                     "reading its own arithmetic prefers (fis_labels.pick_columns)")
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
@@ -157,6 +162,7 @@ def main():
     if FL.PILOT:
         (out / "pilot.txt").write_text("+".join(sorted(FL.PILOT)))
     net = DR.load_net(a.model)
+    net2 = DR.load_net(a.model2) if a.model2 else None
     nets = {}
     if a.names:
         import torch
@@ -174,7 +180,7 @@ def main():
                 m["members"] = mem_all[m["game"]]
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
             try:
-                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m)
+                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2)
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
                     for sec in G:          # where each row was cut (page rendered W0 wide): crops can be re-cut later

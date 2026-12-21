@@ -20,12 +20,17 @@ on:
         description: Release tag holding models.tar (crnn_team_r1.pt, the digit reader) + models.json
         required: true
         type: string
-        default: pfra-fis-models-r2-202612191547
+        default: pfra-fis-models-r2r3-202612202245
       model_file:
         description: Digit model file inside the models tar (crnn_team_r1.pt; f4 - crnn_team_r2.pt)
         required: false
         type: string
         default: crnn_team_r2.pt
+      model2_file:
+        description: f11 - the SECOND digit model inside the models tar (every cell read by both; each additive column keeps the reading its arithmetic prefers). Empty = one reader
+        required: false
+        type: string
+        default: crnn_team_r3.pt
       names_tag:
         description: Release tag holding models.tar (names/s0synth.pt, names/s1synth.pt) + models.json
         required: true
@@ -113,8 +118,10 @@ jobs:
       - name: Read pages
         env:
           WORKER_ARGS: ${{ inputs.worker_args }}
+          MODEL2_FILE: ${{ inputs.model2_file }}
         run: |
-          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} --names names/names --out out $MEMBERS $WORKER_ARGS
+          MODEL2=""; if [ -n "$MODEL2_FILE" ]; then MODEL2="--model2 models/$MODEL2_FILE"; fi
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} $MODEL2 --names names/names --out out $MEMBERS $WORKER_ARGS
       - uses: actions/upload-artifact@v4
         if: always()
         with:

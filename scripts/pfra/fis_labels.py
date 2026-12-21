@@ -140,7 +140,10 @@ def geometry(img, words, why=None):
     for p, B in bands(lab).items():
         px0, px1 = (0, W // 2 + 10) if p == "V" else (W // 2 - 10, W)
         vx = rules(img, "v", px0, px1, int(0.05 * H), int(0.95 * H), 0.3)
-        if len(vx) >= 2:
+        # F15 PILOT (12-20, F7: 1986 GB at NO, a clean sheet): only the two rules by the page centre ran the page's full
+        # height, the panel window became x 1203-1257 (54 px) and every visitor section found 'rows: 0 rules' - the
+        # panel is kept at its half-page window unless the rules span >= 40% of it
+        if len(vx) >= 2 and ("F15" not in PILOT or vx[-1] - vx[0] >= 0.4 * (px1 - px0)):
             px0, px1 = vx[0], vx[-1]
         for s, ly0, ty0, ty1, nxt in B:
             # the window starts well above the label (12-15, 7 of 18 failing columns on 80 pages: with the label set low
@@ -301,6 +304,52 @@ def _anchors(words):
     return out
 
 
+def _yfit(ra, pa):
+    """F15 (12-20): the panel's y registration over EVERY label both pages show (section labels + TOTALS labels):
+    page y = a * reference y + b. F7's sample (30 pages): 55 refused sections had no label of their own on the page
+    (OCR missed the word) while the panel's other labels were there - the form is one printing, so the panel's labels
+    place it. One misplaced label (a section name read elsewhere) is dropped once; None unless >= 3 labels agree
+    (median residual <= 0.4% of the page height) at a plausible scale."""
+    ks = [k for k in ra if k in pa and ra[k][0] is not None and pa[k][0] is not None]
+    if len(ks) < 3:
+        return None
+    x = np.array([ra[k][0] for k in ks], float); y = np.array([pa[k][0] for k in ks], float)
+    if np.ptp(x) <= 0:
+        return None
+    a, b = np.polyfit(x, y, 1)
+    r = np.abs(a * x + b - y)
+    if len(ks) >= 4 and r.max() > 0.006:
+        keep = r < r.max()
+        a, b = np.polyfit(x[keep], y[keep], 1); r = np.abs(a * x[keep] + b - y[keep])
+    if not 0.8 <= a <= 1.25 or float(np.median(r)) > 0.004:
+        return None
+    return float(a), float(b)
+
+
+def _heading_shift(cols, codes, uniq, hw, span=3.0, step=4):
+    """F15 (12-20): the column placement by the section labels can sit more than a column off (F7: 1986 GB-NO, visitor
+    RUSHING placed 170 px left of its printed headings - the label's place relative to the columns differs between
+    printings), so no heading lies within 0.9 of a column width of its first placement and the section was refused.
+    Search the one shift (within `span` column widths) that puts the most UNIQUE column headings over their columns;
+    ties -> the smallest shift. -> [(column index, heading x)] (>= 2 headings) or []"""
+    if not uniq or not cols:
+        return []
+    wm = float(np.median([b - a for a, b in cols]))
+    mt = {c: [x for x, t in hw if any(_clean_tok(tok, v) for tok in _tokens(t) for v in HEAD_VOCAB[c])] for c in uniq}
+    best = None
+    for d in range(-int(span * wm), int(span * wm) + 1, step):
+        hits = []
+        for c in uniq:
+            j = codes.index(c); a, b = cols[j]; m = (a + b) / 2 + d
+            cand = [x for x in mt[c] if abs(x - m) <= 0.5 * (b - a)]
+            if cand:
+                hits.append((j, min(cand, key=lambda x: abs(x - m))))
+        k = (len(hits), -abs(d))
+        if len(hits) >= 2 and (best is None or k > best[0]):
+            best = (k, hits)
+    return best[1] if best else []
+
+
 def geometry_registered(img, words, geo, skip=(), why=None):
     """f8 (12-20, form processing: a known printed form read at known box positions). The standard FIS form is ONE
     printing 1960-90 (column edges within 2% of the section span, printed rows fixed per section); a reference page
@@ -322,20 +371,25 @@ def geometry_registered(img, words, geo, skip=(), why=None):
         if len(xs) < 2:
             why.append((p, "-", "registered: < 2 section labels placed")); continue
         ax, bx = np.polyfit([a for a, b in xs], [b for a, b in xs], 1)
+        yf = _yfit(ra, pa) if "F15" in PILOT else None
         for i, s in enumerate(ORDER):
             if (p, s) in skip:
                 continue
             ref = geo["sections"].get(f"{p}|{s}")
-            if ref is None or f"{s}|L" not in ra or f"{s}|L" not in pa:
+            if ref is None or f"{s}|L" not in ra or (f"{s}|L" not in pa and yf is None):
                 why.append((p, s, "registered: no label")); continue
-            r0, p0 = ra[f"{s}|L"][0], pa[f"{s}|L"][0]
+            r0 = ra[f"{s}|L"][0]
+            p0 = pa[f"{s}|L"][0] if f"{s}|L" in pa else yf[0] * r0 + yf[1]
             if f"{s}|T" in ra and f"{s}|T" in pa:
                 r1, p1 = ra[f"{s}|T"][0], pa[f"{s}|T"][0]
             else:
                 nx = next((t for t in ORDER[i + 1:] if f"{t}|L" in ra and f"{t}|L" in pa), None)
-                if nx is None:
+                if nx is not None:
+                    r1, p1 = ra[f"{nx}|L"][0], pa[f"{nx}|L"][0]
+                elif yf is not None and f"{s}|T" in ra:
+                    r1 = ra[f"{s}|T"][0]; p1 = yf[0] * r1 + yf[1]
+                else:
                     why.append((p, s, "registered: no second anchor")); continue
-                r1, p1 = ra[f"{nx}|L"][0], pa[f"{nx}|L"][0]
             sy = (p1 - p0) / (r1 - r0) if r1 != r0 else 0
             if not 0.8 <= sy <= 1.25:
                 why.append((p, s, "registered: scale off")); continue
@@ -360,6 +414,8 @@ def geometry_registered(img, words, geo, skip=(), why=None):
                         and any(_clean_tok(tok, v) for tok in _tokens(t) for v in HEAD_VOCAB[c])]
                 if cand:
                     pairs.append(((ref["cols"][j][0] + ref["cols"][j][1]) / 2, min(cand, key=lambda x: abs(x - (a + b) / 2))))
+            if "F15" in PILOT and len(pairs) < 2:
+                pairs = [((ref["cols"][j][0] + ref["cols"][j][1]) / 2, x) for j, x in _heading_shift(cols, codes, uniq, hw)] or pairs
             if len(pairs) >= 2 and max(r for r, _ in pairs) - min(r for r, _ in pairs) > 0:
                 kx, cx = np.polyfit([r for r, _ in pairs], [q for _, q in pairs], 1)
                 if 0.85 * ax * W / W0g <= kx <= 1.15 * ax * W / W0g:

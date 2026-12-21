@@ -48,7 +48,7 @@ AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
 
 
-def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None):
+def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
     img = DR.render(pdf, rot)
     if AAFC is not None and m is not None and m.get("aafc") and AF.SEASONS[0] <= (AF.season_of(m) or 0) <= AF.SEASONS[1]:
         # f10: the AAFC 1946-49 sheets (form type 39) by their registered template; a page that does not register is read
@@ -66,6 +66,9 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None):
             if net2 is not None:
                 C2 = FL.read_cells(D, G, net2)
                 C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
+            if net3 is not None:
+                C3 = FL.read_cells(D, G, net3)
+                C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
             return "OK", C, K, D, G
         return st, None, None, img, []
     G = FL.geometry(img, W)
@@ -85,6 +88,9 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None):
     if net2 is not None:            # f11: the second reader; each column keeps the reading its arithmetic prefers
         C2 = FL.read_cells(img, G, net2)
         C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
+    if net3 is not None:            # T3 pilot: a third reader replaces a column only where ITS reading proves and the pair's does not
+        C3 = FL.read_cells(img, G, net3)
+        C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
     return "OK", C, K, img, G
 
 
@@ -162,6 +168,8 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--model2", help="f11: a second digit model - every cell read by both, each additive column keeps the "
                                      "reading its own arithmetic prefers (fis_labels.pick_columns)")
+    ap.add_argument("--model3", help="T3 pilot: a third digit model - a column the pair did not prove takes its reading "
+                                     "only where that reading proves (fis_labels.rescue_columns)")
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
@@ -174,6 +182,7 @@ def main():
         (out / "pilot.txt").write_text("+".join(sorted(FL.PILOT)))
     net = DR.load_net(a.model)
     net2 = DR.load_net(a.model2) if a.model2 else None
+    net3 = DR.load_net(a.model3) if a.model3 else None
     nets = {}
     if a.names:
         import torch
@@ -191,7 +200,7 @@ def main():
                 m["members"] = mem_all[m["game"]]
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
             try:
-                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2)
+                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2, net3)
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
                     for sec in G:          # where each row was cut (page rendered W0 wide): crops can be re-cut later

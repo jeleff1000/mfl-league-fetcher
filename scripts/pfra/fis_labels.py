@@ -949,6 +949,28 @@ def pick_columns(C, K, C2, K2, tags=("r2", "r3")):
     return Co, Ko
 
 
+def rescue_columns(C, K, C3, K3, tag="r2"):
+    """A THIRD READER RESCUES (T3 pilot, 12-21): after the pair's pick, a column whose kept reading is not PROVEN takes the
+    third reader's cells where the third reader's column PROVES (F9A vs f12 on the yardstick pages: 53 columns r2 proved
+    went to TOTALS_FAIL under F9 + r3). Nothing else changes. -> (C, K) with K.model = tag on the rescued columns"""
+    key = ["panel", "section", "col"]
+    if not len(K3) or not len(C3):
+        return C, K
+    cur = {tuple(r[:3]): r[3] for r in K[key + ["check"]].itertuples(index=False)}
+    res = {tuple(r[:3]) for r in K3[key + ["check"]].itertuples(index=False)
+           if r[3] == "PROVEN" and cur.get(tuple(r[:3])) not in (None, "PROVEN")}
+    if not res:
+        return C, K
+    inC = np.array([tuple(r) in res for r in C[key].itertuples(index=False)], bool) if len(C) else np.zeros(0, bool)
+    inC3 = np.array([tuple(r) in res for r in C3[key].itertuples(index=False)], bool)
+    inK = np.array([tuple(r) in res for r in K[key].itertuples(index=False)], bool)
+    inK3 = np.array([tuple(r) in res for r in K3[key].itertuples(index=False)], bool)
+    k3 = K3.loc[inK3].assign(model=tag)
+    k3["other"] = [cur.get((p, s, c)) for p, s, c in zip(k3.panel, k3.section, k3.col)]
+    return (pd.concat([C.loc[~inC], C3.loc[inC3]], ignore_index=True),
+            pd.concat([K.loc[~inK], k3], ignore_index=True))
+
+
 COUNT = {"RUSHING": "ATT", "PASSING": "COMP", "PASS RECEIVING": "NO", "INTERCEPTIONS": "NO", "PUNTING": "NO",
          "PUNT RETURNS": "NO", "KICKOFF RETURNS": "NO"}     # one of these in a row = one play: its long IS its yards
 

@@ -62,7 +62,9 @@ def is_scoresheet(words) -> bool:
     up = " ".join(_norm(t) for t in words.text)
     if "CARRYING" in up and any(k in up for k in ("KICKER", "PASSER", "RECEIVER")):
         return True
-    return ("SCORESHEET" in up.replace(" ", "")) and "RUSHING" in up and "PUNTING" in up
+    # the later printing only under its pilot (12-21: in production these pages go to the FIS geometry, which reads some
+    # of their sections; routed here without SSL the 1940s path finds none - T3 pilot, 2 yardstick pages lost)
+    return "SSL" in FL.PILOT and ("SCORESHEET" in up.replace(" ", "")) and "RUSHING" in up and "PUNTING" in up
 
 
 def later_printing(words) -> bool:

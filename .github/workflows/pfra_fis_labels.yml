@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: crnn_team_r3.pt
+      model3_file:
+        description: f14 - a THIRD digit model that rescues a column only where its reading proves and the pair's does not (fis_labels.rescue_columns). Empty = two readers
+        required: false
+        type: string
+        default: crnn_team_r2.pt
       names_tag:
         description: Release tag holding models.tar (names/s0synth.pt, names/s1synth.pt) + models.json
         required: true
@@ -119,9 +124,11 @@ jobs:
         env:
           WORKER_ARGS: ${{ inputs.worker_args }}
           MODEL2_FILE: ${{ inputs.model2_file }}
+          MODEL3_FILE: ${{ inputs.model3_file }}
         run: |
           MODEL2=""; if [ -n "$MODEL2_FILE" ]; then MODEL2="--model2 models/$MODEL2_FILE"; fi
-          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} $MODEL2 --names names/names --out out $MEMBERS $WORKER_ARGS
+          MODEL3=""; if [ -n "$MODEL3_FILE" ]; then MODEL3="--model3 models/$MODEL3_FILE"; fi
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} $MODEL2 $MODEL3 --names names/names --out out $MEMBERS $WORKER_ARGS
       - uses: actions/upload-artifact@v4
         if: always()
         with:

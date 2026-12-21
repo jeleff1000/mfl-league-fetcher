@@ -8,7 +8,7 @@ Inputs (a released bundle, sha256-verified by the workflow):
   fis.npz     imgs, labels: the FIS grid training cells the current model keeps reading (joined.parquet, train_team's
               filter) - mixed in so the model does not forget the grid forms
   init.pt     the current model (crnn_team_r1.pt)
-Split BY PAGE (20% held out). Reports exact match before / after on the held-out crops, their hard cells, and held-out
+Split BY PAGE (20% held out; or bundle.json's test_keys when the bundle names them). Reports exact match before / after on the held-out crops, their hard cells, and held-out
 FIS cells; saves the best epoch whose FIS accuracy did not fall by more than 0.5 point. No outside source decides a label.
 
     python digit_train.py --bundle <dir> --epochs 8 --threads 4 --out out
@@ -53,6 +53,9 @@ def main():
     ok = np.array([len(y) > 0 and all(c in VOC for c in y) for y in Y])
     X, Y, H, Kp = X[ok], Y[ok], H[ok], Kp[ok]
     pages = np.unique(Kp); rng.shuffle(pages); test = set(pages[: max(1, len(pages) // 5)])
+    info = json.load(open(b / "bundle.json")) if (b / "bundle.json").exists() else {}
+    if info.get("test_keys"):       # F10 (12-21): a fixed held-out set - pages the start model never trained on
+        test = set(info["test_keys"])
     te = np.array([k in test for k in Kp])
     tr_hard = np.where(~te & H)[0]; tr_easy = np.where(~te & ~H)[0]
     rng.shuffle(tr_easy); tr = np.concatenate([tr_hard, tr_easy[: a.easy]])

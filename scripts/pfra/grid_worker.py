@@ -214,7 +214,8 @@ def norm_name(c):
     return out
 
 
-SNAP = 0      # px: 0 = the template's fixed column edges (production); > 0 = the stage-1 pilot (--snap)
+SNAP = 20     # px: column edges snapped to the printed rules within +-20 px (ADOPTED 12-21, form stage 1: yardstick
+              # pilot 373 pages - crops on their lines 92.43 -> 93.21%, columns proven 82.07 -> 82.87%); 0 = fixed edges
 
 
 def snap_lines(w, v, r):
@@ -357,7 +358,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--snap", type=int, default=0, help="stage-1 pilot: snap column edges to printed rules within +-N px")
+    ap.add_argument("--snap", type=int, default=20, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
     global SNAP

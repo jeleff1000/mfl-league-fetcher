@@ -75,7 +75,8 @@ def later_printing(words) -> bool:
 # between printings); a heading unread -> the printing's order for that many columns (the landing's heading check and its
 # proven-column rule then judge the section)
 LATER_ORDER = {"RUSHING": {4: ["ATT", "YDS", "LG", "TD"], 5: ["ATT", "YDS", "AVG", "LG", "TD"]},
-               "PASSING": {7: ["ATT", "COMP", "YDS", "TKD", "TD", "LG", "INT"]},
+               "PASSING": {7: ["ATT", "COMP", "YDS", "TKD", "TD", "LG", "INT"],
+                           8: ["ATT", "COMP", "YDS", "TKD", "YLOST", "TD", "LG", "INT"]},     # 1985: TKD | YDS LOST ATT PASS
                "PASS RECEIVING": {4: ["NO", "YDS", "LG", "TD"]},
                "INTERCEPTIONS": {4: ["NO", "YDS", "LG", "TD"], 3: ["NO", "YDS", "TD"]},
                "PUNTING": {4: ["NO", "YDS", "BLK", "LG"], 5: ["NO", "YDS", "TB", "IN20", "LG"]},
@@ -264,7 +265,7 @@ def read(img, words, net, why=None):
     return compose_and_read(groups, net, aspect=later)
 
 
-def _ink_lines(img, xs, y0, y1):
+def _ink_lines(img, xs, y0, y1, sp=None):
     """the written lines between y0 and y1: the handwriting's own rows (rules removed), as (top, bottom) runs of the ink
     profile over the value columns xs = [(a, b)] - the later printing's hand writes ACROSS the 41-px rules (1963 DAL)"""
     sub = img[y0:y1]
@@ -291,7 +292,24 @@ def _ink_lines(img, xs, y0, y1):
             merged[-1][1] = r[1]
         else:
             merged.append(r)
-    return [(y0 + a, y0 + b) for a, b in merged if b - a >= 12]
+    out = []
+    for a, b in merged:                             # 1985: lines written on ADJACENT rules touch - one run, split it
+        if b - a < 12:
+            continue
+        k = int(round((b - a) / sp)) if sp else 1
+        if sp and b - a > 1.45 * sp and k >= 2:
+            cuts, lo = [], a
+            for i in range(1, k):
+                n = int(a + i * (b - a) / k)
+                w0, w1 = max(lo + 6, n - int(sp / 3)), min(b - 6, n + int(sp / 3))
+                if w1 > w0:
+                    cuts.append(w0 + int(np.argmin(prof[w0:w1]))); lo = cuts[-1]
+            for s_, e_ in zip([a] + cuts, cuts + [b]):
+                if e_ - s_ >= 12:
+                    out.append((y0 + s_, y0 + e_))
+        else:
+            out.append((y0 + a, y0 + b))
+    return out
 
 
 def _ink_cut(img, words, name, vals, bands, hb, H, W):
@@ -299,7 +317,7 @@ def _ink_cut(img, words, name, vals, bands, hb, H, W):
     spacing; the TOTAL line = the written line nearest the band holding the printed word TOTAL -> (rows, total) or None"""
     sp = float(np.median([b - a for a, b in bands[hb + 1:]])) if len(bands) > hb + 1 else 40.0
     y0, y1 = bands[hb][1] + 2, bands[-1][1] + int(0.4 * sp)
-    lines = _ink_lines(img, vals, y0, min(y1, img.shape[0]))
+    lines = _ink_lines(img, vals, y0, min(y1, img.shape[0]), sp)
     if not lines:
         return None
     tb = next((bd for bd in bands[hb + 1:] if any("TOTAL" in _norm(r.text) for r in words.itertuples()
@@ -405,9 +423,14 @@ def _subtables_free(img, y0, y1):
     if not iv:
         return []
     med = float(np.median([b - a for a, b in iv]))
+    wide = max(1.8 * med, 0.6 * max(b - a for a, b in iv))   # 1985 passing: YARDS (157) is 2.9x the many narrow columns
     out, cur = [], None
     for a, b in iv:
-        if b - a >= 1.8 * med:
+        if b - a < 32:                                   # a gutter between two tables ends the sub-table (1985: the
+            if cur and cur[1]:                           # team kicking box beside home passing)
+                out.append(cur)
+            cur = None
+        elif b - a >= wide:
             if cur and cur[1]:
                 out.append(cur)
             cur = ((a, b), [])

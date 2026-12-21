@@ -149,8 +149,13 @@ def main():
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
+    ap.add_argument("--pilot", default="", help="FIS checklist pilots to switch on (comma list, e.g. F4,F11): the artifact "
+                                                "is folded as a PILOT (derived/pilots/), never over the production reads")
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    FL.PILOT = {p.strip() for p in a.pilot.split(",") if p.strip()}
+    if FL.PILOT:
+        (out / "pilot.txt").write_text("+".join(sorted(FL.PILOT)))
     net = DR.load_net(a.model)
     nets = {}
     if a.names:

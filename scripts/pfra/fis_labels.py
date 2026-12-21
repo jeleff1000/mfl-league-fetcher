@@ -641,6 +641,8 @@ def heading_check(section, heads, codes=None, vocab=None):
     return "OK" if seen else "UNREAD"
 
 
+PILOT = set()       # FIS checklist pilots switched on for this run (fis_labels_worker --pilot); empty in production
+
 ADDITIVE = {"ATT", "YDS", "TD", "COMP", "INT", "NO", "FC", "TB", "IN20", "FUM", "OWNREC", "OWNYDS", "OWNTD", "OPPREC",
             "OPPYDS", "OPPTD", "OUTBDS", "YLOST", "BLK", "FTD"}   # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
 

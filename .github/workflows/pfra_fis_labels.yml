@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ""
+      worker_args:
+        description: Extra worker arguments - FIS checklist PILOTS ('--pilot F4'); a pilot artifact is folded apart from production
+        required: false
+        type: string
+        default: ""
       shards:
         description: JSON list of shard numbers
         required: false
@@ -52,7 +57,7 @@ permissions:
 
 # one run per BATCH of shards (not per tag): batches of one tag run side by side; the dispatcher sends <= 10 shards a run
 concurrency:
-  group: pfra-fis-labels-${{ inputs.pages_tag }}-${{ inputs.members_tag }}-${{ inputs.shards }}
+  group: pfra-fis-labels-${{ inputs.pages_tag }}-${{ inputs.members_tag }}-${{ inputs.shards }}-${{ inputs.worker_args }}
   cancel-in-progress: false
 
 env:
@@ -106,11 +111,13 @@ jobs:
           tar -xf in/names.tar -C names
           ls -R models names | head -20
       - name: Read pages
+        env:
+          WORKER_ARGS: ${{ inputs.worker_args }}
         run: |
-          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} --names names/names --out out $MEMBERS
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} --names names/names --out out $MEMBERS $WORKER_ARGS
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pfra-fislabels-${{ inputs.pages_tag }}${{ inputs.members_tag != '' && '-m' || '' }}-s${{ matrix.shard }}
+          name: pfra-fislabels-${{ inputs.pages_tag }}${{ inputs.members_tag != '' && '-m' || '' }}${{ inputs.worker_args != '' && '-pilot' || '' }}-s${{ matrix.shard }}
           path: out/
           retention-days: 14

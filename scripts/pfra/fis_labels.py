@@ -673,12 +673,38 @@ def read_cells(img, G, net):
             # a MINUS the digit reader does not emit ('-3' read '3': a rushing total then fails by 6)
             if lit and lit[0] != "-" and col in SIGNED and _minus(crops[(i, c)]):
                 lit = "-" + lit
+            # F4 PILOT (Joe 12-20 fails sheet: 71 + 30 - 21 = 80; registry rule 3): a CIRCLED yards value is negative;
+            # a circle on a long marks a touchdown (value unchanged), elsewhere it means nothing
+            if "F4" in PILOT and lit and lit[0] != "-" and col == "YDS" and ringed(crops[(i, c)]):
+                lit = "-" + lit
             rows.append(dict(panel=s["panel"], section=s["section"], row=i, col=col,
                              total=i == tot_row and s["totals"] is not None, literal=lit, votes="|".join(ls)))
     return pd.DataFrame(rows, columns=["panel", "section", "row", "col", "total", "literal", "votes"])
 
 
 SIGNED = {"YDS", "AVG", "LG", "OWNYDS", "OPPYDS"}       # columns where a value can be negative
+
+
+def ringed(cc) -> bool:
+    """a CIRCLED number: a closed loop around most of the cell whose hole holds ink (a digit's own hole - 0, 6, 8, 9 -
+    is small and empty). From the 12-20 phantom / circle exam on Joe's fails sheet (f024, f038)."""
+    ink = (cc < 130).astype(np.uint8)
+    cs, hi = cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hi is None:
+        return False
+    H, W = cc.shape[:2]
+    for i, h in enumerate(hi[0]):
+        if h[3] == -1 and h[2] != -1:                      # an outer contour with a hole
+            x, y, w, hh = cv2.boundingRect(cs[i])
+            if w >= 0.5 * W and hh >= 0.6 * H:              # a loop around most of the cell
+                j = h[2]
+                while j != -1:
+                    hx, hy, hw, hh2 = cv2.boundingRect(cs[j])
+                    inner = ink[hy + 1:hy + hh2 - 1, hx + 1:hx + hw - 1]
+                    if inner.size and inner.sum() > 15:
+                        return True
+                    j = hi[0][j][0]
+    return False
 
 
 def _minus(cc):

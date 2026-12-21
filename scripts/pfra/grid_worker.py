@@ -214,10 +214,36 @@ def norm_name(c):
     return out
 
 
+SNAP = 0      # px: 0 = the template's fixed column edges (production); > 0 = the stage-1 pilot (--snap)
+
+
+def snap_lines(w, v, r):
+    """FORM STAGE 1 pilot (12-21): the panel is warped to the reference ONCE, then every box is cut at the template's
+    fixed x - 92% of the boxes found off their lines are shifted SIDEWAYS. Each template column edge moves to the
+    strongest vertical rule printed within +-r px of it over the section's rows (a vertical opening of the ink keeps
+    rules, drops digits); an edge with no rule found there keeps the template's x."""
+    ys = [y for row in v["rows"] for y in row] + list(v["total"])
+    y0, y1 = max(0, int(min(ys))), int(max(ys))
+    if y1 - y0 < 10:
+        return list(v["lines"])
+    band = (w[y0:y1, :] < 130).astype(np.uint8)
+    vm = cv2.morphologyEx(band, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(15, (y1 - y0) // 4))))
+    prof = vm.sum(0).astype(float)
+    out = [float(x) for x in v["lines"]]
+    for j in range(1, len(out)):
+        x = int(round(out[j])); lo, hi = max(0, x - r), min(len(prof), x + r + 1)
+        if hi - lo < 3:
+            continue
+        seg = prof[lo:hi]; i = int(seg.argmax())
+        if seg[i] >= 0.5 * (y1 - y0):
+            out[j] = float(lo + i)
+    return out
+
+
 def number_cells(w, spec):
     res = []
     for s, v in spec.items():
-        L = v["lines"]
+        L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
@@ -331,11 +357,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--snap", type=int, default=0, help="stage-1 pilot: snap column edges to printed rules within +-N px")
+    ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
+    global SNAP
+    SNAP = a.snap
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
         (out / d).mkdir(parents=True, exist_ok=True)
+    if a.pilot:
+        (out / "pilot.txt").write_text(a.pilot)
     form = Form(md)
     main_net = CRNN(); main_net.load_state_dict(torch.load(md / "crnn_ed0.pt", map_location="cpu")); main_net.eval()
     folds = {}

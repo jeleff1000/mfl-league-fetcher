@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: "[0]"
+      worker_args:
+        description: Extra grid_worker.py arguments (a pilot - e.g. "--snap 12 --pilot S1B"; empty for production)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -76,7 +81,7 @@ jobs:
           tar -xf in/models.tar -C models
       - name: Read pages
         run: |
-          python scripts/pfra/grid_worker.py --pages "in/$SHARD" --models models --out out --threads "$(nproc)"
+          python scripts/pfra/grid_worker.py --pages "in/$SHARD" --models models --out out --threads "$(nproc)" ${{ inputs.worker_args }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

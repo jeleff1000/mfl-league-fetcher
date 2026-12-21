@@ -440,7 +440,14 @@ def _subtables_free(img, y0, y1):
             cur[1].append((a, b))
     if cur and cur[1]:
         out.append(cur)
-    return out
+    trimmed = []                                         # 1972 punting: a 34-px sliver (a doubled rule) right after
+    for name, vals in out:                               # the name column shifted every code by one
+        if len(vals) >= 3:
+            med_v = float(np.median([b - a for a, b in vals[1:]]))
+            if vals[0][1] - vals[0][0] < 0.5 * med_v:
+                vals = vals[1:]
+        trimmed.append((name, vals))
+    return trimmed
 
 
 def _titles(words):
@@ -490,6 +497,15 @@ def _groups_later(img, words, why):
         if not subs:
             why.append((s, "no sub-table"))
             continue
+        cut_subs = []
+        for name, vals in subs:                      # 1972: a 'value' interval headed HOME / VISITORS is the NEXT
+            for j, (a_, b_) in enumerate(vals):      # table's name column - the sub-table ends before it
+                if _side(words, (a_, b_), y, H, W) is not None:
+                    vals = vals[:j]
+                    break
+            if vals:
+                cut_subs.append((name, vals))
+        subs = cut_subs
         per = {"V": [], "H": []}
         for name, vals in subs:
             per[_side(words, name, y, H, W) or ("V" if (name[0] + vals[-1][1]) / 2 < W / 2 else "H")].append((name, vals))

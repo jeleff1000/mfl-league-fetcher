@@ -507,7 +507,11 @@ TITLED = {"RUSHING": ["ATT", "YDS", "AVG", "LG", "YLOST", "TD"],
 
 # the 1960s printing's own heading words (f7 readings, 12-20): PASSING 'Yds. Gain' (often read 'Gain' alone - the
 # standard vocabulary's LG word), 'Yd. L. Att.' over times / yards lost, RUSHING 'Yds. Lost' (OCR 'Loet', 'Last', 'iost')
-TITLED_VOCAB = {**HEAD_VOCAB, "YDS": HEAD_VOCAB["YDS"] + ("GAIN",), "TKD": HEAD_VOCAB["TKD"] + ("YD",),
+# TKD + "ATT" (12-21): the titled printing heads its LAST passing column 'Yd. L. Att.' (yards lost attempting to pass) and
+# OCR often keeps only 'Att.' - read as the ATT column's name, 165 of 174 'WRONG TKD' sections in 1,401 f12 pages were this
+# printing, and those sections' columns prove like the OK ones (162 / 224 checked vs 736 / 1,031): the flag was the
+# vocabulary, not a shift. A one-place shift still shows INT's heading ('Had Int') over TKD.
+TITLED_VOCAB = {**HEAD_VOCAB, "YDS": HEAD_VOCAB["YDS"] + ("GAIN",), "TKD": HEAD_VOCAB["TKD"] + ("YD", "ATT"),
                 "YLOST": ("LOST", "LOS", "LOE", "LAS", "IOS")}
 
 

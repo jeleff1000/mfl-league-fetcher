@@ -42,6 +42,7 @@ MIN_TITLED = 2
 _GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
 GEO = json.load(open(_GEO)) if _GEO.exists() else None
 import aafc_form as AF  # noqa: E402
+import scoresheet_form as SS  # noqa: E402  (F14 pilot: the OFFICIAL NFL SCORE SHEET)
 _AAFC = Path(__file__).resolve().with_name("aafc_1947_49")
 AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
@@ -57,6 +58,16 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None):
             return st, C, FL.checks(C), D, G
     img = cv2.resize(img, (FL.W0, int(round(img.shape[0] * FL.W0 / img.shape[1]))), interpolation=cv2.INTER_AREA)
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
+    if "SS" in FL.PILOT and len(W) and SS.is_scoresheet(W):
+        # F14 PILOT (12-21): the OFFICIAL NFL SCORE SHEET (the era's FIS) - its sub-tables stacked into FIS sections
+        st, C, D, G = SS.read(img, W, net)
+        if C is not None:
+            K = FL.checks(C)
+            if net2 is not None:
+                C2 = FL.read_cells(D, G, net2)
+                C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
+            return "OK", C, K, D, G
+        return st, None, None, img, []
     G = FL.geometry(img, W)
     if 2 <= len(G) < 16 and GEO:
         # f8: the standard form is one printing - the sections the rules could not place, at the reference box map

@@ -931,11 +931,15 @@ def pick_columns(C, K, C2, K2, tags=("r2", "r3")):
     a = {tuple(r[:3]): r[3] for r in K[key + ["check"]].itertuples(index=False)}
     b = {tuple(r[:3]): r[3] for r in K2[key + ["check"]].itertuples(index=False)}
     pick = {k: _pick(a.get(k), b.get(k)) for k in set(a) | set(b)}
-    m1 = [pick.get(tuple(r), 0) == 0 for r in C[key].itertuples(index=False)]
-    m2 = [pick.get(tuple(r), 0) == 1 for r in C2[key].itertuples(index=False)]
-    Co = pd.concat([C[m1], C2[m2]], ignore_index=True)
-    ka = K[[pick[tuple(r)] == 0 for r in K[key].itertuples(index=False)]].assign(model=tags[0])
-    kb = K2[[pick[tuple(r)] == 1 for r in K2[key].itertuples(index=False)]].assign(model=tags[1])
+    # boolean masks as arrays (12-21: a page with no checks gave EMPTY lists, and frame[[]] selects no COLUMNS - 367 pages of
+    # the f11 re-read ended 'ERROR ... no attribute panel')
+    def _m(D, want):
+        if not len(D):
+            return np.zeros(0, bool)
+        return np.array([pick.get(tuple(r), 0) == want for r in D[key].itertuples(index=False)], bool)
+    Co = pd.concat([C.loc[_m(C, 0)], C2.loc[_m(C2, 1)]], ignore_index=True)
+    ka = K.loc[_m(K, 0)].assign(model=tags[0])
+    kb = K2.loc[_m(K2, 1)].assign(model=tags[1])
     Ko = pd.concat([ka, kb], ignore_index=True)
     Ko["other"] = [(b if m == tags[0] else a).get((p, s, c)) for p, s, c, m in zip(Ko.panel, Ko.section, Ko.col, Ko.model)]
     return Co, Ko

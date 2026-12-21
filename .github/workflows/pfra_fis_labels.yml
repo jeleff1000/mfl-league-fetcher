@@ -20,12 +20,12 @@ on:
         description: Release tag holding models.tar (crnn_team_r1.pt, the digit reader) + models.json
         required: true
         type: string
-        default: pfra-fis-models-r2r3-202612202245
+        default: pfra-fis-models-r2r3f9-202612210735
       model_file:
         description: Digit model file inside the models tar (crnn_team_r1.pt; f4 - crnn_team_r2.pt)
         required: false
         type: string
-        default: crnn_team_r2.pt
+        default: crnn_team_f9.pt
       model2_file:
         description: f11 - the SECOND digit model inside the models tar (every cell read by both; each additive column keeps the reading its arithmetic prefers). Empty = one reader
         required: false

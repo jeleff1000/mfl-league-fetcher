@@ -57,9 +57,82 @@ def _kind(text):
 
 
 def is_scoresheet(words) -> bool:
-    """the score sheet's own words: BALL CARRYING and a KICKER / PASSER / RECEIVER header (none is on the FIS form)"""
+    """the score sheet's own words: BALL CARRYING and a KICKER / PASSER / RECEIVER header (the 1940s-50s printing), or
+    its title SCORE SHEET with section titles (the 1960s-80s printing) - none is on the FIS form"""
     up = " ".join(_norm(t) for t in words.text)
-    return "CARRYING" in up and any(k in up for k in ("KICKER", "PASSER", "RECEIVER"))
+    if "CARRYING" in up and any(k in up for k in ("KICKER", "PASSER", "RECEIVER")):
+        return True
+    return ("SCORESHEET" in up.replace(" ", "")) and "RUSHING" in up and "PUNTING" in up
+
+
+def later_printing(words) -> bool:
+    """the 1960s-80s printing: a centred RUSHING title (the 1940s-50s sheet heads that section BALL CARRYING, off centre;
+    the later sheet still says 'ball carrying' in its footnote)"""
+    return any(t[0] == "RUSHING" for t in FL.titles(words))
+
+
+# the later printing's value columns, coded by their own printed headings (12-21: 1963 DAL vs 1983 - the orders change
+# between printings); a heading unread -> the printing's order for that many columns (the landing's heading check and its
+# proven-column rule then judge the section)
+LATER_ORDER = {"RUSHING": {4: ["ATT", "YDS", "LG", "TD"], 5: ["ATT", "YDS", "AVG", "LG", "TD"]},
+               "PASSING": {7: ["ATT", "COMP", "YDS", "TKD", "TD", "LG", "INT"]},
+               "PASS RECEIVING": {4: ["NO", "YDS", "LG", "TD"]},
+               "INTERCEPTIONS": {4: ["NO", "YDS", "LG", "TD"], 3: ["NO", "YDS", "TD"]},
+               "PUNTING": {4: ["NO", "YDS", "BLK", "LG"], 5: ["NO", "YDS", "TB", "IN20", "LG"]},
+               "PUNT RETURNS": {5: ["NO", "FC", "YDS", "LG", "TD"], 4: ["NO", "YDS", "LG", "TD"]},
+               "KICKOFF RETURNS": {4: ["NO", "YDS", "LG", "TD"]}}
+
+
+def code_of(head: str):
+    """one value column's code from its printed heading words, or None (unread / unknown)"""
+    t = " " + re.sub(r"[^A-Z0-9 ]", " ", str(head).upper()) + " "
+    t = re.sub(r"\s+", " ", t)
+    if not t.strip():
+        return None
+    if "LOST" in t or "TKD" in t:
+        return "TKD"
+    if "COMP" in t:
+        return "COMP"
+    if "ATT" in t:
+        return "ATT"
+    if "FAIR" in t or " FC " in t:
+        return "FC"
+    if " TB " in t:
+        return "TB"
+    if " IN " in t or "20" in t:
+        return "IN20"
+    if "BLK" in t:
+        return "BLK"
+    if "AVG" in t or "AVE" in t:
+        return "AVG"
+    if "LONG" in t or re.search(r" L ?[GRP] ", t) or " LG " in t:
+        return "LG"
+    if "INT" in t or "HAD" in t:
+        return "INT"
+    if " TD" in t:
+        return "TD"
+    if "YARD" in t or "YDS" in t or "GAIN" in t or " YD" in t:
+        return "YDS"
+    if " NO " in t or "REC" in t:
+        return "NO"
+    return None
+
+
+def later_codes(section, heads):
+    """the value columns' codes: by their headings where each reads a distinct code (one unread filled by elimination
+    from the printing's order), else the printing's order for that many columns, else None"""
+    n = len(heads)
+    order = LATER_ORDER.get(section, {}).get(n)
+    got = [code_of(h) for h in heads]
+    known = [g for g in got if g]
+    if len(known) == n and len(set(known)) == n:        # every heading read and distinct: the page's own columns
+        return got
+    if len(known) == len(set(known)) and len(known) >= n - 1 and order and set(known) <= set(order):
+        if len(known) == n:
+            return got
+        rest = [c for c in order if c not in known]
+        return [g if g else rest[0] for g in got] if len(rest) == 1 else order
+    return order
 
 
 def header_rows(words, H):
@@ -184,68 +257,270 @@ def read(img, words, net, why=None):
     why = why if why is not None else []
     img, words = normalize(img, words)
     H, W = img.shape
+    later = "SSL" in FL.PILOT and later_printing(words)    # the later printing: a PILOT until measured (12-21)
+    groups, st = _groups_later(img, words, why) if later else _groups_early(img, words, why)
+    if not groups:
+        return st or "SCORESHEET NO_SECTIONS", None, None, []
+    return compose_and_read(groups, net, aspect=later)
+
+
+def _ink_lines(img, xs, y0, y1):
+    """the written lines between y0 and y1: the handwriting's own rows (rules removed), as (top, bottom) runs of the ink
+    profile over the value columns xs = [(a, b)] - the later printing's hand writes ACROSS the 41-px rules (1963 DAL)"""
+    sub = img[y0:y1]
+    bw = (sub < 150).astype(np.uint8)
+    hl = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1)))
+    vl = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45)))
+    ink = bw & (1 - hl) & (1 - vl)
+    prof = np.zeros(len(sub))
+    for a, b in xs:
+        m = max(3, (b - a) // 12)
+        prof += ink[:, a + m:b - m].sum(axis=1)
+    on = prof >= 3
+    runs, s = [], None
+    for i, v in enumerate(on):
+        if v and s is None:
+            s = i
+        elif not v and s is not None:
+            runs.append([s, i]); s = None
+    if s is not None:
+        runs.append([s, len(on)])
+    merged = []
+    for r in runs:                                  # a digit's parts (a '7' bar, a '5' flag) are one line
+        if merged and r[0] - merged[-1][1] < 8:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r)
+    return [(y0 + a, y0 + b) for a, b in merged if b - a >= 12]
+
+
+def _ink_cut(img, words, name, vals, bands, hb, H, W):
+    """rows cut around the written lines, not between the rules: each line's band = its ink extent padded to the rule
+    spacing; the TOTAL line = the written line nearest the band holding the printed word TOTAL -> (rows, total) or None"""
+    sp = float(np.median([b - a for a, b in bands[hb + 1:]])) if len(bands) > hb + 1 else 40.0
+    y0, y1 = bands[hb][1] + 2, bands[-1][1] + int(0.4 * sp)
+    lines = _ink_lines(img, vals, y0, min(y1, img.shape[0]))
+    if not lines:
+        return None
+    tb = next((bd for bd in bands[hb + 1:] if any("TOTAL" in _norm(r.text) for r in words.itertuples()
+              if bd[0] - 4 <= (r.y0 + r.y1) / 2 * H <= bd[1] + 4 and name[0] <= (r.x0 + r.x1) / 2 * W <= name[1])), None)
+    # the rules the hand wrote across are whitened (a printed line through a digit reads as a strike / another digit)
+    ya, yb, xa, xb = max(0, y0 - int(sp)), min(img.shape[0], y1 + int(sp)), name[0], vals[-1][1]
+    reg = img[ya:yb, xa:xb]
+    bw = (reg < 150).astype(np.uint8)
+    rl = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1))) | \
+        cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45)))
+    band = cv2.dilate(rl, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))   # the rule with its grey edges
+    # a stroke crossing the rule (ink just above / below it) keeps the rule's pixels under it: underline removal
+    near = cv2.dilate(bw & (1 - band), cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9)))
+    clean = img.copy()
+    clean[ya:yb, xa:xb][(band & (1 - near)).astype(bool)] = 255
+    crops, tot = [], None
+    for j, (a, b) in enumerate(lines):
+        c = (a + b) / 2
+        half = max((b - a) / 2 + 12, 0.55 * sp)                 # a 9's tail / a 4's foot below the ink line's core
+        lo = lines[j - 1][1] + 2 if j else 0                    # never into the neighbouring written line
+        hi = lines[j + 1][0] - 2 if j + 1 < len(lines) else img.shape[0]
+        top, bot = int(max(0, lo, c - half)), int(min(img.shape[0], hi, c + half))
+        crop = [clean[top:bot, name[0]:name[1]]] + [clean[top:bot, x0:x1] for x0, x1 in vals]
+        if tb is not None and tb[0] - 0.5 * sp <= c <= tb[1] + 0.5 * sp:
+            tot = crop
+            break
+        crops.append(crop)
+    return crops, tot
+
+
+def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False):
+    """one sub-table's body row crops (+ its TOTALS crop) and the heading words over its value columns"""
+    bands = _bands(img, name[0], vals[-1][1], y - 0.03 * H, y_end)
+    if not bands:
+        return None
+    # the header band: below a title line, the first band under it; else the band holding the header word
+    if title:
+        hb = next((j for j, bd in enumerate(bands) if bd[0] >= y - 6), None)
+    else:
+        hb = next((j for j, bd in enumerate(bands) if bd[0] - 6 <= y <= bd[1] + 6), None)
+    if hb is None:                                 # the anchor between bands: the nearest band below it
+        hb = next((j for j, bd in enumerate(bands) if bd[0] >= y - 0.012 * H), None)
+    if hb is None:
+        return None
+    heads = [" ".join(str(r.text) for r in words.itertuples()
+                      if bands[hb][0] - 4 <= (r.y0 + r.y1) / 2 * H <= bands[hb][1] + 4 and a <= (r.x0 + r.x1) / 2 * W <= b)
+             for a, b in vals]
+    rows, tot = [], None
+    if ink and hb + 1 < len(bands):
+        got = _ink_cut(img, words, name, vals, bands, hb, H, W)
+        if got is not None:
+            return got[0], got[1], heads
+    for bd in bands[hb + 1:]:
+        is_tot = any("TOTAL" in _norm(r.text) for r in words.itertuples()
+                     if bd[0] - 4 <= (r.y0 + r.y1) / 2 * H <= bd[1] + 4 and name[0] <= (r.x0 + r.x1) / 2 * W <= name[1])
+        crop = [img[bd[0]:bd[1], name[0]:name[1]]] + [img[bd[0]:bd[1], a:b] for a, b in vals]
+        if is_tot:
+            tot = crop
+            break
+        rows.append(crop)
+    return rows, tot, heads
+
+
+def _groups_early(img, words, why):
+    """the 1940s-50s printing: sections by header words (PLAYERS / PASSER / ...), fixed column orders (CODES)"""
+    H, W = img.shape
     hdr = header_rows(words, H)
     if not any(h[0] for h in hdr):
-        return "SCORESHEET NO_HEADERS", None, None, []
-    groups = []                                   # (panel, section, [row crops], totals crop | None, heads)
+        return [], "SCORESHEET NO_HEADERS"
+    groups = []                                   # (panel, section, [row crops], totals crop | None, heads, codes)
     for k, (s, y, title) in enumerate(hdr):
         if s is None:
             continue
         y_end = hdr[k + 1][1] - 0.006 * H if k + 1 < len(hdr) else min(H - 1, y + 0.18 * H)
         subs = _subtables(img, y + 0.01 * H, y_end, len(CODES[s]))
         if not subs:
-            why.append((s, "no sub-table")); continue
+            why.append((s, "no sub-table"))
+            continue
         per = {"V": [], "H": []}
         for name, vals in subs:
             per["V" if (name[0] + vals[-1][1]) / 2 < W / 2 else "H"].append((name, vals))
         for panel, tabs in per.items():
             rows, tot, heads = [], None, None
             for name, vals in tabs:
-                bands = _bands(img, name[0], vals[-1][1], y - 0.03 * H, y_end)
-                if not bands:
+                got = _cut_rows(img, words, name, vals, y, y_end, title, H, W)
+                if got is None:
+                    why.append((s, panel, "no header band"))
                     continue
-                # the header band: below a title line, the first band under it; else the band holding the header word
-                if title:
-                    hb = next((j for j, bd in enumerate(bands) if bd[0] >= y - 6), None)
-                else:
-                    hb = next((j for j, bd in enumerate(bands) if bd[0] - 6 <= y <= bd[1] + 6), None)
-                if hb is None:                     # the anchor between bands: the nearest band below it
-                    hb = next((j for j, bd in enumerate(bands) if bd[0] >= y - 0.012 * H), None)
-                if hb is None:
-                    why.append((s, panel, "no header band")); continue
-                if heads is None:
-                    heads = [" ".join(str(r.text) for r in words.itertuples()
-                                      if bands[hb][0] - 4 <= (r.y0 + r.y1) / 2 * H <= bands[hb][1] + 4
-                                      and a <= (r.x0 + r.x1) / 2 * W <= b) for a, b in vals]
-                for bd in bands[hb + 1:]:
-                    is_tot = any("TOTAL" in _norm(r.text) for r in words.itertuples()
-                                 if bd[0] - 4 <= (r.y0 + r.y1) / 2 * H <= bd[1] + 4 and name[0] <= (r.x0 + r.x1) / 2 * W <= name[1])
-                    crop = [img[bd[0]:bd[1], name[0]:name[1]]] + [img[bd[0]:bd[1], a:b] for a, b in vals]
-                    if is_tot:
-                        tot = crop; break
-                    rows.append(crop)
+                rows += got[0]
+                tot = got[1] if got[1] is not None else tot
+                heads = heads or got[2]
             if rows:
-                groups.append((panel, s, rows, tot, heads or [""] * len(CODES[s])))
-    if not groups:
-        return "SCORESHEET NO_SECTIONS", None, None, []
-    # the composed image: each group's rows stacked, every column resized to one width
-    ncol = max(len(CODES[g[1]]) for g in groups)
+                groups.append((panel, s, rows, tot, heads or [""] * len(CODES[s]), CODES[s]))
+    return groups, None
+
+
+def _subtables_free(img, y0, y1):
+    """the later printing's sub-tables: a WIDE interval (the name column) and the narrow intervals after it up to the next
+    wide one -> [(name, [values])] (any number of values; the codes come from the headings)"""
+    H, W = img.shape
+    vx = sorted(set([0] + FL.rules(img, "v", 0, W, int(y0), int(y1), 0.35) + [W - 1]))
+    iv = [(a, b) for a, b in zip(vx, vx[1:]) if b - a > 12]
+    if not iv:
+        return []
+    med = float(np.median([b - a for a, b in iv]))
+    out, cur = [], None
+    for a, b in iv:
+        if b - a >= 1.8 * med:
+            if cur and cur[1]:
+                out.append(cur)
+            cur = ((a, b), [])
+        elif cur is not None and b - a >= 0.3 * med:     # 1963: the TD column is ~0.4x the others
+            cur[1].append((a, b))
+    if cur and cur[1]:
+        out.append(cur)
+    return out
+
+
+def _titles(words):
+    """fis_labels.titles + two adjacent words on one line read as one title ('PASS' 'RECEIVING' OCR'd apart, 1963 DAL:
+    without it passing ran into the receiving tables' rules). Local: production's titles() is unchanged"""
+    tx, x0, y0, x1, y1 = (words[c].to_numpy() for c in ("text", "x0", "y0", "x1", "y1"))
+    pairs = []
+    for i in range(len(words)):                     # each word's nearest right-hand neighbour on its line
+        gap = x0 - x1[i]
+        ok = (np.abs(y0 - y0[i]) < 0.004) & (gap >= 0) & (gap < 0.03)
+        if ok.any():
+            j = int(np.flatnonzero(ok)[np.argmin(gap[ok])])
+            pairs.append(dict(text=f"{tx[i]} {tx[j]}", x0=x0[i], y0=min(y0[i], y0[j]), x1=x1[j], y1=max(y1[i], y1[j])))
+    allw = pd.concat([words[["text", "x0", "y0", "x1", "y1"]], pd.DataFrame(pairs)], ignore_index=True) if pairs else words
+    return FL.titles(allw)
+
+
+def _side(words, name, y, H, W):
+    """the later printing heads each name column HOME or VISITORS (1963: HOME on the left) -> 'H' / 'V' / None"""
+    for r in words.itertuples():
+        if name[0] <= (r.x0 + r.x1) / 2 * W <= name[1] and y - 0.01 * H <= (r.y0 + r.y1) / 2 * H <= y + 0.035 * H:
+            t = _norm(r.text)
+            if t.startswith("HOME"):
+                return "H"
+            if t.startswith("VISIT"):
+                return "V"
+    return None
+
+
+def _groups_later(img, words, why):
+    """the 1960s-80s printing: sections by their centred TITLES, value columns coded by their own headings"""
+    H, W = img.shape
+    T = [t for t in _titles(words) if t[0] in LATER_ORDER or t[0] == "FUMBLES"]
+    r0 = min((t[1] for t in T if t[0] == "RUSHING"), default=None)   # the team-statistics block above prints the same
+    T = [t for t in T if r0 is not None and t[1] >= r0]               # words ('Punts Returned By'): from RUSHING down
+    bounds = sorted([t[1] * H for t in T] + [float(r.y0 * H) for r in words.itertuples()
+                                              if _norm(r.text) in ("SCORING", "FIELDGOALS") and 0.3 <= (r.x0 + r.x1) / 2 <= 0.7])
+    groups, seen = [], set()
+    for s, ty0, ty1 in T:
+        if s not in LATER_ORDER or s in seen:
+            continue
+        seen.add(s)
+        y = ty1 * H
+        nxt = [b for b in bounds if b > y + 0.01 * H]
+        y_end = (min(nxt) - 0.001 * H) if nxt else min(H - 1, y + 0.15 * H)   # 1963: TOTAL sits just above the next title
+        subs = _subtables_free(img, y + 0.004 * H, y_end)
+        if not subs:
+            why.append((s, "no sub-table"))
+            continue
+        per = {"V": [], "H": []}
+        for name, vals in subs:
+            per[_side(words, name, y, H, W) or ("V" if (name[0] + vals[-1][1]) / 2 < W / 2 else "H")].append((name, vals))
+        for panel, tabs in per.items():
+            rows, tot, heads, codes = [], None, None, None
+            for name, vals in tabs:
+                got = _cut_rows(img, words, name, vals, y, y_end, True, H, W, ink=True)
+                if got is None:
+                    continue
+                cds = later_codes(s, got[2])
+                if cds is None or (codes is not None and cds != codes):
+                    why.append((s, panel, f"codes {cds} vs {codes}"))
+                    continue
+                codes = codes or cds
+                rows += got[0]
+                tot = got[1] if got[1] is not None else tot
+                heads = heads or got[2]
+            if rows and codes:
+                groups.append((panel, s, rows, tot, heads, codes))
+    return groups, (None if T else "SCORESHEET NO_TITLES")
+
+
+def _fit(c, w, h, aspect):
+    """a value cell into the composed column: stretched (the 1940s path, as validated) or, aspect=True, scaled to the row
+    height and centred on white (the later printing's narrow TD column: a stretched '0' read as 5, a '/' 1 as 0)"""
+    if not aspect or c.shape[0] == 0 or c.shape[1] == 0:
+        return cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA)
+    nw = int(round(c.shape[1] * h / c.shape[0]))
+    if nw >= w:
+        return cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA)
+    r = cv2.resize(c, (max(1, nw), h), interpolation=cv2.INTER_AREA)
+    left = (w - r.shape[1]) // 2
+    return np.pad(r, ((0, 0), (left, w - r.shape[1] - left)), constant_values=255)
+
+
+def compose_and_read(groups, net, aspect=False):
+    """each group's rows stacked in one composed image, every column resized to one width; read as FIS sections"""
+    ncol = max(len(g[5]) for g in groups)
     Wd = NW + ncol * VW
     strips, G, y = [], [], 0
-    for panel, s, rows, tot, heads in groups:
+    for panel, s, rows, tot, heads, codes in groups:
         y0 = y
         body = []
         for crop in rows + ([tot] if tot is not None else []):
             parts = [cv2.resize(crop[0], (NW, RH), interpolation=cv2.INTER_AREA)] + \
-                    [cv2.resize(c, (VW, RH), interpolation=cv2.INTER_AREA) for c in crop[1:]]
+                    [_fit(c, VW, RH, aspect) for c in crop[1:len(codes) + 1]]
             line = np.hstack(parts)
             line = np.pad(line, ((0, 0), (0, Wd - line.shape[1])), constant_values=255)
-            strips.append(line); body.append((y, y + RH)); y += RH
-        n = len(CODES[s])
+            strips.append(line)
+            body.append((y, y + RH))
+            y += RH
+        n = len(codes)
         G.append(dict(panel=panel, section=s, header=(y0, y0), rows=body[:len(rows)],
                       totals=body[len(rows)] if tot is not None else None,
                       cols=[(NW + i * VW, NW + (i + 1) * VW) for i in range(n)], name_col=(0, NW),
-                      heads=heads, codes=CODES[s], layout="scoresheet"))
+                      heads=heads, codes=codes, layout="scoresheet"))
     D = np.vstack(strips)
     C = FL.read_cells(D, G, net)
     return "OK", C, D, G

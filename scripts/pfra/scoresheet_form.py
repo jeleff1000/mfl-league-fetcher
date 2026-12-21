@@ -131,8 +131,41 @@ def form_box(img):
     return int(np.searchsorted(cdf, 0.01)), int(np.searchsorted(cdf, 0.99))
 
 
+def skew(img, span=2.0, step=0.1):
+    """the page's small tilt (degrees): the angle whose row profile of ink is sharpest (12-21: a 1950 sheet sloped
+    across the page - rows cut on level lines sliced the handwriting)"""
+    small = cv2.resize(img, (img.shape[1] // 4, img.shape[0] // 4), interpolation=cv2.INTER_AREA)
+    bw = (small < 170).astype(np.float32)
+    h, w = bw.shape
+    best = (0.0, -1.0)
+    for a in np.arange(-span, span + 1e-9, step):
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), a, 1.0)
+        r = cv2.warpAffine(bw, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+        v = float(np.var(r.sum(axis=1)))
+        if v > best[1]:
+            best = (float(a), v)
+    return best[0]
+
+
+def deskew(img, words):
+    """the page rotated level; words' boxes moved with it"""
+    a = skew(img)
+    if abs(a) < 0.15:
+        return img, words
+    H, W = img.shape
+    M = cv2.getRotationMatrix2D((W / 2, H / 2), a, 1.0)
+    out = cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_LINEAR, borderValue=255)
+    w = words.copy()
+    for xc, yc in (("x0", "y0"), ("x1", "y1")):
+        x, y = w[xc] * W, w[yc] * H
+        w[xc] = (M[0, 0] * x + M[0, 1] * y + M[0, 2]) / W
+        w[yc] = (M[1, 0] * x + M[1, 1] * y + M[1, 2]) / H
+    return out, w
+
+
 def normalize(img, words):
-    """the form cropped to its printed rules and scaled to fis_labels.W0 wide; words moved with it"""
+    """the form levelled, cropped to its printed rules and scaled to fis_labels.W0 wide; words moved with it"""
+    img, words = deskew(img, words)
     fb = form_box(img)
     H, W = img.shape
     if fb is None or fb[1] - fb[0] > 0.9 * W:

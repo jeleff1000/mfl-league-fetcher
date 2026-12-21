@@ -990,16 +990,63 @@ def lg_proofs(C, K):
     return pd.DataFrame(out, columns=["key", "panel", "section", "row", "rule"])
 
 
-def training_crops(img, G, C, K, key, n_easy=30):
+def _cell_crop(DR, cimg, s, r):
+    """one cell cut exactly as read_cells cuts it (middle padding) from the CLEANED page; None when the cell holds no ink"""
+    rows = list(s["rows"]) + ([s["totals"]] if s["totals"] else [])
+    if int(r.row) >= len(rows):
+        return None
+    x0, x1 = s["cols"][codes_of(s).index(r.col)]
+    y0, y1 = rows[int(r.row)]
+    cc = DR.strip_rules(cimg[y0 + 4:y1 - 3, x0 + 4:x1 - 3])
+    if not cc.size or not DR.has_ink(cc):
+        return None
+    t = DR.trim(DR.stretch(cc), vpad=0.30, hpad=0.20)
+    return None if t is None else DR.norm_img(t)
+
+
+def _dr():
+    try:
+        import def_read as DR
+    except ImportError:
+        import def_worker as DR
+    return DR
+
+
+def hard_crops(img, G, C, K, key, cimg=None):
+    """F9 (12-21): crops of EVERY inked cell of an additive column the page's arithmetic did not prove (TOTALS_FAIL /
+    SOLVED / UNREAD_CELL), player rows and the TOTALS cell, with the cell's place and the reading - the cells the digit
+    reader gets wrong. Labelled later from identified rows' supertable values, kept only where those labels add up to
+    the printed total (F9; the supertable is a TRAINING label, never the recorded value).
+    -> [(48x160 uint8, key, panel, section, row, col, total, literal, solved)]"""
+    if C is None or not len(C) or K is None or not len(K):
+        return []
+    bad = {(r.panel, r.section, r.col) for r in K[K.check.isin(["TOTALS_FAIL", "SOLVED", "UNREAD_CELL"])].itertuples()}
+    if not bad:
+        return []
+    DR = _dr()
+    geo = {(s["panel"], s["section"]): s for s in G}
+    cimg = DR.clean(img) if cimg is None else cimg
+    out = []
+    for r in C.itertuples():
+        if (r.panel, r.section, r.col) not in bad or (r.panel, r.section) not in geo:
+            continue
+        t = _cell_crop(DR, cimg, geo[(r.panel, r.section)], r)
+        if t is None:
+            continue
+        lit = r.literal if isinstance(r.literal, str) else ""
+        sol = getattr(r, "solved", None)
+        out.append((t, key, r.panel, r.section, int(r.row), r.col, bool(as_bool(pd.Series([r.total]))[0]), lit,
+                    "" if sol is None or (isinstance(sol, float) and np.isnan(sol)) else str(sol)))
+    return out
+
+
+def training_crops(img, G, C, K, key, n_easy=30, cimg=None):
     """the digit reader's next training cells (12-19, cut on the fleet): crops of cells the page's own arithmetic
     confirms - PROVEN / SOLVED columns of heading-OK sections and proven longs - cut exactly as read_cells cuts them
     (middle padding), labelled with the confirmed value. HARD = the reading differed (or was unagreed): kept whole;
     easy ones sampled (n_easy a page). -> [(48x160 uint8, value, hard, key)]"""
     import random
-    try:
-        import def_read as DR
-    except ImportError:
-        import def_worker as DR
+    DR = _dr()
     if C is None or not len(C) or K is None or not len(K):
         return []
     heads = {(s["panel"], s["section"]): heading_check(s["section"], s["heads"], codes_of(s)) for s in G}
@@ -1009,7 +1056,7 @@ def training_crops(img, G, C, K, key, n_easy=30):
     lgk = {(r.panel, r.section, int(r.row)) for r in lg.itertuples()
            if not heads.get((r.panel, r.section), "").startswith("WRONG")}
     geo = {(s["panel"], s["section"]): s for s in G}
-    cimg = DR.clean(img)
+    cimg = DR.clean(img) if cimg is None else cimg
     hard, easy = [], []
     for r in C.itertuples():
         v = _val(r)
@@ -1021,19 +1068,11 @@ def training_crops(img, G, C, K, key, n_easy=30):
         s = geo.get((r.panel, r.section))
         if s is None:
             continue
-        rows = list(s["rows"]) + ([s["totals"]] if s["totals"] else [])
-        if int(r.row) >= len(rows):
-            continue
-        x0, x1 = s["cols"][codes_of(s).index(r.col)]
-        y0, y1 = rows[int(r.row)]
-        cc = DR.strip_rules(cimg[y0 + 4:y1 - 3, x0 + 4:x1 - 3])
-        if not cc.size or not DR.has_ink(cc):
-            continue
-        t = DR.trim(DR.stretch(cc), vpad=0.30, hpad=0.20)
+        t = _cell_crop(DR, cimg, s, r)
         if t is None:
             continue
         lit = r.literal if isinstance(r.literal, str) and r.literal else None
-        item = (DR.norm_img(t), str(v), lit is None or lit != str(v), key)
+        item = (t, str(v), lit is None or lit != str(v), key)
         (hard if item[2] else easy).append(item)
     random.Random(key).shuffle(easy)
     return hard + easy[:n_easy]

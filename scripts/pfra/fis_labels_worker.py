@@ -171,7 +171,7 @@ def main():
         for p in sorted(Path(a.names).glob("*.pt")):
             n = GW.NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
     status, cells, checks, nsc, colrecs, rowrecs = {}, [], [], {t: [] for t in nets}, [], []
-    idents, crops, lgs = [], [], []
+    idents, crops, lgs, hards = [], [], [], []
     mem_all = json.load(open(a.members_json)) if a.members_json else {}
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))
@@ -202,7 +202,12 @@ def main():
                         idt = page_ident(key, m, ns)
                         if idt is not None:
                             idents.append(idt)
-                    crops += FL.training_crops(img, G, C, K, key)
+                    cimg = FL._dr().clean(img)
+                    crops += FL.training_crops(img, G, C, K, key, cimg=cimg)
+                    try:                   # F9 (12-21): the cells the arithmetic did not prove - never changes a read
+                        hards += FL.hard_crops(img, G, C, K, key, cimg=cimg)
+                    except Exception as e:  # noqa: BLE001
+                        print("hard crops skipped", key, repr(e)[:80], flush=True)
                     lgs.append(FL.lg_proofs(C.assign(key=key), K.assign(key=key)))
             except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
                 st = f"ERROR {e!r}"[:200]
@@ -237,6 +242,13 @@ def main():
                         imgs=np.stack([c[0] for c in crops]) if crops else np.zeros((0, 48, 160), np.uint8),
                         labels=np.array([c[1] for c in crops], dtype="U8"), hard=np.array([c[2] for c in crops], bool),
                         keys=np.array([c[3] for c in crops], dtype="U24"))
+    # F9 (12-21): crops of every inked cell of an additive column the arithmetic did not prove, with its place
+    np.savez_compressed(out / "fis_hard.npz",
+                        imgs=np.stack([h[0] for h in hards]) if hards else np.zeros((0, 48, 160), np.uint8),
+                        keys=np.array([h[1] for h in hards], dtype="U24"), panel=np.array([h[2] for h in hards], dtype="U2"),
+                        section=np.array([h[3] for h in hards], dtype="U16"), row=np.array([h[4] for h in hards], dtype=np.int16),
+                        col=np.array([h[5] for h in hards], dtype="U8"), total=np.array([h[6] for h in hards], bool),
+                        literal=np.array([h[7] for h in hards], dtype="U8"), solved=np.array([h[8] for h in hards], dtype="U8"))
     for tag, recs in nsc.items():
         pd.DataFrame(recs, columns=["key", "occ16", "page", "side", "sec", "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id",
                                     "player", "ll", "form"]).to_parquet(out / f"fis_names_{tag}.parquet", index=False)

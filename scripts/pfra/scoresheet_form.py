@@ -56,15 +56,26 @@ def _kind(text):
     return None
 
 
-def is_scoresheet(words) -> bool:
-    """the score sheet's own words: BALL CARRYING and a KICKER / PASSER / RECEIVER header (the 1940s-50s printing), or
-    its title SCORE SHEET with section titles (the 1960s-80s printing) - none is on the FIS form"""
+def route(words):
+    """which score-sheet reader a page takes -> 'early' / 'later' / None (not a score sheet). EARLY: the 1940s-50s sheet's
+    own words (BALL CARRYING + a KICKER / PASSER / RECEIVER header) without a centred RUSHING title. LATER (f15, 12-21): a
+    score sheet (those words, or its title SCORE SHEET with RUSHING and PUNTING) with a centred RUSHING title - the
+    1960s-80s printing, whose footnote also says 'ball carrying' and whose kicking box says 'KICKER' (43 of the 206
+    sheets the 1940s path read at f13: values 926 -> 4,862, verified-section values 110 -> 2,842; 37 pages more, 1 fewer). Pilots: 492 catalog score sheets the
+    FIS cover never held (433 read, 59,812 values, 35,844 in verified sections; 94.7% of proven-column values equal a
+    landed copy from another document) and the 73 the FIS cover's titled geometry read (values 4,035 -> 11,567,
+    verified-section values 2,046 -> 6,460, proven columns 392 -> 1,156; 58 pages more, 12 fewer)"""
     up = " ".join(_norm(t) for t in words.text)
-    if "CARRYING" in up and any(k in up for k in ("KICKER", "PASSER", "RECEIVER")):
-        return True
-    # the later printing only under its pilot (12-21: in production these pages go to the FIS geometry, which reads some
-    # of their sections; routed here without SSL the 1940s path finds none - T3 pilot, 2 yardstick pages lost)
-    return "SSL" in FL.PILOT and ("SCORESHEET" in up.replace(" ", "")) and "RUSHING" in up and "PUNTING" in up
+    early_words = "CARRYING" in up and any(k in up for k in ("KICKER", "PASSER", "RECEIVER"))
+    later_words = "SCORESHEET" in up.replace(" ", "") and "RUSHING" in up and "PUNTING" in up
+    if not (early_words or later_words):
+        return None
+    return "later" if later_printing(words) else "early"
+
+
+def is_scoresheet(words) -> bool:
+    """the score sheet's own words (route() says which printing) - none is on the FIS form"""
+    return route(words) is not None
 
 
 def later_printing(words) -> bool:
@@ -260,7 +271,7 @@ def read(img, words, net, why=None):
     why = why if why is not None else []
     img, words = normalize(img, words)
     H, W = img.shape
-    later = "SSL" in FL.PILOT and later_printing(words)    # the later printing: a PILOT until measured (12-21)
+    later = route(words) == "later"          # f15: the later printing (the 1940s sheet's own words keep the 1940s path)
     groups, st = _groups_later(img, words, why) if later else _groups_early(img, words, why)
     if not groups:
         return st or "SCORESHEET NO_SECTIONS", None, None, []

@@ -313,9 +313,16 @@ def drop_rules(w, gap=5):
     return out
 
 
+REDRAW = 0    # 1 (with --dropout): a clean 3 px rule drawn back at the box's own left / right edge (stage 2 pilot S2D5R)
+
+
 def number_cells(w, spec, cut=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
-    rule-free panel) - the read and the box's ink both come from what is cut"""
+    rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
+    digit reader learned that the leftmost vertical stroke at a box edge is the printed rule - on rule-free boxes it
+    dropped leading 1s ('144' -> '44', a lone '1' -> blank) with every digit intact; so the rule goes back exactly
+    where the reader expects it (the box edge), while rules sitting INSIDE a misplaced box stay painted out."""
+    redraw = REDRAW and cut is not None
     cut = w if cut is None else cut
     res = []
     for s, v in spec.items():
@@ -324,6 +331,10 @@ def number_cells(w, spec, cut=None):
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
                 crop = cut[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
+                if redraw:
+                    crop = crop.copy(); o = max(0, x0 - PADX)
+                    for xr in (x0 - o, x1 - o):
+                        crop[:, max(0, xr - 1):xr + 2] = 30
                 inner = cut[y0 + 10:y1 - 8, x0 + 8:x1 - 8]
                 res.append((s, k, c, norm_cell(crop), float((inner < 130).mean()) if inner.size else 0.0))
     return res
@@ -430,16 +441,17 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT = a.snap, a.snap_rows, a.dropout
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW = a.snap, a.snap_rows, a.dropout, a.redraw
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):

@@ -406,14 +406,14 @@ NAME_INK = 0.004
 
 
 def main() -> int:
+    global SNAP, SNAP_ROWS     # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--snap", type=int, default=20, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
+    ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    global SNAP, SNAP_ROWS
     SNAP, SNAP_ROWS = a.snap, a.snap_rows
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)

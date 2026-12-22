@@ -35,6 +35,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/pfra, also under python -I
+import crop_clean  # noqa: E402  (the box cleaning the --clean reader trained with)
+
 # ---------------------------------------------------------------- rendering + registration (reg.py, cell_grid.py)
 DPI, DS = 300, 4
 ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
@@ -320,6 +324,8 @@ def drop_rules(w, gap=5):
     return out
 
 
+CLEAN = 0     # 1 = printed rules out of every number box before it is read (crop_clean.py; stage 2+4 pilot - the
+              # reader must be one trained with fold_train.py --clean)
 SLANT = 0     # px of slant a painted-out rule may have (stage 2 pilot S2D5RS); 0 = true vertical / horizontal only
 REDRAW = 0    # 1 (with --dropout): a clean 3 px rule drawn back at the box's own left / right edge (stage 2 pilot S2D5R)
 
@@ -449,18 +455,19 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -499,6 +506,8 @@ def main() -> int:
                     if SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None):
+                        if CLEAN:              # the box as the --clean reader trained on it; its ink from the clean box
+                            img = crop_clean.clean(img); ink = crop_clean.inner_ink(img)
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
                                          ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,
                                          sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)

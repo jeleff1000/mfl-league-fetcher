@@ -87,12 +87,22 @@ def main() -> int:
     ap.add_argument("--partition", required=True, choices=["a", "b", "all"]); ap.add_argument("--fold", type=int, required=True)
     ap.add_argument("--epochs", type=int, default=5); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--clean", type=int, default=0, help="1 = printed rules out of every box first (crop_clean.py; the "
+                    "grid worker's --clean reads the same kind of box)")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     seed = {"a": 0, "b": 1, "all": 2}[a.partition] * 10 + a.fold
     rng = np.random.default_rng(seed); torch.manual_seed(seed)
     z = np.load(a.bundle)
     X, y, game, src = z["X"], z["y"], z["game"], z["src"]
+    if a.clean:                      # FORM STAGE 2 (12-22): train on rule-free boxes - in place, one box at a time
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))      # scripts/pfra, also under python -I
+        from crop_clean import clean
+        X = np.array(X)
+        for i in range(len(X)):
+            X[i] = clean(X[i])
+        print("clean: printed rules removed from", len(X), "boxes", flush=True)
     # partition 'all' = the MAIN reader: trains on every label, nothing held out (its test number is in-sample;
     # judge it by the a/b held-out models trained on the same bundle)
     held = np.zeros(len(game), bool) if a.partition == "all" else np.array([fold_of(a.partition, g) == a.fold for g in game])

@@ -18,12 +18,27 @@ on:
         required: false
         type: string
         default: "5"
+      clean:
+        description: "1 = train on boxes with the printed rules removed (scripts/pfra/crop_clean.py) - stage 2+4 pilot"
+        required: false
+        type: string
+        default: "0"
+      main_only:
+        description: "1 = train only the main reader (partition all) - a pilot; 0 = all 11 models"
+        required: false
+        type: string
+        default: "0"
+      name_prefix:
+        description: "artifact names pfra-fold-<prefix><partition><fold>: a pilot's models never land on the production fold dirs"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: pfra-fold-train-${{ inputs.bundle_tag }}
+  group: pfra-fold-train-${{ inputs.bundle_tag }}-${{ inputs.name_prefix }}
   cancel-in-progress: false
 
 env:
@@ -37,11 +52,8 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix:
-        partition: [a, b]
-        fold: [0, 1, 2, 3, 4]
-        include:
-          - partition: all     # the main reader: every label, nothing held out
-            fold: 0
+        # the 10 held-out models + the main reader (partition all: every label, nothing held out); main_only = 1 -> main only
+        include: ${{ fromJSON(inputs.main_only == '1' && '[{"partition":"all","fold":0}]' || '[{"partition":"a","fold":0},{"partition":"a","fold":1},{"partition":"a","fold":2},{"partition":"a","fold":3},{"partition":"a","fold":4},{"partition":"b","fold":0},{"partition":"b","fold":1},{"partition":"b","fold":2},{"partition":"b","fold":3},{"partition":"b","fold":4},{"partition":"all","fold":0}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,9 +82,9 @@ jobs:
         run: |
           python scripts/pfra/fold_train.py --bundle bundle/fold_bundle.npz --init bundle/crnn_ed0.pt \
             --partition ${{ matrix.partition }} --fold ${{ matrix.fold }} --epochs ${{ inputs.epochs }} \
-            --threads "$(nproc)" --out out
+            --threads "$(nproc)" --clean "${{ inputs.clean }}" --out out
       - uses: actions/upload-artifact@v4
         with:
-          name: pfra-fold-${{ matrix.partition }}${{ matrix.fold }}
+          name: pfra-fold-${{ inputs.name_prefix }}${{ matrix.partition }}${{ matrix.fold }}
           path: out/
           retention-days: 14

@@ -1,9 +1,7 @@
 name: Matchup Grain Pilot - CMC 2025
 
 on:
-  push:
-    paths:
-      - ".matchup_cmc_2025_pilot_dispatch_once"
+  workflow_dispatch:
 
 permissions:
   contents: read

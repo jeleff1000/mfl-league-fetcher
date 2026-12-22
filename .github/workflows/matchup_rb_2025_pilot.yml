@@ -1,9 +1,7 @@
 name: Matchup Grain Pilot - RB 2025
 
 on:
-  push:
-    paths:
-      - ".matchup_rb_2025_pilot_dispatch_once"
+  workflow_dispatch:
 
 permissions:
   contents: read

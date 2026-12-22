@@ -1,9 +1,6 @@
 name: MFL Historical Discovery Scheduler A
 
 on:
-  push:
-    paths:
-      - .github/mfl_historical_discovery_bootstrap_2006
   workflow_dispatch:
     inputs:
       bootstrap_end_year:

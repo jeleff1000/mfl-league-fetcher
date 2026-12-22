@@ -1,9 +1,6 @@
 name: MFL Historical Gap Fill Scheduler (1997-2006 ID bands)
 
 on:
-  push:
-    paths:
-      - .github/mfl_gap_fill_scheduler_bootstrap
   workflow_dispatch:
     inputs:
       completed_id_end:

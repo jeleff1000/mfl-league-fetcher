@@ -1,10 +1,6 @@
 name: Audit every research matchup artifact from one manifest
 
 on:
-  push:
-    paths:
-      - 'audit_manifests/exact-audit-trigger.txt'
-      - 'audit_manifests/exact-audit-retry.json'
   workflow_dispatch:
     inputs:
       since:

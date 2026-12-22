@@ -1,9 +1,7 @@
 name: Publish Validated Balanced Matchup Bundle
 
 on:
-  push:
-    paths:
-      - ".publish_balanced_full_dispatch_once"
+  workflow_dispatch:
 
 permissions:
   contents: read

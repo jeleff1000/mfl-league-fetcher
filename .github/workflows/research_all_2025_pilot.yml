@@ -1,9 +1,6 @@
 name: Research All Positions 2025 Rollup Pilot
 
 on:
-  push:
-    paths:
-      - ".all_2025_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

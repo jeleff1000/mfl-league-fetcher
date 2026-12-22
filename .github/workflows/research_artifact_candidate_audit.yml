@@ -1,9 +1,6 @@
 name: Audit research artifacts for canonical cache improvements
 
 on:
-  push:
-    paths:
-      - .github/research_artifact_candidate_audit.trigger
   workflow_dispatch:
     inputs:
       audit_run_id:

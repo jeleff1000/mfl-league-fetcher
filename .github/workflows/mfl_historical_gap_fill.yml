@@ -1,9 +1,6 @@
 name: MFL Historical Gap Fill (1997-2006)
 
 on:
-  push:
-    paths:
-      - .github/mfl_gap_fill_bootstrap_1997
   workflow_dispatch:
     inputs:
       id_start:

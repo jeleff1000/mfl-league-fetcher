@@ -1,9 +1,6 @@
 name: Recover retained MFL discovery artifacts
 
 on:
-  push:
-    paths:
-      - .github/mfl_artifact_recovery_bootstrap
   workflow_dispatch:
 
 permissions:

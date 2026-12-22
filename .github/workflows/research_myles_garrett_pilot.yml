@@ -1,9 +1,6 @@
 name: Research Myles Garrett IDP Pilot
 
 on:
-  push:
-    paths:
-      - ".myles_garrett_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

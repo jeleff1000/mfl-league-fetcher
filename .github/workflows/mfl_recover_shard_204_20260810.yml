@@ -1,9 +1,7 @@
 name: MFL Recovery Shard 204 (2005-06 7000-7999)
 
 on:
-  push:
-    paths:
-      - .github/mfl_recover_shard_204_20260810
+  workflow_dispatch:
 
 permissions:
   actions: write

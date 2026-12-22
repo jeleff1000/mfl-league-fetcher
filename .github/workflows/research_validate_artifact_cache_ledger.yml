@@ -2,38 +2,6 @@ name: Validate research artifact cache ledger
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - docs/research_matchup_artifact_cache_ledger.csv
-      - docs/research_matchup_artifact_cache_ledger.md
-      - scripts/research_cohorts/validate_artifact_cache_ledger.py
-      - scripts/research_cohorts/test_validate_artifact_cache_ledger.py
-      - scripts/research_cohorts/enrich_artifact_cache_ledger_bridge_evidence.py
-      - scripts/research_cohorts/test_enrich_artifact_cache_ledger_bridge_evidence.py
-      - scripts/research_cohorts/refresh_artifact_cache_ledger.py
-      - scripts/research_cohorts/test_refresh_artifact_cache_ledger.py
-      - scripts/research_cohorts/apply_loss_tie_readback_to_ledger.py
-      - scripts/research_cohorts/test_apply_loss_tie_readback_to_ledger.py
-      - scripts/research_cohorts/append_mfl_batch_artifact_admissions.py
-      - scripts/research_cohorts/test_append_mfl_batch_artifact_admissions.py
-      - scripts/research_cohorts/artifact_promotion_specmap.py
-      - scripts/research_cohorts/test_artifact_promotion_specmap.py
-      - scripts/research_cohorts/build_artifact_promotion_specmap.py
-      - scripts/research_cohorts/test_build_artifact_promotion_specmap.py
-      - scripts/research_cohorts/normalize_artifact_promotion_candidates.py
-      - scripts/research_cohorts/test_normalize_artifact_promotion_candidates.py
-      - scripts/research_cohorts/materialize_artifact_candidate_cells.py
-      - scripts/research_cohorts/test_materialize_artifact_candidate_cells.py
-      - scripts/research_cohorts/artifact_candidate_comparison_contract.py
-      - scripts/research_cohorts/test_artifact_candidate_comparison_contract.py
-      - scripts/research_cohorts/compare_artifact_candidate_cells.py
-      - scripts/research_cohorts/test_compare_artifact_candidate_cells.py
-      - scripts/research_cohorts/stage_candidate_comparison_ledger.py
-      - scripts/research_cohorts/test_stage_candidate_comparison_ledger.py
-      - .github/workflows/research_materialize_artifact_candidate_cells.yml
-      - scripts/research_cohorts/validate_mfl_batch_admission_manifest.py
-      - tests/research_cohorts/test_validate_mfl_batch_admission_manifest.py
-      - .github/workflows/research_validate_artifact_cache_ledger.yml
 
 jobs:
   validate:

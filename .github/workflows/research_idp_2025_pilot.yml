@@ -1,9 +1,6 @@
 name: Research IDP 2025 Rollup Pilot
 
 on:
-  push:
-    paths:
-      - ".idp_2025_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

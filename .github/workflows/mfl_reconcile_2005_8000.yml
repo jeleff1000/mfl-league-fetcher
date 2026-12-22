@@ -1,9 +1,6 @@
 name: MFL Historical Reconcile 2005-06 (8000-8999)
 
 on:
-  push:
-    paths:
-      - .github/mfl_reconcile_2005_8000
   workflow_run:
     workflows:
       - MFL Historical Resume 2005-06 (8000-8999)

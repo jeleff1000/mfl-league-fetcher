@@ -1,9 +1,6 @@
 name: Research All Years Matchup Rollup Pilot
 
 on:
-  push:
-    paths:
-      - ".all_years_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

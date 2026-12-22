@@ -1,9 +1,6 @@
 name: Research RB 2025 Rollup Pilot
 
 on:
-  push:
-    paths:
-      - ".rb_2025_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

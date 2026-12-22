@@ -1,9 +1,6 @@
 name: Research 2020-2025 Matchup Rollup Pilot
 
 on:
-  push:
-    paths:
-      - ".2020_2025_pilot_dispatch_once"
   workflow_dispatch:
 
 permissions:

@@ -1,10 +1,6 @@
 name: Research Matchup 15-Runner Balanced Rollup
 
 on:
-  push:
-    paths:
-      - ".balanced_15_pilot_dispatch_once"
-      - ".balanced_15_full_dispatch_once"
   workflow_dispatch:
     inputs:
       pilot:

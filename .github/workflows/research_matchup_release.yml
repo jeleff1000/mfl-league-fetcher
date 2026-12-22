@@ -2,9 +2,6 @@ name: Research Matchup Direct Cache Release to Fly
 # Release after canonical cache normalization; all lookup data is in GitHub cache.
 
 on:
-  push:
-    paths:
-      - ".release_dispatch_once"
   workflow_dispatch:
     inputs:
       cache_key:

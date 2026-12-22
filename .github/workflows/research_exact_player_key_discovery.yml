@@ -2,9 +2,6 @@ name: Audit canonical player and team join keys
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "audit_triggers/exact-key-discovery.txt"
 
 permissions:
   contents: read

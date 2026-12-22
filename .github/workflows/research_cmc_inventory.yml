@@ -1,9 +1,6 @@
 name: Research CMC Coverage Inventory
 
 on:
-  push:
-    paths:
-      - ".cmc_inventory_dispatch_once"
   workflow_dispatch:
 
 permissions:

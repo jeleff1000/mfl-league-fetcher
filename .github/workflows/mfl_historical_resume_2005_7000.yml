@@ -1,9 +1,7 @@
 name: MFL Historical Resume 2005-06 (7000-7999)
 
 on:
-  push:
-    paths:
-      - .github/mfl_resume_2005_7000
+  workflow_dispatch:
 
 permissions:
   actions: write

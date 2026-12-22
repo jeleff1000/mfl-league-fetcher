@@ -1,9 +1,6 @@
 name: Audit exact player artifacts against canonical cache
 
 on:
-  push:
-    paths:
-      - 'audit_manifests/exact-player-audit-trigger.txt'
   workflow_dispatch:
     inputs:
       audit_run_id:

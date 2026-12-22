@@ -53,6 +53,9 @@ outputs:
   credential_league_name:
     description: 'Display name retained on the encrypted Yahoo credential'
     value: ${{ steps.parse.outputs.credential_league_name }}
+  credential_league_id:
+    description: 'League id retained on the encrypted Yahoo credential (the owner league, not a clone)'
+    value: ${{ steps.parse.outputs.credential_league_id }}
   quick_import_year:
     description: 'Resolved year for Yahoo quick imports'
     value: ${{ steps.parse.outputs.quick_import_year }}
@@ -224,6 +227,7 @@ runs:
         # repository_dispatch.
         use_stored = bool(league_data.get('use_stored_credentials'))
         stored_credential_league_name = ''
+        stored_credential_league_id = ''
         if use_stored:
             db_for_lookup = (
                 league_data.get('credential_database_name')
@@ -249,7 +253,8 @@ runs:
                 # depth: re-escape single quotes here too.
                 safe_db = db_for_lookup.replace("'", "''")
                 sql = (
-                    "SELECT encrypted_refresh_token FROM main.league_credentials "
+                    "SELECT league_id, league_name, encrypted_refresh_token "
+                    "FROM main.league_credentials "
                     f"WHERE database_name = '{safe_db}' LIMIT 1"
                 )
                 req = urllib.request.Request(
@@ -274,6 +279,9 @@ runs:
                     encrypted = rows[0].get('encrypted_refresh_token')
                     stored_credential_league_name = str(
                         rows[0].get('league_name') or ''
+                    ).strip()
+                    stored_credential_league_id = str(
+                        rows[0].get('league_id') or ''
                     ).strip()
                     if not encrypted:
                         validation_errors.append(
@@ -311,12 +319,6 @@ runs:
         if not league_name:
             league_name = f"League {league_id}" if league_id else "Unknown League"
             validation_warnings.append(f"No league_name provided, using: {league_name}")
-
-        credential_owner_league_name = (
-            str(league_data.get('credential_league_name') or '').strip()
-            or stored_credential_league_name
-            or league_name
-        )
 
         season_source = league_data.get('season', league_data.get('end_year'))
         if season_source in (None, ''):
@@ -418,6 +420,20 @@ runs:
             league_data.get('credential_database_name')
             or final_db_name
         ).strip()
+        # The owner's row keeps the owner's league id and name.  Writing the
+        # clone's league id there re-points the owner's credential (token
+        # lookups and db-name collision checks key on it) at the clone's league.
+        is_clone_import = credential_owner_db != final_db_name
+        credential_owner_league_name = (
+            str(league_data.get('credential_league_name') or '').strip()
+            or (stored_credential_league_name if is_clone_import else '')
+            or league_name
+        )
+        credential_owner_league_id = (
+            str(league_data.get('credential_league_id') or '').strip()
+            or (stored_credential_league_id if is_clone_import else '')
+            or league_id
+        )
 
         # ============================================================
         # GENERATE USER ID
@@ -440,6 +456,7 @@ runs:
             f.write(f"database_name={final_db_name}\n")
             f.write(f"credential_database_name={credential_owner_db}\n")
             f.write(f"credential_league_name={credential_owner_league_name}\n")
+            f.write(f"credential_league_id={credential_owner_league_id}\n")
             f.write(f"quick_import_year={season}\n")
             f.write(f"import_mode={import_mode}\n")
             f.write(f"validation_warnings={json.dumps(validation_warnings)}\n")

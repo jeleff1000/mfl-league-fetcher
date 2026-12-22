@@ -292,15 +292,39 @@ def snap_rows(w, v, r):
     return v2
 
 
-def number_cells(w, spec):
+DROPOUT = 0   # >0 = printed rules painted out of the panel before the number boxes are cut, bridging breaks of this
+              # many px (form stage 2 pilot, 12-22); 0 = off
+
+
+def drop_rules(w, gap=5):
+    """FORM STAGE 2 pilot (12-22): 'no printed ink left in blank cells'. On the S1R2V3 yardstick pilot 15.3% of the
+    blank-read boxes held ink, and a look at them showed it is almost all PRINTED RULES inside the box (a box off its
+    lines - FUMBLES worst - or a corner of the next row), plus a printed diagonal (PASSING col 3) and dot shading.
+    The panel's own long straight rules (horizontal runs >= 121 px, vertical >= 151 px - a section's rules span its
+    rows (>= 3 x ~58 px); 91 px let leading 1s stacked on neighbouring rows pass as a rule) are painted white, so a box that sits off its lines no longer carries a rule into the reader.
+    Diagonal and shading stay (the reader's alphabet has '/'). Rules are still FOUND on the original panel (snap).
+    gap = the breaks (px) bridged in a rule before its length is measured: a dotted / broken rule on a poor scan."""
+    b = binar(w)
+    k = lambda x, y: cv2.getStructuringElement(cv2.MORPH_RECT, (x, y))
+    h = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, k(max(9, gap), 1)), cv2.MORPH_OPEN, k(121, 1))
+    v = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, k(1, gap)), cv2.MORPH_OPEN, k(1, 151))
+    out = w.copy()
+    out[cv2.dilate(h | v, k(3, 3)) > 0] = 255
+    return out
+
+
+def number_cells(w, spec, cut=None):
+    """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
+    rule-free panel) - the read and the box's ink both come from what is cut"""
+    cut = w if cut is None else cut
     res = []
     for s, v in spec.items():
         L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
-                crop = w[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
-                inner = w[y0 + 10:y1 - 8, x0 + 8:x1 - 8]
+                crop = cut[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
+                inner = cut[y0 + 10:y1 - 8, x0 + 8:x1 - 8]
                 res.append((s, k, c, norm_cell(crop), float((inner < 130).mean()) if inner.size else 0.0))
     return res
 
@@ -406,15 +430,16 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS     # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
+    ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS = a.snap, a.snap_rows
+    SNAP, SNAP_ROWS, DROPOUT = a.snap, a.snap_rows, a.dropout
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -452,7 +477,7 @@ def main() -> int:
                     ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
                     if SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
-                    for s, k, c, img, ink in number_cells(w, spec):
+                    for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None):
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
                                          ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,
                                          sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)

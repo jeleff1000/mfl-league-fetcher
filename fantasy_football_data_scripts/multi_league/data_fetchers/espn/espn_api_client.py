@@ -873,24 +873,43 @@ class ESPNAPIClient:
             logger.warning(f"Failed to fetch settings for {year}: {e}")
             return {}
 
-    def get_raw_team_playoff_seed_map(self, year: int) -> dict[int, int]:
-        """Return ESPN's team playoffSeed values keyed by team id."""
-        try:
+    def _raw_team_rows(self, year: int) -> list[dict]:
+        """ESPN's mTeam team rows for a season, fetched once per client and year."""
+        cache = self.__dict__.setdefault("_raw_team_rows_cache", {})
+        if year not in cache:
             data = self.get_raw_league(year, "mTeam")
-        except Exception as e:
-            logger.warning(f"Failed to fetch team playoff seeds for {year}: {e}")
-            return {}
+            cache[year] = [team for team in (data.get("teams", []) or []) if isinstance(team, dict)]
+        return cache[year]
 
-        seeds: dict[int, int] = {}
-        for team in data.get("teams", []) or []:
+    def _raw_team_int_map(self, year: int, field: str, label: str) -> dict[int, int]:
+        try:
+            teams = self._raw_team_rows(year)
+        except Exception as e:
+            logger.warning(f"Failed to fetch team {label} for {year}: {e}")
+            return {}
+        values: dict[int, int] = {}
+        for team in teams:
             try:
                 team_id = int(team.get("id"))
-                seed = team.get("playoffSeed")
-                if seed is not None:
-                    seeds[team_id] = int(seed)
+                value = team.get(field)
+                if value is not None:
+                    values[team_id] = int(value)
             except (TypeError, ValueError):
                 continue
-        return seeds
+        return values
+
+    def get_raw_team_playoff_seed_map(self, year: int) -> dict[int, int]:
+        """Return ESPN's team playoffSeed values keyed by team id."""
+        return self._raw_team_int_map(year, "playoffSeed", "playoff seeds")
+
+    def get_raw_team_final_rank_map(self, year: int) -> dict[int, int]:
+        """ESPN's final standings (rankCalculatedFinal) keyed by team id.
+
+        ESPN leaves rankCalculatedFinal at 0 until the season is complete, so an
+        in-progress season returns {}.
+        """
+        ranks = self._raw_team_int_map(year, "rankCalculatedFinal", "final ranks")
+        return {team_id: rank for team_id, rank in ranks.items() if rank > 0}
 
 
 def get_current_nfl_season_year():

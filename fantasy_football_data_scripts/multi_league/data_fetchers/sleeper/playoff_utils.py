@@ -259,6 +259,95 @@ def bracket_winner(matchup: dict[str, Any]) -> int | None:
     return winner if winner in set(bracket_team_ids(matchup)) else None
 
 
+def bracket_final_ranks(
+    winners_bracket: list[dict[str, Any]] | None,
+    losers_bracket: list[dict[str, Any]] | None,
+    num_teams: Any,
+    round_points: Any,
+) -> dict[int, int]:
+    """Sleeper's own final places, read from its brackets.
+
+    Every bracket match with ``p`` decides places ``p`` and ``p + 1``.
+
+    * Winners bracket: ``w`` takes ``p``, the other team ``p + 1``.
+    * Losers bracket: Sleeper stores a toilet bowl with ``w`` = the LOWER scorer
+      (they advance toward last place) and a winners-advance consolation bracket
+      with ``w`` = the higher scorer. The kind is read from the scores of the
+      decided losers-bracket matches (``round_points(round, a, b)`` -> the two
+      teams' points over that round, or None); fewer than 3/4 agreeing leaves
+      the losers bracket unread.
+        toilet:       ``w`` -> num_teams + 1 - p, other -> num_teams - p
+        consolation:  ``w`` -> playoff field + p, other -> playoff field + p + 1
+
+    Returns {roster_id: place} for every team a decided placement match covers,
+    or {} when the championship is undecided or any team would get two places.
+    """
+    num_teams = int(num_teams or 0)
+    places = {}
+
+    def assign(roster_id, place):
+        if roster_id is None or place is None or not 1 <= place <= num_teams:
+            return False
+        if places.get(roster_id, place) != place:
+            return False
+        places[roster_id] = place
+        return True
+
+    def decided(match):
+        a, b = bracket_team_ids(match)
+        w = bracket_winner(match)
+        if a is None or b is None or w is None:
+            return None
+        return w, (b if w == a else a)
+
+    winners_bracket = [m for m in (winners_bracket or []) if isinstance(m, dict)]
+    losers_bracket = [m for m in (losers_bracket or []) if isinstance(m, dict)]
+    final = [m for m in winners_bracket if normalize_bracket_placement(m.get("p")) == 1]
+    if not final or decided(final[0]) is None:
+        return {}
+
+    for match in winners_bracket:
+        p = normalize_bracket_placement(match.get("p"))
+        result = decided(match)
+        if p is None or result is None:
+            continue
+        if not (assign(result[0], p) and assign(result[1], p + 1)):
+            return {}
+
+    votes = []
+    for match in losers_bracket:
+        result = decided(match)
+        if result is None:
+            continue
+        points = round_points(match.get("r"), result[0], result[1])
+        if not points or points[0] is None or points[1] is None or points[0] == points[1]:
+            continue
+        votes.append(points[0] > points[1])
+    if votes:
+        share = sum(votes) / len(votes)
+        kind = "consolation" if share >= 0.75 else "toilet" if share <= 0.25 else None
+    else:
+        kind = None
+    if kind is not None:
+        field = {t for m in winners_bracket for t in bracket_team_ids(m) if t is not None}
+        snapshot = dict(places)
+        ok = True
+        for match in losers_bracket:
+            p = normalize_bracket_placement(match.get("p"))
+            result = decided(match)
+            if p is None or result is None:
+                continue
+            if kind == "toilet":
+                ok = assign(result[0], num_teams + 1 - p) and assign(result[1], num_teams - p)
+            else:
+                ok = assign(result[0], len(field) + p) and assign(result[1], len(field) + p + 1)
+            if not ok:
+                break
+        if not ok:
+            places = snapshot
+    return places
+
+
 def championship_contenders_for_round(
     winners_bracket: list[dict[str, Any]],
     target_round: int,

@@ -248,11 +248,46 @@ def _load_frontend_context_settings(reader, safe_db: str, *, strict_identity: bo
             "manager_name_overrides": _parse_context_json(row.get("manager_name_overrides_json"), {}),
             "franchise_merges": _parse_context_json(row.get("franchise_merges_json"), []),
             "keeper_rules": _parse_context_json(row.get("keeper_rules_json"), None),
-            "league_rules": _parse_context_json(row.get("league_rules_json"), None),
+            "league_rules": _overlay_saved_league_rules(
+                reader, safe_db, _parse_context_json(row.get("league_rules_json"), None)
+            ),
             "standings_weights": _parse_context_json(row.get("standings_weights_json"), None),
             "is_private": _parse_context_bool(row.get("is_private"), False),
         }
     return {}
+
+
+_SAVED_LEAGUE_RULE_FIELDS = ("sacko_mode", "faab_budget", "league_format")
+
+
+def _overlay_saved_league_rules(reader, safe_db: str, league_rules):
+    """League rules as last saved in Settings, over the import-time JSON copy.
+
+    The Settings page writes only the ``league_rules`` table, so
+    ``league_context.league_rules_json`` keeps the import-time choice. A reimport
+    persists these rules back into both tables; reading the table first keeps a
+    Settings change (e.g. the Sacko rule) from being reverted. A failed read keeps
+    the JSON copy.
+    """
+    try:
+        rows = reader.query(
+            f"SELECT {', '.join(_SAVED_LEAGUE_RULE_FIELDS)} FROM public.league_rules WHERE db_name = '{safe_db}' LIMIT 1",
+            database="___leagues",
+        )
+    except Exception:
+        return league_rules
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return league_rules
+    saved = {k: rows[0].get(k) for k in _SAVED_LEAGUE_RULE_FIELDS if rows[0].get(k) is not None}
+    try:
+        saved = {k: v for k, v in saved.items() if v == v}  # drop NaN from dataframe-backed readers
+    except Exception:
+        pass
+    if not saved:
+        return league_rules
+    merged = dict(league_rules) if isinstance(league_rules, dict) else {}
+    merged.update(saved)
+    return merged
 
 
 def _hydrate_quick_identity_context(ctx, context_path: Path, *, reader=None) -> None:

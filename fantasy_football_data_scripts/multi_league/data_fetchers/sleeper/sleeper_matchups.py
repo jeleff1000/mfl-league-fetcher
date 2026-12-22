@@ -36,6 +36,7 @@ import pandas as pd
 from .sleeper_api_client import SleeperAPIClient
 from .sleeper_context import SleeperContext, YearFilter, resolve_years_to_fetch
 from .playoff_utils import (
+    bracket_final_ranks,
     bracket_team_ids,
     bracket_winner,
     championship_contenders_for_round,
@@ -929,6 +930,44 @@ class SleeperMatchupFetcher:
 
         return pairs
 
+    def _attach_provider_final_rank(self, df: pd.DataFrame, league_id: str, num_teams: int) -> pd.DataFrame:
+        """Sleeper's own final places (from its brackets) as provider_final_rank.
+
+        Losers-bracket type (toilet bowl vs consolation) is read from each
+        match's scores over its round's weeks. NULL until the championship is
+        decided; a bracket read failure leaves the column NULL.
+        """
+        ranks: dict[int, int] = {}
+        try:
+            structure = self._get_playoff_structure(league_id)
+            winners = self._get_winners_bracket(league_id)
+            losers = self._get_losers_bracket(league_id)
+            points = df.groupby([df["team_key"].astype(str), "week"])["team_points"].sum().to_dict()
+
+            def round_points(round_num, team_a, team_b):
+                first, last = playoff_weeks_for_round(
+                    structure.get("playoff_week_start", 15),
+                    round_num,
+                    structure.get("playoff_round_type", 0),
+                    structure.get("playoff_rounds", 1),
+                )
+                if not first:
+                    return None
+
+                def total(team):
+                    values = [points.get((str(team), week)) for week in range(first, last + 1)]
+                    values = [value for value in values if value is not None]
+                    return sum(values) if values else None
+
+                return total(team_a), total(team_b)
+
+            ranks = bracket_final_ranks(winners, losers, num_teams, round_points)
+        except Exception as exc:  # noqa: BLE001 - matchup rows must still be emitted
+            logger.warning(f"[sleeper_matchups] {league_id}: bracket final ranks unavailable: {exc}")
+        by_key = {str(roster_id): rank for roster_id, rank in ranks.items()}
+        df["provider_final_rank"] = df["team_key"].astype(str).map(by_key).astype("Int64")
+        return df
+
     def _calculate_derived_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Calculate derived metrics (teams_beat_this_week, league_weekly_mean, etc.).
@@ -1288,6 +1327,7 @@ class SleeperMatchupFetcher:
 
         # Calculate derived metrics
         df = self._calculate_derived_metrics(df)
+        df = self._attach_provider_final_rank(df, league_id, len(roster_map))
 
         # Keep raw provider rows distinct through staging.  Canonical manager
         # identities, aliases, and multi-team ownership are resolved by the

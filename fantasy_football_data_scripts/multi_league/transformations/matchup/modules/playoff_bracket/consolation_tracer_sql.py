@@ -28,6 +28,7 @@ from multi_league.transformations.matchup.modules.playoff_bracket.bracket_tracer
     _pick_opp_col,
     _sql_winner_from_team_key,
 )
+from multi_league.transformations.matchup.modules.playoff_bracket.sacko_rule import apply_sacko_rule
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +168,8 @@ def trace_consolation_sql(
       2. Sweeps non-championship postseason rows as consolation
       3. Labels consolation rounds
       4. Computes placement ranks for all teams
-      5. Writes placement_rank, sacko, postseason
+      5. Writes placement_rank (provider final standings when stored), sacko
+         (sacko_rule: by the league's sacko_mode), postseason
 
     Args:
         conn: DuckDB connection.
@@ -247,12 +249,20 @@ def trace_consolation_sql(
             db_filter,
         )
         if placements:
-            sacko_id = _write_sacko_from_loser_path(conn, table, year, id_col, opp_col, db_filter)
-            if sacko_id:
-                placements = _align_placements_with_sacko(placements, sacko_id)
+            loser_path_id = _loser_path_sacko_candidate(conn, table, year, id_col, opp_col, db_filter)
+            if loser_path_id:
+                placements = _align_placements_with_sacko(placements, loser_path_id)
+            # The platform's own final standings (ESPN rankCalculatedFinal,
+            # Sleeper bracket places, Yahoo final rank) beat the inference; teams
+            # the platform did not rank keep the inferred order.
+            provider = _provider_placements(conn, table, year, id_col, placements, db_filter)
+            if provider is not None:
+                placements = provider
             _write_placement_ranks(conn, table, year, id_col, placements, db_filter)
-            if not sacko_id:
-                sacko_id = _write_sacko(conn, table, year, id_col, placements, num_teams, db_filter)
+
+    # The Sacko is a lookup on placement_rank or final_playoff_seed, chosen by
+    # the league's rule (Settings -> League Rules); see sacko_rule.py.
+    sacko_id = apply_sacko_rule(conn, table, year, settings.get("sacko_mode"), id_col, db_filter)
 
     # Step 8.5: Enforce mutual exclusivity — championship tracer wins
     conn.execute(
@@ -1062,8 +1072,12 @@ def _round_key(label: object, week: int) -> str:
     return text or f"week_{week}"
 
 
-def _write_sacko_from_loser_path(conn, table, year, id_col, opp_col, db_filter: str = "1=1") -> str | None:
-    """Set sacko=1 from the DDL consolation loser path.
+def _loser_path_sacko_candidate(conn, table, year, id_col, opp_col, db_filter: str = "1=1") -> str | None:
+    """The team at the bottom of the DDL consolation loser path (fallback only).
+
+    Orders the bottom of an inferred ranking when the platform's final standings
+    are not stored. Right for a toilet bowl; a winners-advance ladder (ESPN,
+    Sleeper/Yahoo consolation brackets) needs provider_final_rank instead.
 
     Sleeper's losers bracket advances the lower-scoring team toward last place.
     Once a team wins a non-placement consolation game, they have exited the
@@ -1192,79 +1206,53 @@ def _write_sacko_from_loser_path(conn, table, year, id_col, opp_col, db_filter: 
         )
         return None
 
-    sacko_id = latest[0]["loser"]
-    try:
-        sacko_week_rows = conn.execute(
-            f"""
-            SELECT MAX(week)
-            FROM {table}
-            WHERE year = {year}
-              AND {db_filter}
-              AND {id_col} = '{_esc(sacko_id)}'
-              AND COALESCE(CAST(is_consolation AS INTEGER), 0) = 1
-              AND COALESCE(CAST(placement_game AS INTEGER), 0) = 0
-            """
-        ).fetchall()
-        sacko_week = int(sacko_week_rows[0][0]) if sacko_week_rows and sacko_week_rows[0][0] is not None else None
-        if sacko_week is None:
-            return None
-        conn.execute(
-            f"""
-            UPDATE {table}
-            SET sacko = 1
-            WHERE year = {year}
-              AND {db_filter}
-              AND {id_col} = '{_esc(sacko_id)}'
-              AND week = {sacko_week}
-            """
-        )
-    except Exception as exc:
-        logger.warning(f"[consolation] {year}: failed writing loser-path sacko={sacko_id}: {exc}")
-        return None
-
-    return sacko_id
+    return latest[0]["loser"]
 
 
-def _write_sacko(
-    conn, table, year, id_col, placements: dict[str, int], num_teams: int, db_filter: str = "1=1"
-) -> str | None:
-    """Set sacko=1 on the franchise with the worst placement_rank.
+def _provider_placements(
+    conn, table, year, id_col, inferred: dict[str, int], db_filter: str = "1=1"
+) -> dict[str, int] | None:
+    """Placements from the platform's own final standings (``provider_final_rank``).
 
-    The sacko flag goes on their LAST postseason row (max week where
-    is_consolation=1 or is_playoffs=1).
+    Trusted only when they are consistent with the season as played: every rank
+    within 1..N, no rank used twice, one rank per team, and the played champion
+    ranked 1st. Teams the platform did not rank keep the tracer's order over the
+    ranks left. Returns None when nothing usable is stored.
     """
-    # Find franchise with worst rank
-    worst_rank = max(placements.values()) if placements else 0
-    sacko_ids = [tid for tid, rank in placements.items() if rank == worst_rank]
-
-    if not sacko_ids:
-        return None
-
-    sacko_id = sacko_ids[0]
-
-    # Find their last postseason row
     try:
         rows = conn.execute(
-            f"SELECT MAX(week) FROM {table} "
-            f"WHERE year = {year} AND {db_filter} AND {id_col} = '{_esc(sacko_id)}' "
-            f"AND (COALESCE(CAST(is_consolation AS INTEGER), 0) = 1 "
-            f"     OR COALESCE(CAST(is_playoffs AS INTEGER), 0) = 1)"
+            f"""
+            SELECT CAST({id_col} AS VARCHAR), MIN(provider_final_rank), MAX(provider_final_rank)
+            FROM {table}
+            WHERE year = {year} AND {db_filter} AND {id_col} IS NOT NULL
+              AND provider_final_rank IS NOT NULL AND provider_final_rank > 0
+            GROUP BY 1
+            """
         ).fetchall()
-        if rows and rows[0][0] is not None:
-            sacko_week = int(rows[0][0])
-            conn.execute(
-                f"UPDATE {table} SET sacko = 1 "
-                f"WHERE year = {year} AND {db_filter} "
-                f"AND {id_col} = '{_esc(sacko_id)}' "
-                f"AND week = {sacko_week}"
-            )
-        else:
-            logger.warning(f"[consolation] {year}: no postseason row found for sacko={sacko_id}; leaving unset")
-            return None
-    except Exception as exc:
-        logger.warning(f"[consolation] Failed to write sacko for {sacko_id}: {exc}")
-
-    return sacko_id
+    except Exception:
+        return None  # no provider_final_rank column (older table)
+    provider = {str(team): int(lo) for team, lo, hi in rows if lo == hi and str(team) in inferred}
+    if not provider:
+        return None
+    n = len(inferred)
+    ranks = list(provider.values())
+    if len(set(ranks)) != len(ranks) or min(ranks) < 1 or max(ranks) > n:
+        logger.warning(f"[consolation] {year}: provider final ranks are not a valid ranking; ignoring them")
+        return None
+    champion = next((team for team, rank in inferred.items() if rank == 1), None)
+    if champion is not None and champion in provider and provider[champion] != 1:
+        logger.warning(f"[consolation] {year}: provider ranks the played champion {provider[champion]}; ignoring them")
+        return None
+    if champion is not None and champion not in provider and 1 in ranks:
+        logger.warning(f"[consolation] {year}: provider gives 1st to a team that did not win the title; ignoring them")
+        return None
+    open_ranks = sorted(set(range(1, n + 1)) - set(ranks))
+    rest = sorted((team for team in inferred if team not in provider), key=lambda team: inferred[team])
+    if len(open_ranks) != len(rest):
+        return None
+    placements = dict(provider)
+    placements.update(zip(rest, open_ranks))
+    return placements
 
 
 def _derive_postseason(conn, table, year, db_filter="1=1"):

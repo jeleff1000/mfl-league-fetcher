@@ -4214,6 +4214,77 @@ def test_shape_playoff_bracket_fills_missing_champion_from_existing_ddl_final(tm
     assert by_manager["Seed 2 Placement"] == (0, 1, False, 0, None, "consolation_final")
 
 
+def _existing_final_db(tmp_path, db_name, finals):
+    """League with fetcher-flattened playoff tiers and no champion flag; ``finals`` are
+    (week, fid, opp_fid, manager, points, opp_points, win) championship rows."""
+    conn = duckdb.connect(str(tmp_path / f"{db_name}.duckdb"))
+    conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+    conn.execute(
+        """
+        CREATE TABLE public.league_settings (
+            year INTEGER, playoff_teams INTEGER, playoff_start_week INTEGER, end_week INTEGER, num_teams INTEGER,
+            bye_teams INTEGER, has_multiweek_championship BOOLEAN, playoff_round_type INTEGER,
+            uses_playoff_reseeding BOOLEAN, uses_median BOOLEAN
+        )
+        """
+    )
+    multiweek = len({row[0] for row in finals}) > 1
+    conn.execute(
+        "INSERT INTO public.league_settings VALUES (2020, 2, ?, ?, 2, 0, ?, ?, FALSE, FALSE)",
+        [min(row[0] for row in finals), max(row[0] for row in finals), multiweek, 2 if multiweek else 0],
+    )
+    conn.execute(
+        """
+        CREATE TABLE public.matchup (
+            year INTEGER, week INTEGER, franchise_id VARCHAR, opponent_franchise_id VARCHAR, manager VARCHAR,
+            opponent VARCHAR, team_points DOUBLE, opponent_points DOUBLE, win INTEGER, loss INTEGER, tie INTEGER,
+            is_playoffs INTEGER, is_consolation INTEGER, postseason INTEGER, is_championship BOOLEAN, champion INTEGER,
+            sacko INTEGER, placement_rank INTEGER, playoff_round VARCHAR, consolation_round VARCHAR, final_playoff_seed INTEGER
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO public.matchup VALUES (2020, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 1, NULL, NULL, NULL, NULL, NULL, NULL, ?)",
+        [(wk, fid, opp, mgr, opp.upper(), pts, opp_pts, win, 1 - win, 1 if fid == "a" else 2) for wk, fid, opp, mgr, pts, opp_pts, win in finals],
+    )
+    conn.close()
+    runner = _MatchupRunner(db_name=db_name, data_dir=str(tmp_path))
+    try:
+        runner.shape_playoff_bracket_local()
+        return dict(runner._get_connection().execute("SELECT manager, MAX(champion) FROM public.matchup GROUP BY 1").fetchall())
+    finally:
+        if runner._conn is not None:
+            runner._conn.close()
+
+
+def test_single_game_final_champion_follows_the_platform_result_not_raw_points(tmp_path):
+    # ball_staters 2020 (ESPN): the commissioner's +5 adjustment made Parker's 90.28 a
+    # 95.28 win over Aaron's 94.22. ESPN's recorded result is the league's champion.
+    champions = _existing_final_db(
+        tmp_path,
+        "espn_adjusted_final",
+        [(16, "a", "b", "Parker", 90.28, 94.22, 1), (16, "b", "a", "Aaron", 94.22, 90.28, 0)],
+    )
+
+    assert champions == {"Parker": 1, "Aaron": 0}
+
+
+def test_multi_week_final_is_still_decided_by_the_summed_score(tmp_path):
+    # Two scored weeks: each team won one week, the round goes to the higher total.
+    champions = _existing_final_db(
+        tmp_path,
+        "two_week_final",
+        [
+            (16, "a", "b", "Total Winner", 150.0, 100.0, 1),
+            (16, "b", "a", "Total Loser", 100.0, 150.0, 0),
+            (17, "a", "b", "Total Winner", 90.0, 110.0, 0),
+            (17, "b", "a", "Total Loser", 110.0, 90.0, 1),
+        ],
+    )
+
+    assert champions == {"Total Winner": 1, "Total Loser": 0}
+
+
 def test_detect_champions_does_not_seed_dedup_existing_api_champion_flags(tmp_path):
     db_name = "existing_api_champion_dedup_test"
     db_path = tmp_path / f"{db_name}.duckdb"

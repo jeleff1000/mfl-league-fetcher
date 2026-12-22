@@ -329,6 +329,20 @@ def _detect_playoff_start(ctx: "ESPNContext", year: int) -> int:
     return 14  # 13 regular + 4 playoff (17 total)
 
 
+def _attach_provider_final_rank(df: pd.DataFrame, client, year: int) -> pd.DataFrame:
+    """ESPN's own final standings per team row (provider_final_rank); NULL until final."""
+    get_rank_map = getattr(client, "get_raw_team_final_rank_map", None)
+    ranks: dict[int, int] = {}
+    if get_rank_map is not None:
+        try:
+            ranks = get_rank_map(year) or {}
+        except Exception as exc:  # noqa: BLE001 - fetcher should still emit matchup rows
+            logger.warning(f"  [MATCHUPS] {year}: failed to fetch ESPN final ranks: {exc}")
+    by_key = {str(team_id): rank for team_id, rank in ranks.items()}
+    df["provider_final_rank"] = df["team_key"].astype(str).map(by_key).astype("Int64")
+    return df
+
+
 def _get_playoff_seed_map(client, year: int) -> dict[int, int]:
     """Best-effort ESPN playoffSeed map from the raw API."""
     get_seed_map = getattr(client, "get_raw_team_playoff_seed_map", None)
@@ -695,7 +709,7 @@ def fetch_espn_matchups_modern(
     if not rows:
         return None
 
-    df = pd.DataFrame(rows)
+    df = _attach_provider_final_rank(pd.DataFrame(rows), client, year)
     log(f"  [MATCHUPS] {year}: {len(df)} matchup rows ({len(df)//2} matchups)")
     return df
 
@@ -914,7 +928,7 @@ def fetch_espn_matchups_legacy(
     if not rows:
         return None
 
-    df = pd.DataFrame(rows)
+    df = _attach_provider_final_rank(pd.DataFrame(rows), client, year)
     log(f"  [MATCHUPS] {year} (legacy): {len(df)} matchup rows")
     return df
 

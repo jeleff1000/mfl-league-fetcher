@@ -1016,8 +1016,8 @@ class TestConsolationTracerSQL:
 
         conn.close()
 
-    def test_sacko_fallback_does_not_mark_all_rows_without_postseason_row(self):
-        from multi_league.transformations.matchup.modules.playoff_bracket.consolation_tracer_sql import _write_sacko
+    def test_sacko_without_postseason_rows_marks_only_the_last_game(self):
+        from multi_league.transformations.matchup.modules.playoff_bracket.sacko_rule import apply_sacko_rule
 
         conn = duckdb.connect()
         try:
@@ -1027,31 +1027,36 @@ class TestConsolationTracerSQL:
                     year INTEGER,
                     week INTEGER,
                     franchise_id VARCHAR,
+                    team_points DOUBLE,
                     is_playoffs INTEGER,
                     is_consolation INTEGER,
+                    champion INTEGER,
+                    loss INTEGER,
+                    placement_rank INTEGER,
+                    final_playoff_seed INTEGER,
                     sacko INTEGER
                 )
                 """
             )
             conn.executemany(
-                "INSERT INTO matchup VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO matchup VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (2024, 1, "A", 0, 0, 0),
-                    (2024, 2, "A", 0, 0, 0),
-                    (2024, 1, "B", 0, 0, 0),
-                    (2024, 2, "B", 0, 0, 0),
+                    (2024, 1, "A", 100.0, 0, 0, 0, 0, 1, 1, 0),
+                    (2024, 2, "A", 100.0, 0, 0, 0, 0, 1, 1, 0),
+                    (2024, 1, "B", 90.0, 0, 0, 0, 1, 2, 2, 0),
+                    (2024, 2, "B", 90.0, 0, 0, 0, 1, 2, 2, 0),
                 ],
             )
 
-            result = _write_sacko(conn, "matchup", 2024, "franchise_id", {"A": 1, "B": 2}, 2)
+            result = apply_sacko_rule(conn, "matchup", 2024, "consolation_bracket")
             rows = conn.execute(
                 "SELECT week, franchise_id FROM matchup WHERE COALESCE(CAST(sacko AS INTEGER), 0) = 1"
             ).fetchall()
         finally:
             conn.close()
 
-        assert result is None
-        assert rows == []
+        assert result == "B"
+        assert rows == [(2, "B")]
 
     def test_postseason_derived_correctly(self):
         """postseason = is_playoffs | is_consolation."""

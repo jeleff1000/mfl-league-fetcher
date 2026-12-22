@@ -1016,6 +1016,17 @@ def weekly_matchup_data(
         # and db.save_table() inserts only matching columns.
         df["league_id"] = yearid
 
+        # Yahoo's own final standings, once the season's last week is in scope
+        # and Yahoo marks the league finished (provider_final_rank -> placement_rank).
+        final_ranks: dict[str, int] = {}
+        if int(settings.get("end_week") or 17) in set(int(w) for w in fetch_weeks):
+            try:
+                from multi_league.data_fetchers.yahoo.yahoo_final_ranks import fetch_yahoo_final_ranks
+            except ImportError:
+                from data_fetchers.yahoo.yahoo_final_ranks import fetch_yahoo_final_ranks
+            final_ranks = fetch_yahoo_final_ranks(oauth, yearid)
+        df["provider_final_rank"] = df["team_key"].astype(str).map(final_ranks).astype("Int64")
+
         # Output saved by caller via db.save_table()
 
         # Attach schedule_df for the caller to write to the schedule table

@@ -136,6 +136,10 @@ MATCHUP_SCHEMA: list[tuple[str, str, str]] = [
     # INTEGER flags REMOVED — replaced by playoff_round (VARCHAR) and consolation_round (VARCHAR).
     # is_championship (BOOLEAN, line 120) is the canonical championship flag.
     ("placement_rank", "INTEGER", "sql"),  # final placement (1st, 2nd, ... last)
+    # The platform's own final standings (ESPN rankCalculatedFinal, Sleeper bracket
+    # places, Yahoo standings rank once the season is finished). The consolation
+    # tracer uses them as placement_rank when they agree with the played champion.
+    ("provider_final_rank", "INTEGER", "api"),
     ("placement_game", "INTEGER", "sql"),  # championship, consolation_final, etc.
     # === Cumulative records (computed by cumulative_records enrichment) ===
     ("cumulative_week", "BIGINT", "join_key"),  # year * 100 + week join key

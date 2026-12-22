@@ -4366,10 +4366,14 @@ class MatchupEnrichmentsMixin:
         """Fill a missing champion from already-flattened DDL final rows.
 
         This is intentionally narrow: exactly two real championship finalists
-        must be present in the existing DDL bracket. The winner comes from the
-        teams' own ``team_points`` totals across those final rows, with win
-        flags as the fallback. If the DDL final is ambiguous, we leave champion
-        blank instead of making a seed-based guess.
+        must be present in the existing DDL bracket. When the final is one
+        scored game per finalist and the platform recorded a winner, that result
+        decides: it already carries the league's own rules (ESPN commissioner
+        adjustments, tiebreaks, overrides), which raw ``team_points`` do not.
+        Otherwise -- a final summed over several weeks, or no recorded result --
+        the teams' ``team_points`` totals decide, with win flags as the fallback.
+        If the DDL final is ambiguous, we leave champion blank instead of making
+        a seed-based guess.
         """
         championship_predicate = (
             "COALESCE(TRY_CAST(is_championship AS INTEGER), 0) = 1 "
@@ -4408,7 +4412,8 @@ class MatchupEnrichmentsMixin:
                     SELECT
                         CAST(franchise_id AS VARCHAR) AS franchise_id,
                         SUM(COALESCE(TRY_CAST(team_points AS DOUBLE), 0)) AS total_points,
-                        SUM(COALESCE(TRY_CAST(win AS INTEGER), 0)) AS total_wins
+                        SUM(COALESCE(TRY_CAST(win AS INTEGER), 0)) AS total_wins,
+                        COUNT(*) FILTER (WHERE COALESCE(TRY_CAST(team_points AS DOUBLE), 0) <> 0) AS scored_games
                     FROM {matchup_table}
                     WHERE {where_sql}
                     GROUP BY CAST(franchise_id AS VARCHAR)
@@ -4417,7 +4422,8 @@ class MatchupEnrichmentsMixin:
                     SELECT
                         COUNT(*) AS finalist_count,
                         COUNT(DISTINCT total_points) AS distinct_point_totals,
-                        COUNT(DISTINCT total_wins) AS distinct_win_totals
+                        COUNT(DISTINCT total_wins) AS distinct_win_totals,
+                        MAX(scored_games) AS max_scored_games
                     FROM finalists
                 ),
                 ranked AS (
@@ -4429,6 +4435,8 @@ class MatchupEnrichmentsMixin:
                         ROW_NUMBER() OVER (
                             ORDER BY
                                 CASE
+                                    WHEN s.distinct_win_totals > 1 AND s.max_scored_games <= 1
+                                        THEN CAST(f.total_wins AS DOUBLE)
                                     WHEN s.distinct_point_totals > 1 THEN f.total_points
                                     ELSE CAST(f.total_wins AS DOUBLE)
                                 END DESC,
@@ -4585,12 +4593,60 @@ class MatchupEnrichmentsMixin:
 
         return labels
 
+    def _resolve_sacko_mode(self) -> str:
+        """The league's Sacko rule (Settings -> League Rules).
+
+        The local ``league_rules`` row wins: imports write it from the import
+        payload before the transforms run, and Yahoo refreshes restore it from
+        Fly. Otherwise read Fly's row (the Settings page writes it). Anything
+        missing or unreadable means the default, consolation_bracket.
+        """
+        from multi_league.core.runtime_mode import is_corpus_mode
+        from multi_league.transformations.matchup.modules.playoff_bracket.sacko_rule import (
+            CONSOLATION_BRACKET,
+            normalize_sacko_mode,
+        )
+
+        db_literal = "'" + str(self.db_name).replace("'", "''") + "'"
+        try:
+            if self._table_exists("league_rules"):
+                row = (
+                    self._get_connection()
+                    .execute(
+                        f"SELECT sacko_mode FROM {self._qualified_name('league_rules')} "
+                        f"WHERE db_name = {db_literal} AND sacko_mode IS NOT NULL LIMIT 1"
+                    )
+                    .fetchone()
+                )
+                if row and row[0]:
+                    return normalize_sacko_mode(row[0])
+        except Exception as exc:  # noqa: BLE001 - fall through to Fly / default
+            logger.warning(f"[sacko_mode] local league_rules read failed for {self.db_name}: {exc}")
+        if is_corpus_mode():
+            return CONSOLATION_BRACKET
+        try:
+            reader = FlyReader()
+            reader.MAX_RETRIES = 1
+            reader.TIMEOUT_SECONDS = 10
+            rows = reader.query(
+                f"SELECT sacko_mode FROM public.league_rules WHERE db_name = {db_literal} LIMIT 1",
+                database="___leagues",
+            )
+            if rows and rows[0].get("sacko_mode"):
+                return normalize_sacko_mode(rows[0]["sacko_mode"])
+        except FlyReaderTableNotFound:
+            pass
+        except Exception as exc:  # noqa: BLE001 - default rather than fail the import
+            logger.warning(f"[sacko_mode] Fly league_rules read failed for {self.db_name}: {exc}; using default")
+        return CONSOLATION_BRACKET
+
     def shape_consolation_bracket_local(self) -> int:
         """Shape consolation brackets, placement ranks, and sacko via SQL.
 
         Reads championship bracket state (is_playoffs, champion, final_playoff_seed)
         written by shape_playoff_bracket_local, then labels consolation games,
-        assigns placement_rank to all teams, and flags the sacko.
+        assigns placement_rank to all teams, and flags the sacko by the league's
+        Sacko rule (worst placement_rank or worst final_playoff_seed).
 
         Must run AFTER shape_playoff_bracket_local.
         """
@@ -4629,6 +4685,9 @@ class MatchupEnrichmentsMixin:
             logger.warning(f"[shape_consolation_bracket_local] Failed to read settings: {exc}")
             return 0
 
+        sacko_mode = self._resolve_sacko_mode()
+        logger.info(f"[shape_consolation_bracket_local] {self.db_name}: sacko_mode={sacko_mode}")
+
         total = 0
         for row in rows:
             s = dict(zip(col_names, row))
@@ -4659,6 +4718,7 @@ class MatchupEnrichmentsMixin:
                 "has_multiweek_championship": mw,
                 "playoff_round_type": prt,
                 "uses_median": bool(s.get("uses_median")),
+                "sacko_mode": sacko_mode,
             }
             if self._has_existing_consolation_flags_sql(conn, matchup_table, year, int(ps)):
                 settings["preserve_consolation_flags"] = True

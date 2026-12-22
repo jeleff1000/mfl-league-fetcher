@@ -17,7 +17,7 @@ on:
         description: Release tag holding models.tar + models.json
         required: true
         type: string
-        default: pfra-grid-models-v1
+        default: pfra-grid-models-v3   # the round-2 digit reader every landed grid page uses (12-22); a new reader = a new tag here
       shards:
         description: JSON list of shard numbers
         required: false

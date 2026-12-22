@@ -303,16 +303,24 @@ def drop_rules(w, gap=5):
     The panel's own long straight rules (horizontal runs >= 121 px, vertical >= 151 px - a section's rules span its
     rows (>= 3 x ~58 px); 91 px let leading 1s stacked on neighbouring rows pass as a rule) are painted white, so a box that sits off its lines no longer carries a rule into the reader.
     Diagonal and shading stay (the reader's alphabet has '/'). Rules are still FOUND on the original panel (snap).
-    gap = the breaks (px) bridged in a rule before its length is measured: a dotted / broken rule on a poor scan."""
+    gap = the breaks (px) bridged in a rule before its length is measured: a dotted / broken rule on a poor scan.
+    SLANT (S2D5R finding, 12-22): a rule a pixel or two off true vertical over its length never holds ONE pixel column
+    for 151 px, so it was not found - inside a misplaced FUMBLES box it then read as '1' beside the redrawn edge rules.
+    With SLANT > 0 the ink is widened by SLANT px across the rule's direction before its length is measured, and only
+    the ink inside the band found is painted out."""
     b = binar(w)
     k = lambda x, y: cv2.getStructuringElement(cv2.MORPH_RECT, (x, y))
-    h = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, k(max(9, gap), 1)), cv2.MORPH_OPEN, k(121, 1))
-    v = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, k(1, gap)), cv2.MORPH_OPEN, k(1, 151))
+    bh = cv2.dilate(b, k(1, SLANT)) if SLANT else b
+    bv = cv2.dilate(b, k(SLANT, 1)) if SLANT else b
+    h = cv2.morphologyEx(cv2.morphologyEx(bh, cv2.MORPH_CLOSE, k(max(9, gap), 1)), cv2.MORPH_OPEN, k(121, 1))
+    v = cv2.morphologyEx(cv2.morphologyEx(bv, cv2.MORPH_CLOSE, k(1, gap)), cv2.MORPH_OPEN, k(1, 151))
+    m = (h | v) & b if SLANT else (h | v)
     out = w.copy()
-    out[cv2.dilate(h | v, k(3, 3)) > 0] = 255
+    out[cv2.dilate(m, k(3, 3)) > 0] = 255
     return out
 
 
+SLANT = 0     # px of slant a painted-out rule may have (stage 2 pilot S2D5RS); 0 = true vertical / horizontal only
 REDRAW = 0    # 1 (with --dropout): a clean 3 px rule drawn back at the box's own left / right edge (stage 2 pilot S2D5R)
 
 
@@ -441,17 +449,18 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW = a.snap, a.snap_rows, a.dropout, a.redraw
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):

@@ -241,6 +241,54 @@ def snap_lines(w, v, r):
     return out
 
 
+SNAP_ROWS = 0  # px: 0 = the template's rows (production); > 0 = the stage-1 row pilot (--snap-rows)
+
+
+def snap_rows(w, v, r):
+    """FORM STAGE 1 row pilot (12-21): the affine panel fit leaves a VERTICAL drift on some scans (the lower sections
+    sit up to a row off) - a box one row off reads its neighbour's value and no rule shows inside it. The section's rows
+    (body + total) move together by the shift (within +-r px) that best puts the template's row boundaries on the
+    horizontal rules printed across the section's columns; no rule evidence -> the template's rows."""
+    L = v["lines"]
+    x0, x1 = int(L[1]), int(L[-1])
+    rows = [tuple(map(int, y)) for y in v["rows"]] + [tuple(map(int, v["total"]))]
+    ys = sorted({y for a, b in rows for y in (a, b)})
+    top, bot = max(0, ys[0] - r - 5), min(w.shape[0], ys[-1] + r + 5)
+    if x1 - x0 < 30 or bot - top < 20:
+        return v
+    band = (w[top:bot, x0:x1] < 130).astype(np.uint8)
+    hm = cv2.morphologyEx(band, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, (x1 - x0) // 3), 1)))
+    prof = cv2.dilate(hm.sum(1).astype(np.float32).reshape(-1, 1), np.ones((5, 1), np.float32)).ravel()
+    q0 = np.array(ys) - top
+    best, bd = None, 0
+    for d in range(-r, r + 1):
+        q = q0 + d
+        if q.min() < 0 or q.max() >= len(prof):
+            continue
+        sc = float(prof[q].sum())
+        if best is None or sc > best or (sc == best and abs(d) < abs(bd)):
+            best, bd = sc, d
+    if not best or best < 0.3 * len(ys) * (x1 - x0):
+        bd = 0
+    # then each row boundary to the strongest printed rule within a third of the row pitch (the rows of one section can
+    # be printed tighter / looser than the template's: a shift alone leaves the lower rows a row off)
+    pitch = float(np.median(np.diff(ys))) if len(ys) > 1 else 20.0
+    rr = max(3, int(pitch / 3))
+    mp = {}
+    for y in ys:
+        c = y + bd - top
+        lo, hi = max(0, c - rr), min(len(prof), c + rr + 1)
+        seg = prof[lo:hi]
+        k = int(seg.argmax()) if len(seg) else 0
+        mp[y] = float(lo + k + top) if len(seg) and seg[k] >= 0.5 * (x1 - x0) else float(y + bd)
+    if all(mp[y] == y for y in ys):
+        return v
+    v2 = dict(v)
+    v2["rows"] = [(mp[a], mp[b]) for a, b in rows[:-1]]
+    v2["total"] = (mp[rows[-1][0]], mp[rows[-1][1]])
+    return v2
+
+
 def number_cells(w, spec):
     res = []
     for s, v in spec.items():
@@ -359,10 +407,11 @@ def main() -> int:
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=20, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
+    ap.add_argument("--snap-rows", type=int, default=0, help="stage-1 row pilot: move each section's rows to the printed rules within +-N px")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    global SNAP
-    SNAP = a.snap
+    global SNAP, SNAP_ROWS
+    SNAP, SNAP_ROWS = a.snap, a.snap_rows
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -398,6 +447,8 @@ def main() -> int:
                     continue
                 for side, cc, w in wp:
                     ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
+                    if SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
+                        spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec):
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
                                          ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,

@@ -160,6 +160,7 @@ class SQLEnrichments(
             ("cumulative_records_pre_bracket", self.cumulative_records),
             ("shape_playoff_bracket_local", self.shape_playoff_bracket_local),
             ("shape_consolation_bracket_local", self.shape_consolation_bracket_local),
+            ("apply_provider_seeds", self.apply_provider_seeds),
             ("propagate_2week_round_flags", self.propagate_2week_round_flags),
             # =====================================================================
             # WAVE 3: Matchup derived columns + cross-table joins

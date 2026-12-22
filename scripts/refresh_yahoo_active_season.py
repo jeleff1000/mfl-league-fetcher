@@ -2278,6 +2278,14 @@ def _run_active_local_pipeline(
     )
     try:
         enricher.load_settings_from_db()
+        if platform == "yahoo":
+            # Yahoo's own seed for the active season (current standings seed,
+            # or the final seed once it is set), run inside run_all right after
+            # the bracket tracers so later seed copies and the regular-season
+            # Sacko see it. Validated; any problem keeps our seeds (Joe 12-15).
+            from multi_league.data_fetchers.yahoo.yahoo_provider_seeds import yahoo_provider_seed_hook
+
+            enricher.provider_seed_hook = yahoo_provider_seed_hook(ctx, years=[int(active_year)])
         results = enricher.run_all()
         require_sql_enrichment_success(results)
 

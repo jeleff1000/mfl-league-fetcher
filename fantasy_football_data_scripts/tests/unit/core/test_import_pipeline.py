@@ -254,3 +254,52 @@ def test_phase_1_7_skips_schema_conform_for_merge_sources(monkeypatch):
     import_pipeline.run_phase_1_7(conn=object(), ctx=ctx)
 
     assert called is False
+
+
+@pytest.mark.parametrize("yahoo_ctx", [True, False])
+@pytest.mark.parametrize("failed", [False, True])
+def test_import_hands_yahoo_provider_seeds_to_run_all_as_a_hook(monkeypatch, failed, yahoo_ctx):
+    """Yahoo's seeds run inside run_all (its apply_provider_seeds step, right after
+    the bracket tracers) so later seed copies and the regular-season Sacko see
+    them; nothing seeds after run_all. A ctx without a Yahoo session gets no hook
+    (Joe 12-15; moved inside run_all 12-22)."""
+    from multi_league.core import import_pipeline
+    from multi_league.data_fetchers.yahoo import yahoo_provider_seeds
+
+    calls = []
+
+    class FakeEnricher:
+        last_run_timings = {}
+
+        def __init__(self, db_name, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            calls.append("closed")
+            return False
+
+        def load_settings_from_db(self):
+            return {}, {}
+
+        def run_all(self):
+            hook = getattr(self, "provider_seed_hook", None)
+            calls.append(("run_all", hook is not None))
+            if hook is not None:
+                hook(self)  # the apply_provider_seeds step
+            return {"shape_playoff_bracket_local": ("error", "boom") if failed else 3}
+
+    monkeypatch.setattr("multi_league.transformations.sql_enrichments.SQLEnrichments", FakeEnricher)
+    monkeypatch.setattr(
+        yahoo_provider_seeds, "apply_yahoo_provider_seeds",
+        lambda enricher, ctx, **kwargs: calls.append(("seeds", type(enricher).__name__, ctx, kwargs)) or {},
+    )
+    ctx = SimpleNamespace(manager_name_overrides=None, franchise_merges=None)
+    if yahoo_ctx:
+        ctx.get_oauth_session = lambda: object()
+
+    assert import_pipeline.run_sql_enrichments(ctx, "kmffl") is (not failed)
+    seeds = [("seeds", "FakeEnricher", ctx, {"years": None})] if yahoo_ctx else []
+    assert calls == [("run_all", yahoo_ctx), *seeds, "closed"]

@@ -4741,6 +4741,45 @@ class MatchupEnrichmentsMixin:
 
         return total
 
+    def apply_provider_seeds(self) -> int:
+        """Run the caller's provider-seed hook right after both bracket tracers.
+
+        Brackets, champions and placements are traced from played games before
+        this runs; the hook may only replace final_playoff_seed (Yahoo's own
+        seeds, validated against the played bracket). Every later step that
+        copies the seed (matchup_to_player, cumulative_records) then sees it.
+        The regular-season Sacko is the worst final seed, so it is re-applied
+        for the seasons whose seeds the hook set. Never fails the import: on any
+        error our seeds stand.
+        """
+        hook = getattr(self, "provider_seed_hook", None)
+        if hook is None or not self._table_exists("matchup"):
+            return 0
+        try:
+            outcomes = hook(self) or {}
+        except Exception as exc:
+            logger.warning(f"[provider_seeds] {self.db_name}: hook failed, keeping our seeds: {exc}")
+            return 0
+        applied = sorted(int(year) for year, outcome in outcomes.items() if outcome == "applied")
+        if not applied:
+            return 0
+
+        from multi_league.transformations.matchup.modules.playoff_bracket.sacko_rule import (
+            apply_sacko_rule,
+            normalize_sacko_mode,
+        )
+
+        sacko_mode = normalize_sacko_mode(self._resolve_sacko_mode())
+        if sacko_mode == "regular_season_last":
+            conn = self._get_connection()
+            matchup_table = self._qualified_name("matchup")
+            for year in applied:
+                try:
+                    apply_sacko_rule(conn, matchup_table, year, sacko_mode, id_col="franchise_id", db_filter=self._db_filter())
+                except Exception as exc:
+                    logger.warning(f"[provider_seeds] {year}: Sacko re-apply failed: {exc}")
+        return len(applied)
+
     def _label_playoff_rounds_sql(self, conn, matchup_table: str, year: int, settings_row: dict):
         """Label playoff_round for a year where fetcher already set is_playoffs/champion.
 

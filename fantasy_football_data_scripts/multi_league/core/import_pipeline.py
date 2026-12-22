@@ -137,6 +137,16 @@ def run_sql_enrichments(
             else:
                 log("[SQL ENRICHMENTS] WARNING: No settings found, optimal lineup may be skipped")
 
+            # Yahoo's own playoff seeds run inside run_all, right after both
+            # bracket tracers (brackets never read them), so every later copy of
+            # final_playoff_seed and the regular-season Sacko see them. Validated
+            # against the played bracket; any problem keeps our seeds (Joe 12-15).
+            # Non-Yahoo seasons are skipped inside the hook before any Yahoo call.
+            if callable(getattr(ctx, "get_oauth_session", None)):
+                from multi_league.data_fetchers.yahoo.yahoo_provider_seeds import yahoo_provider_seed_hook
+
+                enricher.provider_seed_hook = yahoo_provider_seed_hook(ctx)
+
             # Run enrichments in optimal order
             enrichment_results = enricher.run_all()
             timing_results = getattr(enricher, "last_run_timings", {})

@@ -1130,3 +1130,70 @@ def test_division_seeding_history_reads_past_seasons_only_for_division_leagues()
     assert "db_name = 'kmffl' AND year < 2026" in reader.sql[0]
     assert history["is_playoffs"].tolist() == [1]
 
+
+@pytest.mark.parametrize("platform", ["yahoo", "sleeper", "espn"])
+def test_refresh_applies_yahoo_provider_seeds_for_the_active_season_before_sims(monkeypatch, tmp_path, platform):
+    """Inside run_all (right after the bracket tracers) and before the sims, a
+    Yahoo refresh takes Yahoo's seed for the active season only; other
+    platforms never ask Yahoo."""
+    import refresh_yahoo_active_season as refresh_module
+    from multi_league.core import import_pipeline, league_refresh, league_update_ownership
+    from multi_league.data_fetchers.yahoo import yahoo_provider_seeds
+
+    calls = []
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            return SimpleNamespace(fetchone=lambda: (40, 14))  # finalized games: sims run
+
+    class FakeLocalDB:
+        _conn = True
+
+        def read_table(self, *_args, **_kwargs):
+            return pd.DataFrame()
+
+        def close(self):
+            pass
+
+        def connect(self):
+            return FakeConn()
+
+    class FakeEnricher:
+        def __init__(self, **kwargs):
+            pass
+
+        def load_settings_from_db(self):
+            return {}, {}
+
+        def run_all(self):
+            hook = getattr(self, "provider_seed_hook", None)
+            calls.append(("run_all", hook is not None))
+            if hook is not None:
+                hook(self)  # the apply_provider_seeds step
+            return {"shape_playoff_bracket_local": 3}
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(import_pipeline, "run_transformation_pipeline", lambda *a, **k: [])
+    monkeypatch.setattr("multi_league.transformations.sql_enrichments.SQLEnrichments", FakeEnricher)
+    monkeypatch.setattr(league_refresh, "resolve_active_player_nfl_ids_from_bio", lambda *a, **k: 0)
+    monkeypatch.setattr(league_refresh, "resolve_active_schedule_franchise_ids", lambda _db, frame, **k: frame)
+    monkeypatch.setattr(league_update_ownership, "restore_active_manager_aliases", lambda *a, **k: None)
+    monkeypatch.setattr(refresh_module, "_attach_ops_cache_for_enrichment", lambda *_a: None)
+    monkeypatch.setattr(refresh_module, "_restore_historical_source_rows", lambda *a, **k: None)
+    monkeypatch.setattr(refresh_module, "_restore_frontend_configuration_rows", lambda *a, **k: None)
+    monkeypatch.setattr(refresh_module, "_run_refresh_simulations", lambda **k: calls.append("sims"))
+    monkeypatch.setattr(refresh_module, "_run_refresh_aggregates", lambda *a, **k: calls.append("aggregates"))
+    monkeypatch.setattr(
+        yahoo_provider_seeds, "apply_yahoo_provider_seeds",
+        lambda enricher, ctx, **kwargs: calls.append(("seeds", kwargs)) or {},
+    )
+
+    refresh_module._run_active_local_pipeline(
+        ctx=SimpleNamespace(), context_path=tmp_path / "ctx.json", local_db=FakeLocalDB(), db_name="kmffl",
+        active_year=2026, work_dir=tmp_path, platform=platform,
+    )
+
+    seeds = [("seeds", {"years": [2026]})] if platform == "yahoo" else []
+    assert calls == [("run_all", platform == "yahoo"), *seeds, "closed", "sims", "aggregates"]

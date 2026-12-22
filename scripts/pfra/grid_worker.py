@@ -258,7 +258,8 @@ def snap_rows(w, v, r):
         return v
     band = (w[top:bot, x0:x1] < 130).astype(np.uint8)
     hm = cv2.morphologyEx(band, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, (x1 - x0) // 3), 1)))
-    prof = cv2.dilate(hm.sum(1).astype(np.float32).reshape(-1, 1), np.ones((5, 1), np.float32)).ravel()
+    raw = hm.sum(1).astype(np.float32)
+    prof = cv2.dilate(raw.reshape(-1, 1), np.ones((5, 1), np.float32)).ravel()     # tolerant: for the section shift
     q0 = np.array(ys) - top
     best, bd = None, 0
     for d in range(-r, r + 1):
@@ -277,10 +278,10 @@ def snap_rows(w, v, r):
     mp = {}
     for y in ys:
         c = y + bd - top
-        lo, hi = max(0, c - rr), min(len(prof), c + rr + 1)
-        seg = prof[lo:hi]
-        k = int(seg.argmax()) if len(seg) else 0
-        mp[y] = float(lo + k + top) if len(seg) and seg[k] >= 0.5 * (x1 - x0) else float(y + bd)
+        lo, hi = max(0, c - rr), min(len(raw), c + rr + 1)
+        seg = raw[lo:hi]                                   # sharp: the rule's own row
+        k = int(np.flatnonzero(seg == seg.max()).mean()) if len(seg) else 0
+        mp[y] = int(lo + k + top) if len(seg) and seg[k] >= 0.5 * (x1 - x0) else int(y + bd)   # pixel rows (slices)
     if all(mp[y] == y for y in ys):
         return v
     v2 = dict(v)

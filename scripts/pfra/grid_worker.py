@@ -241,7 +241,9 @@ def snap_lines(w, v, r):
     return out
 
 
-SNAP_ROWS = 0  # px: 0 = the template's rows (production); > 0 = the stage-1 row pilot (--snap-rows)
+SNAP_ROWS = 40  # px: each section's rows snapped to the printed rules within +-40 px (ADOPTED 12-22, form stage 1 row
+                # pilot S1ROWS2 vs S1SNAP20, 373 yardstick pages: columns proven 82.87 -> 83.41% (PASS 14,424 -> 14,524,
+                # FAIL 2,981 -> 2,889), crops on lines 95.22 -> 95.25%); 0 = the template's rows
 
 
 def snap_rows(w, v, r):
@@ -408,7 +410,7 @@ def main() -> int:
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=20, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
-    ap.add_argument("--snap-rows", type=int, default=0, help="stage-1 row pilot: move each section's rows to the printed rules within +-N px")
+    ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
     global SNAP, SNAP_ROWS

@@ -338,6 +338,79 @@ C_MAP = {
     "FUMBLES": ([3300, 3358, 3416, 3473, 3531], 3590, [46, 613, 693, 763, 842, 912, 988, 1062, 1137, 1236]),
 }
 CC_SKIP = 0.30   # a page whose best panel registers below this is not this form: no cells cut (saves the read)
+PANELFIX = 0     # 1 = a page that would yield no panels (NOPANELS) or register below CC_SKIP (LOWCC) is retried: solid
+                 # black scan border out, deskewed by its long rules, then 180 degrees (stage 1 pilot S1P, 12-23: 104 of
+                 # the 373 test pages gave the grid nothing; most are the two-panel form, scanned skewed / bordered / upside down)
+
+
+def skew_deg(g):
+    """median angle (length-weighted) of the page's long near-horizontal rules: probabilistic Hough, half resolution"""
+    s = cv2.resize(binar(g) * 255, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    s = (s > 100).astype(np.uint8) * 255
+    L = cv2.HoughLinesP(s, 1, np.pi / 1800, threshold=150, minLineLength=s.shape[1] // 6, maxLineGap=8)
+    if L is None:
+        return 0.0
+    a = []
+    for x1, y1, x2, y2 in L.reshape(-1, 4):
+        d = np.degrees(np.arctan2(y2 - y1, x2 - x1))
+        if abs(d) < 5:
+            a.append((d, np.hypot(x2 - x1, y2 - y1)))
+    if not a:
+        return 0.0
+    a = np.array(a); o = np.argsort(a[:, 0]); c = np.cumsum(a[o, 1])
+    return float(a[o, 0][np.searchsorted(c, c[-1] / 2)])
+
+
+def prep_page(g):
+    """the page without its solid black scan border (dark areas a 25 px square fits inside), deskewed"""
+    g = g.copy()
+    sb = cv2.morphologyEx((g < 90).astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
+    g[sb > 0] = 255
+    ang = skew_deg(g)
+    if abs(ang) > 0.15:
+        h, w = g.shape
+        g = cv2.warpAffine(g, cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0), (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+    return g
+
+
+def panels_split(g):
+    """two panels from a page the run finder could not split (rules crossing the gutter, one faint panel, narrow
+    panels): cut at the gutter = the lowest point of the horizontal-rule profile in the middle 35-65%, or at the middle
+    of the inked extent when no clean gutter shows or the halves differ by > 20%"""
+    H, W = g.shape
+    b = cv2.morphologyEx(binar(g), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1)))
+    h = cv2.morphologyEx(b, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (W // 20, 1)))
+    prof = cv2.GaussianBlur(h.sum(0).astype(np.float32).reshape(1, -1), (0, 0), 8).ravel()
+    ink = b.sum(0) > 0.02 * H
+    if prof.max() <= 0 or ink.sum() < 0.4 * W:
+        return []
+    x0, x1 = int(np.argmax(ink)), W - 1 - int(np.argmax(ink[::-1]))
+    lo, hi = int(0.35 * W), int(0.65 * W)
+    gx = lo + int(np.argmin(prof[lo:hi]))
+    lv, rv = np.percentile(prof[:gx], 75), np.percentile(prof[gx:], 75)
+    if min(lv, rv) > 0 and prof[gx] <= 0.4 * min(lv, rv):
+        la = int(np.argmax(prof[:gx] > 0.15 * lv)); rb = W - 1 - int(np.argmax(prof[::-1] > 0.15 * rv))
+        if min(gx - la, rb - gx) >= 0.8 * max(gx - la, rb - gx):
+            return [(la, gx - 1), (gx, rb)]
+    m = (x0 + x1) // 2
+    return [(x0, m - 1), (m, x1)] if min(m - x0, x1 - m) >= 0.25 * W else []
+
+
+def retry_panels(form, g, wp):
+    """S1P: the better of (as scanned, prepared, prepared + 180 degrees) by best panel fit - tried only when the scan as
+    it is yields no panels or none at CC_SKIP"""
+    best = wp
+    def fit(x):
+        return max((cc for _, cc, _ in x), default=-9.0)
+    g2 = prep_page(g)
+    for cand, finder in ((g2, None), (g2, panels_split), (cv2.rotate(g2, cv2.ROTATE_180), None),
+                         (cv2.rotate(g2, cv2.ROTATE_180), panels_split)):
+        if fit(best) >= CC_SKIP:
+            break
+        w2 = form.warped_panels(cand, finder)
+        if fit(w2) > fit(best):
+            best = w2
+    return best
 
 
 def build_map(rows, cmap):
@@ -421,8 +494,8 @@ class Form:
         sc = {e: float(np.corrcoef(t[:, ::2].ravel(), x[:, ::2].ravel())[0, 1]) for e, t in self.tpl.items() if t.shape == x.shape}
         return max(sc, key=sc.get), sc
 
-    def warped_panels(self, g):
-        P = panels(g); out = []
+    def warped_panels(self, g, finder=None):
+        P = (finder or panels)(g); out = []
         if len(P) != 2:
             return out
         for side, (a, b) in zip("VH", P):
@@ -734,13 +807,14 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--panelfix", type=int, default=PANELFIX, help="1 = retry a page with no usable panels: border out, deskew, 180 degrees")
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it")
@@ -750,7 +824,7 @@ def main() -> int:
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -779,6 +853,8 @@ def main() -> int:
                 g = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
                 rows, imgs, nrows, nimgs = [], [], [], []
                 wp = form.warped_panels(g)
+                if PANELFIX and (not wp or max(cc for _, cc, _ in wp) < CC_SKIP):
+                    wp = retry_panels(form, g, wp)
                 if wp and max(cc for _, cc, _ in wp) < CC_SKIP:
                     pd.DataFrame([dict(occ16=occ16, page=page, side="", cc=float(max(cc for _, cc, _ in wp)), sec="LOWCC", row="", col=-1,
                                        ink=0.0, p="", pconf=0.0)]).to_parquet(out / "pred" / f"{key}.parquet")

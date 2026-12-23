@@ -3680,6 +3680,8 @@ class MatchupEnrichmentsMixin:
                     ):
                         total += 1
                 else:
+                    if str(s.get("platform") or "").strip().lower() == "sleeper":
+                        self._label_in_progress_rounds_sql(conn, matchup_table, year, settings)
                     logger.info(
                         f"[bracket] {year}: existing DDL playoff tiers but no champion yet; "
                         "season is not complete, so preserving tiers without inference"
@@ -4065,6 +4067,48 @@ class MatchupEnrichmentsMixin:
                 f"[shape_consolation_bracket_local] existing consolation flag check failed for {year}: {exc}"
             )
             return False
+
+    def _label_in_progress_rounds_sql(self, conn, matchup_table: str, year: int, settings: dict) -> None:
+        """Name the rounds of a provider bracket that is still being played.
+
+        The existing-tier labeler counts back from the last played week, which
+        is the final only once the season is complete. Mid-bracket it named the
+        current round the championship and flagged its games as title games,
+        and those labels were carried forward by every refresh. Rounds are
+        named forward from the playoff start instead; only the final round's
+        games are title games. Provider is_playoffs / is_consolation and the
+        champion are untouched.
+        """
+        from multi_league.transformations.matchup.modules.playoff_config import round_weeks
+
+        prt = int(settings.get("playoff_round_type") or 0)
+        if prt == 0 and settings.get("has_multiweek_championship"):
+            prt = 2
+        rounds = round_weeks(
+            int(settings["playoff_teams"]), int(settings["playoff_start_week"]), int(settings["end_week"]), prt,
+        )
+        ps = int(settings["playoff_start_week"])
+        conn.execute(
+            f"UPDATE {matchup_table} SET playoff_round = NULL, is_championship = FALSE "
+            f"WHERE year = {year} AND week >= {ps} AND {self._db_filter()}"
+        )
+        names = {0: "championship", 1: "semifinal", 2: "quarterfinal"}
+        for number, (wk_start, wk_end) in enumerate(rounds, start=1):
+            offset = len(rounds) - number
+            label = names.get(offset, f"round_{number}")
+            conn.execute(
+                f"""
+                UPDATE {matchup_table}
+                SET playoff_round = '{label}', is_championship = {'TRUE' if offset == 0 else 'FALSE'}
+                WHERE year = {year}
+                  AND week BETWEEN {wk_start} AND {wk_end}
+                  AND COALESCE(TRY_CAST(is_playoffs AS INTEGER), 0) = 1
+                  AND COALESCE(TRY_CAST(is_consolation AS INTEGER), 0) = 0
+                  AND opponent IS NOT NULL AND TRIM(CAST(opponent AS VARCHAR)) <> ''
+                  AND {self._db_filter()}
+                """
+            )
+        logger.info(f"[bracket] {year}: in progress - labeled {len(rounds)} round(s) forward from week {ps}")
 
     def _shape_existing_playoff_bracket_sql(
         self,

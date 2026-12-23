@@ -902,3 +902,21 @@ def test_schedule_fetcher_marks_extra_postseason_pairings_as_consolation(tmp_pat
     assert gamma_row["consolation_round"] == "Consolation Semifinal"
     assert delta_row["is_playoffs"] is False
     assert delta_row["is_consolation"] is True
+
+
+def test_live_playoffs_end_week_is_the_brackets_last_week_not_the_current_week():
+    """studio 2026 wk15: end_week = last_scored_leg = 15 made the quarterfinals the 'championship'."""
+    league = _multiweek_championship_league()
+    league["status"] = "post_season"
+    league["season"] = "2026"
+    league["settings"] = {
+        **league["settings"], "playoff_teams": 6, "playoff_week_start": 15,
+        "playoff_round_type": 0, "last_scored_leg": 15,
+    }
+    live = fetch_sleeper_settings(_FakeSleeperClient(league), "live", year=2026)
+    assert live["end_week"] == 17
+
+    league["status"] = "complete"
+    league["settings"] = {**league["settings"], "last_scored_leg": 17}
+    done = fetch_sleeper_settings(_FakeSleeperClient(league), "done", year=2026)
+    assert done["end_week"] == 17  # a finished season still ends on its last scored week

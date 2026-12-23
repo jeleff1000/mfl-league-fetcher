@@ -218,6 +218,53 @@ def ensure_all_managers_have_playoff_rows(df: pd.DataFrame, data_directory: str 
     return df
 
 
+def _pending_first_round_byes(
+    df_year: pd.DataFrame, id_col: str, playoff_managers: set, playoff_start_week: int
+) -> tuple[set, int]:
+    """Bracket teams sitting out round 1 that have not played a playoff game yet.
+
+    Only while the season has no champion: a team with no postseason game whose
+    seed is better than every seed that played round 1 is in the bracket on a
+    bye. Once it plays round 2 its is_playoffs row identifies it as usual, so a
+    finished season never reaches this. Also returns the bracket size (round-1
+    teams + byes), 0 when there are no pending byes.
+    """
+    if "final_playoff_seed" not in df_year.columns or "opponent" not in df_year.columns:
+        return set(), 0
+    if "champion" in df_year.columns and pd.to_numeric(df_year["champion"], errors="coerce").eq(1).any():
+        return set(), 0
+
+    def flag(col: str) -> pd.Series:
+        if col not in df_year.columns:
+            return pd.Series(False, index=df_year.index)
+        return df_year[col].astype(str).str.strip().str.lower().isin({"1", "1.0", "true"})
+
+    weeks = pd.to_numeric(df_year["week"], errors="coerce")
+    played = df_year["opponent"].notna() & df_year["opponent"].astype(str).str.strip().ne("")
+    postseason_game = (weeks >= playoff_start_week) & played & (flag("is_playoffs") | flag("is_consolation"))
+    teams_with_game = set(df_year.loc[postseason_game, id_col].dropna())
+
+    regular = df_year[(weeks < playoff_start_week) & df_year["final_playoff_seed"].notna()].copy()
+    if regular.empty:
+        return set(), 0
+    regular["_week"] = pd.to_numeric(regular["week"], errors="coerce")
+    seeds = (
+        regular.sort_values("_week").groupby(id_col)["final_playoff_seed"].last().pipe(pd.to_numeric, errors="coerce")
+    )
+    first_round = df_year.loc[
+        (weeks == playoff_start_week) & played & flag("is_playoffs") & ~flag("is_consolation"), id_col
+    ].dropna().unique()
+    first_round_seeds = seeds.reindex(first_round)
+    if first_round_seeds.empty or first_round_seeds.isna().any():
+        return set(), 0
+    cutoff = first_round_seeds.min()
+    pending = {
+        team for team, seed in seeds.items()
+        if pd.notna(seed) and seed < cutoff and team not in teams_with_game and team not in playoff_managers
+    }
+    return pending, (len(first_round) + len(pending)) if pending else 0
+
+
 def hold_playoff_values_for_eliminated(
     df: pd.DataFrame,
     data_directory: str = None,
@@ -355,6 +402,15 @@ def hold_playoff_values_for_eliminated(
         # before the sim runs. Do NOT fall back to final_playoff_seed, which can
         # incorrectly include consolation-bracket managers.
         playoff_managers = set(df_year[df_year["is_playoffs"] == 1][_id_col].dropna().unique())
+        # A first-round bye team has no is_playoffs row until it plays round 2,
+        # so while its bye week was the latest week it was held as a
+        # non-playoff team and every odd was zeroed (pimps_and_ochos 2026 wk15:
+        # seeds 1-2 at 0% title odds, the field summing to 36%).
+        pending_byes, bracket_size = _pending_first_round_byes(df_year, _id_col, playoff_managers, playoff_start_week)
+        playoff_managers |= pending_byes
+        # A bye skips straight to the semifinal only in a three-round bracket
+        # (5-8 teams); in a 12-team bracket it skips to the quarterfinal.
+        pending_bye_reaches_semis = bool(pending_byes) and bracket_size <= 8
         season_has_quarterfinal = False
         if "playoff_round" in df_year.columns:
             season_has_quarterfinal = df_year["playoff_round"].fillna("").eq("quarterfinal").any()
@@ -454,7 +510,9 @@ def hold_playoff_values_for_eliminated(
 
             # Check if they had a bye (their first playoff game was semifinal, not quarterfinal)
             first_playoff_week = min(manager_playoff_rows["week"].tolist()) if len(manager_playoff_rows) > 0 else None
-            if first_playoff_week and first_playoff_week > playoff_start_week:
+            if manager in pending_byes:
+                manager_had_bye[manager] = True
+            elif first_playoff_week and first_playoff_week > playoff_start_week:
                 manager_had_bye[manager] = True
             elif (
                 season_has_quarterfinal
@@ -600,7 +658,7 @@ def hold_playoff_values_for_eliminated(
                     # Lock in only after quarterfinals are played (or if they had bye)
                     if "p_semis" in df.columns:
                         # If they had a bye, they auto-made semis from the start
-                        if had_bye:
+                        if had_bye and (manager not in pending_byes or pending_bye_reaches_semis):
                             df.at[idx, "p_semis"] = 100.0
                         # If they played in semis (or later), they made semis
                         elif sf_week and pw >= sf_week:

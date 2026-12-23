@@ -444,3 +444,56 @@ class TestHoldPlayoffValuesForEliminated:
         assert alice_playoff.iloc[0]["x8_win"] == 25.0
         assert alice_playoff.iloc[0]["x9_win"] == 50.0
         assert alice_playoff.iloc[0]["x10_win"] == 25.0
+
+
+def _live_six_team_bracket(champion_flag: bool = False):
+    """2026 wk15 of a 6-team bracket (2 byes): seeds 3-6 play, 1-2 sit out, 7-8 are out."""
+    rows = []
+    seeds = {f"S{i}": i for i in range(1, 9)}
+    for team, seed in seeds.items():
+        rows.append({
+            "year": 2026, "week": 14, "franchise_id": team, "manager": team, "opponent": "x",
+            "team_points": 100.0, "opponent_points": 90.0, "win": 1, "loss": 0,
+            "is_playoffs": 0, "is_consolation": 0, "is_bye_week": 0, "final_playoff_seed": seed,
+            "playoff_round": "", "champion": 0, "p_playoffs": 100.0 if seed <= 6 else 0.0,
+            "p_bye": 100.0 if seed <= 2 else 0.0, "p_semis": 50.0, "p_final": 30.0, "p_champ": 15.0,
+        })
+    games = {"S3": ("S6", 1), "S6": ("S3", 0), "S4": ("S5", 0), "S5": ("S4", 1)}
+    sim = {"S1": (100.0, 63.5, 36.0), "S2": (100.0, 52.5, 27.9), "S5": (100.0, 36.5, 13.4), "S3": (100.0, 47.5, 22.7)}
+    for team, seed in seeds.items():
+        opp, win = games.get(team, (None, None))
+        semis, final, champ = sim.get(team, (0.0, 0.0, 0.0))
+        rows.append({
+            "year": 2026, "week": 15, "franchise_id": team, "manager": team, "opponent": opp,
+            "team_points": 110.0 if win else (90.0 if opp else None), "opponent_points": 90.0 if win else 110.0,
+            "win": win if opp else 0, "loss": (1 - win) if opp else 0,
+            "is_playoffs": 1 if opp else 0, "is_consolation": 0, "is_bye_week": 0 if opp else 1,
+            "final_playoff_seed": seed, "playoff_round": "quarterfinal" if opp else "",
+            "champion": 1 if (champion_flag and team == "S1") else 0,
+            "p_playoffs": 100.0 if seed <= 6 else 0.0, "p_bye": 0.0, "p_semis": semis, "p_final": final, "p_champ": champ,
+        })
+    return pd.DataFrame(rows)
+
+
+@PATCH_LOAD
+def test_live_first_round_bye_teams_keep_their_simulated_title_odds(_mock):
+    """pimps_and_ochos 2026 wk15: the two bye teams were held as non-playoff teams at 0%."""
+    out = hold_playoff_values_for_eliminated(_live_six_team_bracket(), playoff_start_week=15, num_playoff_teams=6)
+    wk15 = out[out.week == 15].set_index("franchise_id")
+
+    assert wk15.loc["S1", "p_champ"] == 36.0 and wk15.loc["S2", "p_champ"] == 27.9
+    assert wk15.loc[["S1", "S2"], "p_bye"].tolist() == [100.0, 100.0]
+    assert wk15.loc[["S1", "S2"], "p_semis"].tolist() == [100.0, 100.0]
+    assert wk15.loc[["S4", "S6", "S7", "S8"], "p_champ"].tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert round(wk15["p_champ"].sum(), 1) == 100.0
+
+
+@PATCH_LOAD
+def test_a_season_with_a_champion_never_infers_pending_byes(_mock):
+    from multi_league.transformations.matchup.modules.playoff_holdover import _pending_first_round_byes
+
+    df = _live_six_team_bracket(champion_flag=True)
+    playoff = set(df[df.is_playoffs == 1].franchise_id)
+    assert _pending_first_round_byes(df, "franchise_id", playoff, 15) == (set(), 0)
+    pending, size = _pending_first_round_byes(_live_six_team_bracket(), "franchise_id", playoff, 15)
+    assert pending == {"S1", "S2"} and size == 6

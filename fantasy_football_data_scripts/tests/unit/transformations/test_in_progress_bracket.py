@@ -259,3 +259,38 @@ def test_completed_season_tracer_is_unchanged_by_the_live_pass():
         table="matchup",
     )
     assert result["champion"] == "S1"
+
+
+def test_live_sleeper_bracket_is_named_forward_and_stale_title_flags_are_cleared():
+    """studio 2026 wk15: the quarterfinals carried playoff_round 'championship' + is_championship."""
+    from multi_league.transformations.sql_enrichments import SQLEnrichments
+
+    conn = duckdb.connect()
+    conn.execute("CREATE SCHEMA public")
+    table = "public.matchup"
+    _table(conn, table)
+    _regular_season(conn, [f"S{i}" for i in range(1, 9)], table=table)
+    _game(conn, 15, "S3", "S6", 110, 90, table=table)
+    _game(conn, 15, "S4", "S5", 95, 99, table=table)
+    for team in ("S1", "S2", "S7", "S8"):
+        _sit_out(conn, 15, team, table=table)
+    for column, dtype in (("postseason", "INTEGER"), ("sacko", "INTEGER"), ("consolation_round", "VARCHAR")):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {dtype}")
+    # Provider tiers plus what the old labeler left behind.
+    conn.execute(f"UPDATE {table} SET is_playoffs = 1, is_consolation = 0, playoff_round = 'championship', is_championship = TRUE "
+                 "WHERE week = 15 AND opponent IS NOT NULL")
+    conn.execute(
+        "CREATE TABLE public.league_settings AS SELECT 'lg' AS db_name, 2026 AS year, 'sleeper' AS platform, "
+        "6 AS playoff_teams, 2 AS bye_teams, 15 AS playoff_start_week, 17 AS end_week, 8 AS num_teams"
+    )
+    conn.execute("CREATE TABLE public.league_rules AS SELECT 'lg' AS db_name, 'consolation_bracket' AS sacko_mode")
+
+    SQLEnrichments(db_name="lg", data_dir=tempfile.mkdtemp(), quick=True, conn=conn).shape_playoff_bracket_local()
+
+    rows = conn.execute(
+        f"SELECT franchise_id, is_playoffs, playoff_round, is_championship, champion FROM {table} "
+        "WHERE week = 15 ORDER BY franchise_id"
+    ).fetchall()
+    played = {r[0]: r[1:] for r in rows if r[0] in ("S3", "S4", "S5", "S6")}
+    assert set(played.values()) == {(1, "quarterfinal", False, None)}
+    assert all(r[3] is False or r[3] is None for r in rows)

@@ -312,6 +312,46 @@ def place_sections(w, form, spec_fallback, ed0):
     return (ed0, out) if placed else None
 
 
+ANCHOR_FIT = 0.0   # >0: stage 1 pilot S1A (12-23) - a panel fitting below this is registered from its printed anchors
+
+
+def anchor_align(R, RS, pimg, tot_tpl, ref_tot):
+    """S1A: the whole-image ECC can lock onto a wrong optimum (12-23: a 0.2-fit panel warped with its RUSHING section
+    pushed off the top and its right-hand columns cut off - no section placement can recover that). Vertical: the page's
+    TOTALS words vs the reference's (y_ref = a * y_page + b from the order-keeping pair of matches with the most inliers
+    within 20 px, 0.85 <= a <= 1.15, >= 3 inliers); horizontal: the column-rule profile correlated at scales around a.
+    Then ECC from that start. -> (M, cc) in align's convention, or None"""
+    ys = find_totals(pimg, tot_tpl, 0, pimg.shape[1] // 2)
+    if len(ys) < 3 or len(ref_tot) < 3:
+        return None
+    P, Q = np.array(ys, float), np.array(ref_tot, float)
+    best = None
+    for i in range(len(P)):
+        for j in range(i + 1, len(P)):
+            for k in range(len(Q)):
+                for l in range(k + 1, len(Q)):
+                    a = (Q[l] - Q[k]) / (P[j] - P[i])
+                    if not 0.85 <= a <= 1.15:
+                        continue
+                    b = Q[k] - a * P[i]
+                    d = np.abs((a * P + b)[:, None] - Q[None, :]).min(1)
+                    inl = d <= 20
+                    key = (int(inl.sum()), -float(d[inl].sum()))
+                    if best is None or key > best[0]:
+                        best = (key, a, b)
+    if best is None or best[0][0] < 3:
+        return None
+    _, a, b = best
+    ps = small(linemask(pimg))
+    sx, dx, _ = _best_profile(RS.sum(0), ps.sum(0), (1 / a) * np.linspace(0.95, 1.05, 21))
+    M = np.array([[sx, 0, dx], [0, 1 / a, -b / (a * DS)]], np.float32)
+    try:
+        cc, M = cv2.findTransformECC(RS, ps, M, cv2.MOTION_AFFINE, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-6), None, 5)
+    except cv2.error:
+        return None
+    return M, float(cc)
+
+
 def warp_full(img, M, shape):
     Fm = M.copy().astype(np.float64); Fm[:, 2] *= DS
     return cv2.warpAffine(img, Fm, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
@@ -511,6 +551,16 @@ class Form:
                 best = fits[di]       # edition d only by a clear margin (S1D on the test set, 12-23: panels fitting d
                                       # > 0.3 better proved 178 -> 316 columns, failed 91 -> 61; 0.05 - 0.3 better lost -
                                       # other printings pulled into d, and S1T's page placement no longer reaching them)
+            if ANCHOR_FIT and best[1] < ANCHOR_FIT and getattr(self, "tot_tpl", None):   # stage 1 pilot S1A
+                ri = next(i for i, f in enumerate(fits) if f is best)
+                if not hasattr(self, "_ref_tot"):
+                    self._ref_tot = {}
+                if ri not in self._ref_tot:
+                    R0 = self.refs[ri][0]
+                    self._ref_tot[ri] = find_totals(R0, self.tot_tpl, 0, R0.shape[1] // 2)
+                got = anchor_align(self.refs[ri][0], self.refs[ri][1], pimg, self.tot_tpl, self._ref_tot[ri])
+                if got is not None and got[1] > best[1]:
+                    best = (got[0], got[1], best[2])
             out.append((side, float(best[1]), warp_full(pimg, best[0], best[2])))
         return out
 
@@ -807,13 +857,14 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--anchorfit", type=float, default=ANCHOR_FIT, help="a panel fitting below this is registered from its TOTALS words + column rules (0 = off)")
     ap.add_argument("--panelfix", type=int, default=PANELFIX, help="1 = retry a page with no usable panels: border out, deskew, 180 degrees")
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
@@ -824,7 +875,7 @@ def main() -> int:
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix, a.anchorfit
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):

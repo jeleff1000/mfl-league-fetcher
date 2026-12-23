@@ -87,6 +87,8 @@ def main() -> int:
     ap.add_argument("--partition", required=True, choices=["a", "b", "all"]); ap.add_argument("--fold", type=int, required=True)
     ap.add_argument("--epochs", type=int, default=5); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--lr", type=float, default=1e-3, help="peak learning rate (a fine-tune pilot from the production reader: "
+                    "1e-4 - 1e-3 restarts a settled reader, -0.65 pts on the test set 12-22)")
     ap.add_argument("--clean", type=int, default=0, help="1 = printed rules out of every box first (crop_clean.py; the "
                     "grid worker's --clean reads the same kind of box)")
     a = ap.parse_args()
@@ -115,9 +117,9 @@ def main() -> int:
     print(f"partition {a.partition} fold {a.fold}: train {len(tr)}  held-out games {len(set(game[held]))}  test cells {len(te)}", flush=True)
     net = CRNN(); net.load_state_dict(torch.load(a.init, map_location="cpu"))
     BS = 64
-    opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-4); ctc = nn.CTCLoss(zero_infinity=True)
+    opt = torch.optim.AdamW(net.parameters(), a.lr, weight_decay=1e-4); ctc = nn.CTCLoss(zero_infinity=True)
     steps = a.epochs * ((len(tr) + BS - 1) // BS)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 1e-3, total_steps=steps, pct_start=0.15)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=steps, pct_start=0.15)
 
     def evaluate(ix=None):
         ix = te if ix is None else ix

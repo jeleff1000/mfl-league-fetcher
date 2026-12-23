@@ -38,6 +38,11 @@ on:
         required: false
         type: string
         default: "0"
+      lr:
+        description: "peak learning rate (1e-3 = the full retrain; a fine-tune pilot 1e-4)"
+        required: false
+        type: string
+        default: "1e-3"
       name_prefix:
         description: "artifact names pfra-fold-<prefix><partition><fold>: a pilot's models never land on the production fold dirs"
         required: false
@@ -96,7 +101,7 @@ jobs:
         run: |
           python scripts/pfra/fold_train.py --bundle bundle/fold_bundle.npz --init bundle/crnn_ed0.pt \
             --partition ${{ matrix.partition }} --fold ${{ matrix.fold }} --epochs ${{ inputs.epochs }} \
-            --threads "$(nproc)" --clean "${{ inputs.clean }}" --limit "${{ inputs.limit }}" --out out
+            --threads "$(nproc)" --clean "${{ inputs.clean }}" --limit "${{ inputs.limit }}" --lr "${{ inputs.lr }}" --out out
       - uses: actions/upload-artifact@v4
         with:
           name: pfra-fold-${{ inputs.name_prefix }}${{ matrix.partition }}${{ matrix.fold }}

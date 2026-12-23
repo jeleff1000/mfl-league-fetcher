@@ -218,30 +218,83 @@ def ensure_all_managers_have_playoff_rows(df: pd.DataFrame, data_directory: str 
     return df
 
 
+def _truthy_flags(rows: pd.DataFrame, column: str) -> pd.Series:
+    if column not in rows.columns:
+        return pd.Series(False, index=rows.index)
+    return rows[column].astype(str).str.strip().str.lower().isin({"1", "1.0", "true"})
+
+
+def played_first_round_field(
+    rows: pd.DataFrame,
+    seed_of: pd.Series,
+    playoff_teams: int | None,
+    playoff_start_week: int,
+    id_col: str = "franchise_id",
+) -> tuple[set, set]:
+    """Byes and out-of-bracket seeded teams, read from the first round as played.
+
+    ``rows`` are the season's matchup rows so far; ``seed_of`` maps team -> our
+    seed. Only what was played decides:
+    - a team with a bracket game in any week so far is in the bracket;
+    - a seeded team that played a non-bracket game in round 1 is out;
+    - the bye slots (bracket size minus round-1 bracket teams) go first to teams
+      that played a later bracket game, then to the idle seeded teams in seed
+      order; idle seeded teams left over are out.
+    Our seed order alone never decides a bye: platforms seed differently
+    (i_95_gridlock 2018: our 3-seed had the bye and won the title). Without a
+    known bracket size only the consolation evidence is used.
+    """
+    needed = {"week", id_col, "opponent", "is_playoffs"}
+    if rows is None or rows.empty or not needed <= set(rows.columns):
+        return set(), set()
+    weeks = pd.to_numeric(rows["week"], errors="coerce")
+    played = rows["opponent"].notna() & rows["opponent"].astype(str).str.strip().ne("")
+    bracket = played & _truthy_flags(rows, "is_playoffs") & ~_truthy_flags(rows, "is_consolation")
+    first = weeks.eq(int(playoff_start_week))
+    round_one = set(rows.loc[first & bracket, id_col].dropna())
+    if not round_one:
+        return set(), set()
+    in_bracket = set(rows.loc[(weeks >= int(playoff_start_week)) & bracket, id_col].dropna())
+    consolation_r1 = set(rows.loc[first & played & ~bracket, id_col].dropna())
+    seeds = pd.to_numeric(seed_of, errors="coerce").dropna()
+    if playoff_teams is None or int(playoff_teams) < len(round_one):
+        seeded = set(seeds.index)
+        return set(), (consolation_r1 & seeded) - in_bracket
+    seeded = {team for team, seed in seeds.items() if 1 <= seed <= int(playoff_teams)}
+    slots = int(playoff_teams) - len(round_one)
+    definite = in_bracket - round_one
+    idle = sorted(seeded - in_bracket - consolation_r1, key=lambda team: seeds.get(team, float("inf")))
+    byes = set(definite) | set(idle[: max(slots - len(definite), 0)])
+    out = seeded - round_one - byes - in_bracket
+    return byes, out
+
+
 def _pending_first_round_byes(
-    df_year: pd.DataFrame, id_col: str, playoff_managers: set, playoff_start_week: int
+    df_year: pd.DataFrame,
+    id_col: str,
+    playoff_managers: set,
+    playoff_start_week: int,
+    playoff_teams: int | None = None,
 ) -> tuple[set, int]:
     """Bracket teams sitting out round 1 that have not played a playoff game yet.
 
-    Only while the season has no champion: a team with no postseason game whose
-    seed is better than every seed that played round 1 is in the bracket on a
-    bye. Once it plays round 2 its is_playoffs row identifies it as usual, so a
-    finished season never reaches this. Also returns the bracket size (round-1
-    teams + byes), 0 when there are no pending byes.
+    Only while the season has no champion; once a bye team plays round 2 its
+    is_playoffs row identifies it as usual, so a finished season never reaches
+    this. Byes come from played_first_round_field when the bracket size is
+    known, else from teams seeded above every round-1 team. Also returns the
+    bracket size (round-1 teams + byes), 0 when there are no pending byes.
     """
     if "final_playoff_seed" not in df_year.columns or "opponent" not in df_year.columns:
         return set(), 0
     if "champion" in df_year.columns and pd.to_numeric(df_year["champion"], errors="coerce").eq(1).any():
         return set(), 0
 
-    def flag(col: str) -> pd.Series:
-        if col not in df_year.columns:
-            return pd.Series(False, index=df_year.index)
-        return df_year[col].astype(str).str.strip().str.lower().isin({"1", "1.0", "true"})
-
     weeks = pd.to_numeric(df_year["week"], errors="coerce")
     played = df_year["opponent"].notna() & df_year["opponent"].astype(str).str.strip().ne("")
-    postseason_game = (weeks >= playoff_start_week) & played & (flag("is_playoffs") | flag("is_consolation"))
+    postseason_game = (
+        (weeks >= playoff_start_week) & played
+        & (_truthy_flags(df_year, "is_playoffs") | _truthy_flags(df_year, "is_consolation"))
+    )
     teams_with_game = set(df_year.loc[postseason_game, id_col].dropna())
 
     regular = df_year[(weeks < playoff_start_week) & df_year["final_playoff_seed"].notna()].copy()
@@ -252,16 +305,21 @@ def _pending_first_round_byes(
         regular.sort_values("_week").groupby(id_col)["final_playoff_seed"].last().pipe(pd.to_numeric, errors="coerce")
     )
     first_round = df_year.loc[
-        (weeks == playoff_start_week) & played & flag("is_playoffs") & ~flag("is_consolation"), id_col
+        (weeks == playoff_start_week) & played & _truthy_flags(df_year, "is_playoffs")
+        & ~_truthy_flags(df_year, "is_consolation"), id_col
     ].dropna().unique()
     first_round_seeds = seeds.reindex(first_round)
     if first_round_seeds.empty or first_round_seeds.isna().any():
         return set(), 0
-    cutoff = first_round_seeds.min()
-    pending = {
-        team for team, seed in seeds.items()
-        if pd.notna(seed) and seed < cutoff and team not in teams_with_game and team not in playoff_managers
-    }
+    if playoff_teams is not None:
+        byes, _out = played_first_round_field(df_year, seeds, playoff_teams, playoff_start_week, id_col)
+        pending = {team for team in byes if team not in teams_with_game and team not in playoff_managers}
+    else:
+        cutoff = first_round_seeds.min()
+        pending = {
+            team for team, seed in seeds.items()
+            if pd.notna(seed) and seed < cutoff and team not in teams_with_game and team not in playoff_managers
+        }
     return pending, (len(first_round) + len(pending)) if pending else 0
 
 
@@ -406,7 +464,13 @@ def hold_playoff_values_for_eliminated(
         # so while its bye week was the latest week it was held as a
         # non-playoff team and every odd was zeroed (pimps_and_ochos 2026 wk15:
         # seeds 1-2 at 0% title odds, the field summing to 36%).
-        pending_byes, bracket_size = _pending_first_round_byes(df_year, _id_col, playoff_managers, playoff_start_week)
+        # The bracket size is the latest season's setting, so it only steers
+        # that season (the only one still in progress).
+        latest_year = int(df["year"].dropna().astype(int).max())
+        pending_byes, bracket_size = _pending_first_round_byes(
+            df_year, _id_col, playoff_managers, playoff_start_week,
+            playoff_teams=num_playoff_teams if year == latest_year else None,
+        )
         playoff_managers |= pending_byes
         # A bye skips straight to the semifinal only in a three-round bracket
         # (5-8 teams); in a 12-team bracket it skips to the quarterfinal.

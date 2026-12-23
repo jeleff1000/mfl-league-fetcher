@@ -497,3 +497,55 @@ def test_a_season_with_a_champion_never_infers_pending_byes(_mock):
     assert _pending_first_round_byes(df, "franchise_id", playoff, 15) == (set(), 0)
     pending, size = _pending_first_round_byes(_live_six_team_bracket(), "franchise_id", playoff, 15)
     assert pending == {"S1", "S2"} and size == 6
+
+
+def _round_one_rows(games, idle=(), consolation=(), later=()):
+    """First playoff week 15 rows: bracket games, idle teams, consolation games; later bracket games."""
+    rows = []
+    for a, b in games:
+        for team, opp in ((a, b), (b, a)):
+            rows.append({"week": 15, "franchise_id": team, "opponent": opp, "is_playoffs": 1, "is_consolation": 0})
+    for team in idle:
+        rows.append({"week": 15, "franchise_id": team, "opponent": None, "is_playoffs": 0, "is_consolation": 0})
+    for a, b in consolation:
+        for team, opp in ((a, b), (b, a)):
+            rows.append({"week": 15, "franchise_id": team, "opponent": opp, "is_playoffs": 0, "is_consolation": 1})
+    for week, a, b in later:
+        for team, opp in ((a, b), (b, a)):
+            rows.append({"week": week, "franchise_id": team, "opponent": opp, "is_playoffs": 1, "is_consolation": 0})
+    return pd.DataFrame(rows)
+
+
+def test_played_first_round_field_reads_the_bracket_not_our_seed_order():
+    from multi_league.transformations.matchup.modules.playoff_holdover import played_first_round_field
+
+    seeds = pd.Series({f"S{i}": i for i in range(1, 9)})
+    # the_12_disciples 2026: 3v7 and 4v5 played, our 6-seed on the consolation ladder.
+    rows = _round_one_rows([("S3", "S7"), ("S4", "S5")], idle=("S1", "S2"), consolation=[("S6", "S8")])
+    byes, out = played_first_round_field(rows, seeds[seeds <= 6], 6, 15)
+    assert byes == {"S1", "S2"} and out == {"S6"}
+
+    # make_dynasty 2026: three idle seeded teams for two bye slots -> the best two are byes.
+    rows = _round_one_rows([("S3", "S4"), ("S6", "S7")], idle=("S1", "S2", "S5"))
+    byes, out = played_first_round_field(rows, seeds[seeds <= 6], 6, 15)
+    assert byes == {"S1", "S2"} and out == {"S5"}
+
+    # cfc 2025: our 5-seed had the bye (it plays round 2), our 4-seed sat out -> 4 is out, not 5.
+    rows = _round_one_rows([("S2", "S3"), ("S7", "S8")], idle=("S1", "S4", "S5", "S6"),
+                           later=[(16, "S1", "S2"), (16, "S5", "S8")])
+    byes, out = played_first_round_field(rows, seeds[seeds <= 6], 6, 15)
+    assert byes == {"S1", "S5"} and out == {"S4", "S6"}
+
+    # i_95_gridlock 2018: our 3-seed sat out on a bye while our 2-seed played; two slots, two idle.
+    rows = _round_one_rows([("S2", "S6"), ("S4", "S5")], idle=("S1", "S3"))
+    byes, out = played_first_round_field(rows, seeds[seeds <= 6], 6, 15)
+    assert byes == {"S1", "S3"} and out == set()
+
+
+def test_played_first_round_field_without_a_bracket_size_only_trusts_consolation_games():
+    from multi_league.transformations.matchup.modules.playoff_holdover import played_first_round_field
+
+    seeds = pd.Series({f"S{i}": i for i in range(1, 9)})
+    rows = _round_one_rows([("S3", "S7"), ("S4", "S5")], idle=("S1", "S2"), consolation=[("S6", "S8")])
+    assert played_first_round_field(rows, seeds[seeds <= 6], None, 15) == (set(), {"S6"})
+    assert played_first_round_field(rows.iloc[0:0], seeds, 6, 15) == (set(), set())

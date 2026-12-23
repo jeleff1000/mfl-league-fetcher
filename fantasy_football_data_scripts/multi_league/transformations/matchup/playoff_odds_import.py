@@ -45,6 +45,7 @@ from transformations.matchup.modules.playoff_config import PlayoffConfig, DEFAUL
 from transformations.matchup.modules.playoff_holdover import (
     ensure_all_managers_have_playoff_rows,
     hold_playoff_values_for_eliminated,
+    played_first_round_field,
 )
 from transformations.matchup.modules.probability_normalization import (
     bye_advances_to_semis,
@@ -1939,6 +1940,21 @@ def calc_playoff_week_outputs(
         # Fallback to standings if no bracket data yet (pre-playoff simulation)
         playoff_qualifiers_set = set(playoff_teams)
 
+    # Once round 1 is on the books, the played bracket beats our seed order: a
+    # seeded team the bracket shows is not in it stays out of the field. Kept
+    # "alive", it held title odds that leaked out of the bracket
+    # (the_12_disciples 2026 wk15: ESPN's bracket had the 7-seed in round 1 and
+    # the 6-seed on the consolation ladder). Membership is fixed when the
+    # bracket is drawn, so the whole season's bracket games say who is in (a bye
+    # team shows up in round 2); results are never read from later weeks.
+    seeded_field = seeds.loc[seeds["made_playoffs"].astype(bool)].set_index(seed_id_col)["seed"]
+    _byes, provably_out = played_first_round_field(
+        df_season, seeded_field, num_playoff_teams, playoff_start_week, seed_id_col,
+    )
+    if provably_out and len(playoff_qualifiers_set - provably_out) == num_playoff_teams:
+        logger.info(f" [Played bracket] seeded teams outside it: {sorted(provably_out)}")
+        playoff_qualifiers_set = playoff_qualifiers_set - provably_out
+
     bracket_info = get_actual_playoff_matchups(
         df_to_date,
         week,
@@ -3266,7 +3282,12 @@ def process_parquet_files(
         )
         _prt = int(_prt_settings.get("playoff_round_type", 0)) if isinstance(_prt_settings, dict) else 0
         _ps_week = int(_prt_settings.get("playoff_start_week", 14)) if isinstance(_prt_settings, dict) else 14
-        _np_teams = int(_prt_settings.get("num_playoff_teams", 6)) if isinstance(_prt_settings, dict) else 6
+        # league_settings rows carry playoff_teams; num_playoff_teams was never
+        # present, so every league was held as a 6-team bracket.
+        _np_teams = (
+            int(_prt_settings.get("num_playoff_teams") or _prt_settings.get("playoff_teams") or 6)
+            if isinstance(_prt_settings, dict) else 6
+        )
 
         # Derive end_week for the most recent season
         if _prt > 0:

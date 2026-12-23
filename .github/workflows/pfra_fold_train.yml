@@ -28,6 +28,16 @@ on:
         required: false
         type: string
         default: "0"
+      init_tag:
+        description: "release holding crnn_ed0.pt to start from instead of the bundle's (a pilot fine-tunes the production reader)"
+        required: false
+        type: string
+        default: ""
+      limit:
+        description: "train on a random sample of this many boxes (0 = all) - a pilot"
+        required: false
+        type: string
+        default: "0"
       name_prefix:
         description: "artifact names pfra-fold-<prefix><partition><fold>: a pilot's models never land on the production fold dirs"
         required: false
@@ -71,6 +81,10 @@ jobs:
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/fold_bundle.npz" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/fold_bundle.npz"
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/crnn_ed0.pt" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/crnn_ed0.pt"
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/fold_bundle.json" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.bundle_tag }}/fold_bundle.json"
+          if [ -n "${{ inputs.init_tag }}" ]; then
+            curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "bundle/crnn_ed0.pt" "https://github.com/${{ github.repository }}/releases/download/${{ inputs.init_tag }}/crnn_ed0.pt"
+            echo "init from ${{ inputs.init_tag }}"
+          fi
           python - <<'EOF'
           import hashlib, json
           info = json.load(open("bundle/fold_bundle.json"))
@@ -82,7 +96,7 @@ jobs:
         run: |
           python scripts/pfra/fold_train.py --bundle bundle/fold_bundle.npz --init bundle/crnn_ed0.pt \
             --partition ${{ matrix.partition }} --fold ${{ matrix.fold }} --epochs ${{ inputs.epochs }} \
-            --threads "$(nproc)" --clean "${{ inputs.clean }}" --out out
+            --threads "$(nproc)" --clean "${{ inputs.clean }}" --limit "${{ inputs.limit }}" --out out
       - uses: actions/upload-artifact@v4
         with:
           name: pfra-fold-${{ inputs.name_prefix }}${{ matrix.partition }}${{ matrix.fold }}

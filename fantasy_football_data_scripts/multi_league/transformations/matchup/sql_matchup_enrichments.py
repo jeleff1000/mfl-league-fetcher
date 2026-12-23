@@ -3564,6 +3564,7 @@ class MatchupEnrichmentsMixin:
         """
         from multi_league.transformations.matchup.modules.playoff_bracket.bracket_tracer import (
             trace_championship_bracket_sql,
+            trace_in_progress_bracket_sql,
         )
 
         if not self._table_exists("matchup") or not self._table_exists("league_settings"):
@@ -3648,6 +3649,13 @@ class MatchupEnrichmentsMixin:
 
             existing_champion_ids = self._existing_champion_ids_sql(conn, matchup_table, year, int(ps))
             has_existing_tiers = self._has_existing_playoff_tiers_sql(conn, matchup_table, year, int(ps))
+            # Yahoo playoff flags are never kept from the provider, so Yahoo
+            # tiers without a champion can only be this step's own labels of a
+            # bracket still in progress: re-trace them as rounds are played, and
+            # never let them route the finished season away from the tracer.
+            is_yahoo = str(s.get("platform") or "").strip().lower() == "yahoo"
+            if is_yahoo and has_existing_tiers and not existing_champion_ids:
+                has_existing_tiers = False
             if existing_champion_ids and not has_existing_tiers:
                 logger.info(
                     f"[bracket] {year}: champion already exists but DDL bracket tiers are missing; "
@@ -3686,6 +3694,21 @@ class MatchupEnrichmentsMixin:
             if not self._season_complete_for_result_inference_sql(
                 conn, matchup_table, year, settings["end_week"], matchup_cols
             ):
+                if is_yahoo:
+                    try:
+                        live = trace_in_progress_bracket_sql(
+                            conn, year, settings, table=matchup_table, id_col=id_col, db_filter=self._db_filter(),
+                        )
+                    except Exception as exc:
+                        live = {}
+                        logger.warning(f"[bracket] {year}: in-progress trace failed: {exc}")
+                    if live.get("classifications"):
+                        total += 1
+                        logger.info(
+                            f"[bracket] {year}: in progress - {len(live['rounds'])} round(s) labeled, "
+                            f"alive={len(live['alive'])}"
+                        )
+                        continue
                 logger.info(f"[bracket] {year}: no champion yet and season is not complete; skipping inference")
                 continue
 

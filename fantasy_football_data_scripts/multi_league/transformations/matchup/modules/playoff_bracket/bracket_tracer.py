@@ -328,6 +328,158 @@ def trace_championship_bracket_sql(
     return result
 
 
+def _stored_regular_season_seeds(conn, table, year, playoff_start, id_col, db_filter="1=1") -> dict[str, int]:
+    """Each team's final_playoff_seed on its last regular-season row (may be the provider's)."""
+    try:
+        rows = conn.execute(
+            f"SELECT {id_col}, final_playoff_seed FROM {table} "
+            f"WHERE year = {year} AND week < {playoff_start} AND {id_col} IS NOT NULL "
+            f"AND final_playoff_seed IS NOT NULL AND {db_filter} ORDER BY week"
+        ).fetchall()
+    except Exception:
+        return {}
+    seeds = {str(r[0]): int(r[1]) for r in rows}
+    return seeds if len(set(seeds.values())) == len(seeds) else {}
+
+
+def trace_in_progress_bracket_sql(
+    conn,
+    year: int,
+    settings: dict,
+    table: str = "matchup",
+    id_col: str = "franchise_id",
+    db_filter: str = "1=1",
+) -> dict:
+    """Label the championship-bracket games of a bracket that is still being played.
+
+    The backward walk needs the final, so until it is played nothing labels the
+    played rounds and the consolation sweep claims every postseason game
+    (Yahoo keeps no provider playoff flags). This walks forward instead:
+
+    - the field is the top ``playoff_teams`` seeds, the top ``bye_teams`` of
+      them sitting out round 1;
+    - round 1 must be exactly the non-bye field playing each other, or nothing
+      is written (seeds tried: the completed-season tracer's, then the stored
+      final_playoff_seed, which may be the provider's own);
+    - a later game is a bracket game when both teams are still alive;
+    - losers drop out only once their round is fully played.
+
+    Writes is_playoffs / playoff_round (and is_championship once the final
+    round is reached) and clears is_consolation for the postseason so the
+    consolation tracer re-derives it. Never writes seeds, champion or bye rows.
+    """
+    settings = _normalise_settings(settings)
+    playoff_teams = int(settings["playoff_teams"])
+    bye_count = int(settings["bye_teams"])
+    playoff_start = int(settings["playoff_start_week"])
+    end_week = int(settings["end_week"])
+    prt = int(settings.get("playoff_round_type") or 0)
+    if prt == 0 and settings.get("has_multiweek_championship"):
+        prt = 2
+    if playoff_teams < 2:
+        return {}
+
+    opp_col = _pick_opp_col(conn, table, id_col)
+    rounds = _round_weeks(playoff_teams, playoff_start, end_week, prt)
+    played_weeks = {
+        int(r[0])
+        for r in conn.execute(
+            f"SELECT DISTINCT week FROM {table} WHERE year = {year} AND week >= {playoff_start} "
+            f"AND {id_col} IS NOT NULL AND {opp_col} IS NOT NULL AND team_points IS NOT NULL AND {db_filter}"
+        ).fetchall()
+    }
+    if not played_weeks:
+        return {}
+
+    def round_pairs(wk_start, wk_end):
+        return {tuple(sorted(p)) for p in _sql_pairs(conn, table, year, wk_start, wk_end, id_col, opp_col, db_filter)}
+
+    first_pairs = round_pairs(*rounds[0])
+    uses_median = bool(settings.get("uses_median_score") or settings.get("uses_median"))
+    candidates = []
+    traced = _sql_seeds(
+        conn, table, year, playoff_start, id_col, uses_median,
+        settings.get("playoff_seeding_rule"), settings.get("playoff_seeding_rule_by"), db_filter,
+    )
+    if traced and normalize_playoff_seeding_rule(
+        settings.get("playoff_seeding_rule"), settings.get("playoff_seeding_rule_by")
+    ) != POINTS_FIRST_SEEDING:
+        try:
+            traced = _division_seeds(conn, table, year, id_col, traced, playoff_teams, playoff_start, db_filter)
+        except Exception as exc:  # record order stands; round 1 still has to match it
+            logger.warning("[bracket] %s: in-progress division seeding skipped: %s", year, exc)
+    candidates.append(traced)
+    candidates.append(_stored_regular_season_seeds(conn, table, year, playoff_start, id_col, db_filter))
+
+    seeds = field = None
+    for candidate in candidates:
+        top = {t for t, s in candidate.items() if 1 <= s <= playoff_teams}
+        if len(top) != playoff_teams or sorted(candidate[t] for t in top) != list(range(1, playoff_teams + 1)):
+            continue
+        byes = {t for t in top if candidate[t] <= bye_count}
+        bracket = [p for p in first_pairs if p[0] in top or p[1] in top]
+        members = [t for p in bracket for t in p]
+        if all(a in top and b in top for a, b in bracket) and len(members) == len(set(members)) \
+                and set(members) == top - byes:
+            seeds, field = candidate, top
+            break
+    if field is None:
+        logger.info("[bracket] %s: in-progress round 1 does not match a seeded field; leaving it unlabeled", year)
+        return {}
+
+    alive = set(field)
+    classifications: dict[tuple[str, int], str] = {}
+    rounds_log = []
+    for r_num, (wk_start, wk_end) in enumerate(rounds, start=1):
+        if wk_start not in played_weeks:
+            break
+        bracket = [p for p in round_pairs(wk_start, wk_end) if p[0] in alive and p[1] in alive]
+        members = [t for p in bracket for t in p]
+        if not bracket or len(members) != len(set(members)):
+            break
+        for a, b in bracket:
+            for wk in range(wk_start, wk_end + 1):
+                classifications[(a, wk)] = "playoff"
+                classifications[(b, wk)] = "playoff"
+        rounds_log.append({"round": r_num, "weeks": (wk_start, wk_end), "pairs": bracket})
+        if not all(wk in played_weeks for wk in range(wk_start, wk_end + 1)):
+            break
+        winners = [_sql_winner(conn, table, year, a, b, wk_start, wk_end, id_col, opp_col, seeds, db_filter)
+                   for a, b in bracket]
+        if any(w is None for w in winners):
+            break
+        alive -= {b if w == a else a for (a, b), w in zip(bracket, winners)}
+
+    # Champion stays unknown (NULL) until the final is played; only this
+    # step's own labels are reset.
+    conn.execute(
+        f"UPDATE {table} SET is_playoffs = 0, is_consolation = 0, playoff_round = NULL "
+        f"WHERE year = {year} AND week >= {playoff_start} AND {db_filter}"
+    )
+    if classifications:
+        keys = ", ".join(f"({year}, '{_esc(t)}', {wk})" for t, wk in classifications)
+        conn.execute(
+            f"UPDATE {table} SET is_playoffs = 1 WHERE year = {year} AND {db_filter} "
+            f"AND (year, {id_col}, week) IN ({keys})"
+        )
+    num_rounds = len(rounds)
+    for entry in rounds_log:
+        offset = num_rounds - entry["round"]
+        label = {0: "championship", 1: "semifinal", 2: "quarterfinal"}.get(offset, f"round_{entry['round']}")
+        teams = ", ".join(f"'{_esc(t)}'" for p in entry["pairs"] for t in p)
+        wk_start, wk_end = entry["weeks"]
+        conn.execute(
+            f"UPDATE {table} SET playoff_round = '{label}' WHERE year = {year} "
+            f"AND week BETWEEN {wk_start} AND {wk_end} AND {id_col} IN ({teams}) AND {db_filter}"
+        )
+        if offset == 0:
+            conn.execute(
+                f"UPDATE {table} SET is_championship = TRUE WHERE year = {year} "
+                f"AND week BETWEEN {wk_start} AND {wk_end} AND {id_col} IN ({teams}) AND {db_filter}"
+            )
+    return {"classifications": classifications, "rounds": rounds_log, "alive": sorted(alive)}
+
+
 # Alias for backward compatibility
 trace_bracket_sql = trace_championship_bracket_sql
 

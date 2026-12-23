@@ -487,7 +487,9 @@ def season_division_evidence(season: pd.DataFrame | None, identity_col: str = "f
     needed = {"week", identity_col, "team_points", "opponent_points", "division_id", "is_playoffs"}
     if season is None or season.empty or not needed <= set(season.columns):
         return every
-    flags = pd.to_numeric(season["is_playoffs"], errors="coerce").fillna(0).astype(int) == 1
+    # Fly stores is_playoffs as BOOLEAN; rows fetched this run carry NULL, and
+    # fillna(0) on a nullable boolean raises, which aborted bracket tracing.
+    flags = season["is_playoffs"].astype(str).str.strip().str.lower().isin({"1", "1.0", "true"})
     weeks = pd.to_numeric(season["week"], errors="coerce")
     if not flags.any():
         return every

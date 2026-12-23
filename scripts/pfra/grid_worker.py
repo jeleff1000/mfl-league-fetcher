@@ -119,6 +119,7 @@ def align(ref_s, pan_s, s0):
     return M, cc
 
 
+D_MARGIN = 0.05      # edition d is taken only when it fits this much better than a / b / c (--dmargin)
 SECTIONS_FIT = 0.0   # >0: a panel fitting the template below this cc places each section by its printed TOTALS word and
                      # the page's own rules (form stage 1 pilot S1T, 12-23); 0 = the template's rows
 
@@ -433,9 +434,10 @@ class Form:
                 fits.append((M, cc, R.shape))
             di = getattr(self, "ref_d_index", None)
             best = max((f for i, f in enumerate(fits) if i != di), key=lambda f: f[1])
-            if di is not None and fits[di][1] > best[1] + 0.05:
-                best = fits[di]       # edition d only by a clear margin: real 1986-87 panels win by 0.2+, a panel of
-                                      # another printing that fits d by a hair keeps its own edition (smoke 12-23)
+            if di is not None and fits[di][1] > best[1] + D_MARGIN:
+                best = fits[di]       # edition d only by a clear margin (S1D on the test set, 12-23: panels fitting d
+                                      # > 0.3 better proved 178 -> 316 columns, failed 91 -> 61; 0.05 - 0.3 better lost -
+                                      # other printings pulled into d, and S1T's page placement no longer reaching them)
             out.append((side, float(best[1]), warp_full(pimg, best[0], best[2])))
         return out
 
@@ -732,13 +734,14 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
@@ -747,7 +750,7 @@ def main() -> int:
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):

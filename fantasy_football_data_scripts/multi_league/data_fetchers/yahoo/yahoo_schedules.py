@@ -426,6 +426,18 @@ def _derive_schedule_df_from_matchup_df(df: pd.DataFrame, year: int, manager_ove
     sched["manager_week"] = identity + "_" + year_key + "_" + week_key
     sched["manager_year"] = identity + "_" + year_key
 
+    # A team with no game that week is a BYE with no opponent identity, the
+    # same projection build_schedule_from_matchup publishes. Enrichment
+    # (enforce_postseason_flags) gives every team sitting out a playoff week
+    # such a row; left with a blank opponent, the refresh's identity check
+    # read it as an unresolved game and failed every later refresh.
+    if "is_bye_week" in df.columns:
+        bye = df["is_bye_week"].map(lambda v: str(v).strip().lower() in {"1", "1.0", "true"}).to_numpy()
+        sched.loc[bye, "opponent"] = "BYE"
+        for column in ("opponent_guid", "opponent_team_key"):
+            if column in sched.columns:
+                sched.loc[bye, column] = None
+
     # Placeholders for playoff flags (enrichment step fills these later)
     if "is_playoffs" not in sched.columns:
         sched["is_playoffs"] = 0

@@ -146,3 +146,34 @@ def test_rebinding_preserves_arbitrary_dataframe_indices():
     )
     assert result.opponent_franchise_id.tolist() == ["new-b", "new-a"]
     assert result.index.tolist() == [42, 42]
+
+
+def test_a_team_sitting_out_a_playoff_week_is_a_bye_not_an_unresolved_game():
+    """league_of_extraordinary_gents 2026 wk15: 7-team bracket, no consolation.
+
+    Enrichment gives each team without a playoff game a bye row (no opponent,
+    no team key). The refresh derives finished weeks from those rows; a blank
+    opponent failed the identity check on every refresh after the first.
+    """
+    from multi_league.data_fetchers.yahoo.yahoo_schedules import _derive_schedule_df_from_matchup_df
+
+    matchup = pd.DataFrame({
+        "year": [2026, 2026, 2026], "week": [15, 15, 15],
+        "team_key": ["470.l.1.t.3", "470.l.1.t.6", None],
+        "manager": ["Ruben", "Mars", "Nick"],
+        "manager_guid": ["g-ruben", "g-mars", None],
+        "team_name": ["Darth Raiders", "Hippie", "Globo Gym"],
+        "opponent": ["Mars", "Ruben", None],
+        "opponent_team_key": ["470.l.1.t.6", "470.l.1.t.3", None],
+        "franchise_id": ["f-ruben", "f-mars", "f-nick"],
+        "team_points": [151.75, 138.6, None], "opponent_points": [138.6, 151.75, None],
+        "is_bye_week": [False, False, True],
+    })
+    schedule = _derive_schedule_df_from_matchup_df(matchup, 2026, {})
+    resolved = resolve_active_schedule_franchise_ids(LocalDB(matchup), schedule, active_year=2026)
+
+    bye = resolved.loc[resolved["manager"].eq("Nick")].iloc[0]
+    assert bye["opponent"] == "BYE"
+    assert pd.isna(bye["opponent_franchise_id"])
+    assert bye["franchise_id"] == "f-nick"
+    assert resolved.loc[resolved["manager"].eq("Ruben"), "opponent_franchise_id"].tolist() == ["f-mars"]

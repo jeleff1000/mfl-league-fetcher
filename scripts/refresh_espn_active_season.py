@@ -822,6 +822,7 @@ def _merge_active_payloads(
             league=league,
             box_scores_by_week=box_scores_by_week,
             raw_schedules_by_week=final_schedule_graphs,
+            playoff_start_week=playoff_start_week,
         )
         for week in final_matchup_weeks:
             weekly_matchups = (

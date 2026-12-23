@@ -364,6 +364,7 @@ def fetch_espn_matchups_modern(
     league=None,
     box_scores_by_week: dict[int, list] | None = None,
     raw_schedules_by_week: dict[int, list[dict]] | None = None,
+    playoff_start_week: int | None = None,
 ) -> pd.DataFrame | None:
     """
     Fetch matchups for 2019+ using box_scores.
@@ -387,10 +388,16 @@ def fetch_espn_matchups_modern(
         return None
 
     if getattr(league, "_uses_league_history", False):
-        return fetch_espn_matchups_legacy(ctx, year, weeks=weeks, client=client, league=league)
+        return fetch_espn_matchups_legacy(
+            ctx, year, weeks=weeks, client=client, league=league, playoff_start_week=playoff_start_week,
+        )
 
     max_weeks = _get_max_weeks(year)
-    playoff_start = _detect_playoff_start(ctx, year)
+    # The caller's settings (the refresh fetches them from ESPN) beat the
+    # cached-file / era default: a week-16 playoff start defaulted to 15 and
+    # week 15's regular-season games came back as playoff games
+    # (superleague_v2_0 2026).
+    playoff_start = int(playoff_start_week) if playoff_start_week else _detect_playoff_start(ctx, year)
     playoff_seed_map = _get_playoff_seed_map(client, year)
 
     # Respect end_week from league settings to avoid fetching consolation weeks
@@ -721,6 +728,7 @@ def fetch_espn_matchups_legacy(
     *,
     client=None,
     league=None,
+    playoff_start_week: int | None = None,
 ) -> pd.DataFrame | None:
     """
     Fetch pre-2019 or provider-archived matchups using scoreboard.
@@ -741,7 +749,11 @@ def fetch_espn_matchups_legacy(
         return None
 
     max_weeks = _get_max_weeks(year)
-    playoff_start = _detect_playoff_start(ctx, year)
+    # The caller's settings (the refresh fetches them from ESPN) beat the
+    # cached-file / era default: a week-16 playoff start defaulted to 15 and
+    # week 15's regular-season games came back as playoff games
+    # (superleague_v2_0 2026).
+    playoff_start = int(playoff_start_week) if playoff_start_week else _detect_playoff_start(ctx, year)
     playoff_seed_map = _get_playoff_seed_map(client, year)
 
     # Respect end_week from league settings to avoid fetching consolation weeks
@@ -1070,6 +1082,7 @@ def fetch_espn_matchups(
     league=None,
     box_scores_by_week: dict[int, list] | None = None,
     raw_schedules_by_week: dict[int, list[dict]] | None = None,
+    playoff_start_week: int | None = None,
 ) -> pd.DataFrame | None:
     """
     Fetch matchups for a single year, choosing modern or legacy path.
@@ -1090,6 +1103,7 @@ def fetch_espn_matchups(
             league=league,
             box_scores_by_week=box_scores_by_week,
             raw_schedules_by_week=raw_schedules_by_week,
+            playoff_start_week=playoff_start_week,
         )
     else:
         return fetch_espn_matchups_legacy(
@@ -1098,6 +1112,7 @@ def fetch_espn_matchups(
             weeks=weeks,
             client=client,
             league=league,
+            playoff_start_week=playoff_start_week,
         )
 
 

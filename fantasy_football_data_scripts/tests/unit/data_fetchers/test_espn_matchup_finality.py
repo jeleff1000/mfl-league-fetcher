@@ -229,3 +229,19 @@ def test_championship_subset_uses_outcomes_not_entire_league_inventory(provider,
     assert (frame is not None) is final
     if final:
         assert len(frame) == 2
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_refresh_playoff_start_keeps_week_15_regular_season(provider, archive, monkeypatch):
+    """superleague_v2_0 2026: playoffs start week 16, but a refresh has no cached settings file,
+    so the era default (15) turned week 15's regular-season games into playoff games."""
+    ctx, _, _, _ = provider(
+        {15: [schedule_row(period=15)]}, archive=archive, current_period=16, scoring_period=16,
+    )
+    ctx.playoff_start_week = None
+    monkeypatch.setattr("multi_league.data_fetchers.espn.espn_league_settings.load_espn_settings", lambda *_: None)
+
+    frame = espn_matchups.fetch_espn_matchups(ctx, 2026, weeks=[15], playoff_start_week=16)
+
+    assert frame["is_playoffs"].astype(int).tolist() == [0, 0]
+    assert frame["is_consolation"].astype(int).tolist() == [0, 0]

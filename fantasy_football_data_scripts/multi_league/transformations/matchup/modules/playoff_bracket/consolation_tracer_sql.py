@@ -257,6 +257,10 @@ def trace_consolation_sql(
             # the platform did not rank keep the inferred order.
             provider = _provider_placements(conn, table, year, id_col, placements, db_filter)
             if provider is not None:
+                played_champion = next((team for team, rank in placements.items() if rank == 1), None)
+                official_champion = next((team for team, rank in provider.items() if rank == 1), None)
+                if official_champion is not None and official_champion != played_champion:
+                    _move_champion(conn, table, year, id_col, official_champion, db_filter)
                 placements = provider
             _write_placement_ranks(conn, table, year, id_col, placements, db_filter)
 
@@ -1209,6 +1213,28 @@ def _loser_path_sacko_candidate(conn, table, year, id_col, opp_col, db_filter: s
     return latest[0]["loser"]
 
 
+def _championship_finalists(conn, table, year, id_col, db_filter: str = "1=1") -> set[str]:
+    """Teams with a played title-game row this season."""
+    try:
+        rows = conn.execute(
+            f"SELECT DISTINCT CAST({id_col} AS VARCHAR) FROM {table} WHERE year = {year} AND {db_filter} "
+            f"AND COALESCE(TRY_CAST(is_championship AS INTEGER), 0) = 1 AND {id_col} IS NOT NULL"
+        ).fetchall()
+    except Exception:
+        return set()
+    return {str(row[0]) for row in rows}
+
+
+def _move_champion(conn, table, year, id_col, champion_id: str, db_filter: str = "1=1") -> None:
+    """Put the champion flag on ``champion_id``'s title-game rows only."""
+    conn.execute(f"UPDATE {table} SET champion = 0 WHERE year = {year} AND {db_filter} AND COALESCE(champion, 0) = 1")
+    conn.execute(
+        f"UPDATE {table} SET champion = 1 WHERE year = {year} AND {db_filter} "
+        f"AND CAST({id_col} AS VARCHAR) = '{champion_id.replace(chr(39), chr(39) * 2)}' "
+        f"AND COALESCE(TRY_CAST(is_championship AS INTEGER), 0) = 1"
+    )
+
+
 def _provider_placements(
     conn, table, year, id_col, inferred: dict[str, int], db_filter: str = "1=1"
 ) -> dict[str, int] | None:
@@ -1240,10 +1266,21 @@ def _provider_placements(
         logger.warning(f"[consolation] {year}: provider final ranks are not a valid ranking; ignoring them")
         return None
     champion = next((team for team, rank in inferred.items() if rank == 1), None)
-    if champion is not None and champion in provider and provider[champion] != 1:
+    provider_first = next((team for team, rank in provider.items() if rank == 1), None)
+    # The platform's official result beats the points: a commissioner decision
+    # or league rule can hand the title to the other finalist
+    # (playing_for_keeps_league 2023: Sleeper's bracket crowned the team that
+    # scored less in the final). A 1st place outside the played final is bad data.
+    official_other_finalist = (
+        champion is not None and provider_first is not None and provider_first != champion
+        and {champion, provider_first} <= _championship_finalists(conn, table, year, id_col, db_filter)
+    )
+    if official_other_finalist:
+        logger.info(f"[consolation] {year}: the platform's official champion is the other finalist; following it")
+    elif champion is not None and champion in provider and provider[champion] != 1:
         logger.warning(f"[consolation] {year}: provider ranks the played champion {provider[champion]}; ignoring them")
         return None
-    if champion is not None and champion not in provider and 1 in ranks:
+    elif champion is not None and champion not in provider and 1 in ranks:
         logger.warning(f"[consolation] {year}: provider gives 1st to a team that did not win the title; ignoring them")
         return None
     open_ranks = sorted(set(range(1, n + 1)) - set(ranks))

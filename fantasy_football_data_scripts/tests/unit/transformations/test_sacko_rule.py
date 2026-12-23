@@ -117,13 +117,26 @@ def test_without_provider_ranks_the_tracer_keeps_its_own_inference():
     assert result["sacko"] == max(result["placements"], key=result["placements"].get)
 
 
-def test_provider_ranks_that_disagree_on_the_champion_are_not_trusted():
-    bad = dict(ESPN_FINAL, T1=2, T2=1)
+def test_the_platforms_official_champion_wins_when_it_is_the_other_finalist():
+    """playing_for_keeps_league 2023: Sleeper's bracket crowned the finalist who scored less."""
+    official = dict(ESPN_FINAL, T1=2, T2=1)
+    conn, settings = _good_old_boys_2023(official)
+
+    result = trace_consolation_sql(conn, YEAR, settings, table="matchup", id_col="franchise_id")
+
+    assert result["placements"]["T2"] == 1 and result["placements"]["T1"] == 2
+    champions = conn.execute("SELECT DISTINCT franchise_id, week FROM matchup WHERE champion = 1").fetchall()
+    assert champions == [("T2", 17)]
+
+
+def test_a_first_place_outside_the_played_final_is_not_trusted():
+    bad = dict(ESPN_FINAL, T1=3, T3=1)
     conn, settings = _good_old_boys_2023(bad)
 
     result = trace_consolation_sql(conn, YEAR, settings, table="matchup", id_col="franchise_id")
 
     assert result["placements"]["T1"] == 1
+    assert conn.execute("SELECT DISTINCT franchise_id FROM matchup WHERE champion = 1").fetchall() == [("T1",)]
 
 
 def test_partial_provider_ranks_fill_the_rest_from_the_tracer():

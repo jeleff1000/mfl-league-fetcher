@@ -157,6 +157,13 @@ class SQLEnrichments(
             ("enforce_postseason_flags", self.enforce_postseason_flags),
             ("dedup_matchup_publish_identity_post_postseason", self.dedup_matchup_publish_identity),
             ("normalize_matchup_flags", self.normalize_matchup_flags),
+            # Median wins count in the standings (Sleeper/ESPN/Yahoo H2H+median),
+            # and the pre-bracket pass is where a fresh import freezes each
+            # team's final_playoff_seed. Without this the medians did not exist
+            # yet, so median leagues froze head-to-head-only seeds that every
+            # later pass preserved (make_dynasty_great_again 2026: our 7-seed was
+            # Sleeper's 4-seed).
+            ("compute_league_weekly_stats_pre_bracket", self.compute_league_weekly_stats),
             ("cumulative_records_pre_bracket", self.cumulative_records),
             ("shape_playoff_bracket_local", self.shape_playoff_bracket_local),
             ("shape_consolation_bracket_local", self.shape_consolation_bracket_local),

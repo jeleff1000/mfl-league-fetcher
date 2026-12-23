@@ -173,7 +173,37 @@ def _rules(w, x0, x1, y0, y1):
 ORDER = ["RUSHING", "PASSING", "PASS RECEIVING", "INTERCEPTIONS", "PUNTING", "PUNT RETURNS", "KICKOFF RETURNS", "FUMBLES"]
 
 
-def find_titles(w, title_tpl, x0, x1, thr=0.6):
+PAIRS = [("PASSING", "PASS RECEIVING"), ("PUNTING", "PUNT RETURNS")]
+
+
+def _cols_ok(w, v, ra, rb):
+    """the vertical rules printed across the totals row [ra, rb] over the section's value columns number its columns + 1
+    (+-1): a section placed under the wrong title has another column count"""
+    L = v["lines"]; x0, x1 = max(0, int(L[1]) - 25), min(w.shape[1], int(L[-1]) + 25)
+    band = (w[ra + 1:rb, x0:x1] < 130).astype(np.uint8)
+    if band.shape[0] < 10:
+        return False
+    # a printed rule crosses the WHOLE row (90%); a written '1' in the totals does not touch both edges
+    vm = cv2.morphologyEx(band, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(0.9 * band.shape[0]))))
+    on = vm.any(0)
+    n = int(np.sum(on[1:] & ~on[:-1]) + on[0])
+    return abs(n - (len(L) - 1)) <= 1
+
+
+def _score_at(strip, tpls, y, s):
+    """the best match of tpls in the strip rows around y (half-resolution strip, y in its rows)"""
+    best = -1.0
+    for T in tpls:
+        for sc in (0.9, 1.0, 1.1):
+            t = cv2.resize(T, None, fx=s * sc, fy=s * sc, interpolation=cv2.INTER_AREA)
+            a = max(0, y - t.shape[0] // 2 - 8); b = min(strip.shape[0], y + t.shape[0] // 2 + 8 + 1)
+            if b - a <= t.shape[0] or t.shape[1] + 2 >= strip.shape[1]:
+                continue
+            best = max(best, float(cv2.matchTemplate(strip[a:b], t, cv2.TM_CCOEFF_NORMED).max()))
+    return best
+
+
+def find_titles(w, title_tpl, x0, x1, thr=0.6, full=None):
     """section titles on the panel: every row where some title template matches >= thr (NMS 40 px), labelled by the
     template that matches BEST there ('PASSING' vs 'PASS RECEIVING', 'PUNTING' vs 'PUNT RETURNS' compete), kept only
     while the labels follow the form's order -> {section: y}"""
@@ -200,6 +230,9 @@ def find_titles(w, title_tpl, x0, x1, thr=0.6):
     out, last = {}, -1
     for y in sorted(peaks):
         j = int(prof[:, y].argmax()); n = names[j]
+        pair = next((pr for pr in PAIRS if n in pr), None)
+        if pair and full:                            # a confusable pair: the whole words decide at this spot
+            n = max(pair, key=lambda m: _score_at(strip, full.get(m, []), y, s))
         k = ORDER.index(n)
         if k > last and n not in out:
             out[n] = int(y / s); last = k
@@ -223,7 +256,7 @@ def place_sections(w, form, spec_fallback, ed0):
     tys = find_totals(w, form.tot_tpl, xs0 - 40, xs1 + 40)
     if not tys:
         return None
-    titles = find_titles(w, form.title_tpl, xs0 - 40, xs1 + 40)
+    titles = find_titles(w, form.title_tpl, xs0 - 40, xs1 + 40, full=getattr(form, 'title_full', None))
     if not titles:
         return None
     own = {}
@@ -273,7 +306,7 @@ def place_sections(w, form, spec_fallback, ed0):
                 top = r
             else:
                 break
-        if rows and top <= titles[sname] + 75:        # the rows reach up to the title: the whole section is placed
+        if rows and top <= titles[sname] + 75 and _cols_ok(w, v, ra, rb):   # whole section, its own column count
             v2 = dict(v); v2["rows"] = sorted(rows); v2["total"] = (ra, rb); out[sname] = v2; placed += 1
     return (ed0, out) if placed else None
 
@@ -337,16 +370,23 @@ class Form:
             rc = cv2.imread(str(md / "ref_c.png"), 0); self.refs.append((rc, small(linemask(rc))))
             self.specs["c"] = build_map(json.load(open(md / "tpl_rows_c.json")), C_MAP); eds.append("c")
         self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in eds}
-        self.tot_tpl, self.title_tpl = [], {}
+        self.tot_tpl, self.title_tpl, self.title_full = [], {}, {}
         if SECTIONS_FIT:                 # each reference printing's TITLE words (the header row's name cell, above the
             pairs = [(self.refs[0][0], "a"), (self.refs[0][0], "b")] + ([(self.refs[1][0], "c")] if "c" in eds else [])
             for R, e in pairs:                                                        # first body row) - per section
                 prev_b = None
                 for sname, v in self.specs[e].items():
                     L = v["lines"]; r0 = int(v["rows"][0][0]); hb = r0 - 70 if prev_b is None else int(prev_b)
-                    t = _tight(R[hb + 4:r0 - 3, int(L[0]) + 4:int((L[0] + L[1]) / 2)])
+                    t = _tight(R[hb + 4:r0 - 3, int(L[0]) + 4:int((L[0] + L[1]) / 2)])   # half word: finds titles
                     if t is not None and t.shape[0] > 8 and t.shape[1] > 30:
                         self.title_tpl.setdefault(sname, []).append(t)
+                    cell = R[hb + 4:r0 - 3, int(L[0]) + 4:int(L[1]) - 4].copy()           # whole word: decides pairs
+                    ink = (cell < 130).astype(np.uint8)          # printed rules out: only the title's letters stay
+                    for kern in ((max(15, cell.shape[1] // 3), 1), (1, max(10, cell.shape[0] - 6))):
+                        cell[cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, kern)) > 0] = 255
+                    t = _tight(cell)
+                    if t is not None and t.shape[0] > 8 and t.shape[1] > 30:
+                        self.title_full.setdefault(sname, []).append(t)
                     prev_b = v["total"][1]
         if SECTIONS_FIT:                 # the printed TOTALS word of every section's totals row, every reference printing
             seen = set()

@@ -108,6 +108,16 @@ def rows_for_game(
 ) -> list[dict]:
     if not game.get("away") or not game.get("home"):
         return []
+    # A game Fleaflicker never scored - not final, no result, 0-0 - was not
+    # played (fleaflicker_public_311150 2010 wk16: listed after the season
+    # ended, every slot still "yet to play"). Stored, it was a 0-0 no-result.
+    unplayed = (
+        not _flag(game.get("isFinalScore"))
+        and not game.get("homeResult") and not game.get("awayResult")
+        and score_value(game.get("homeScore")) == 0 and score_value(game.get("awayScore")) == 0
+    )
+    if unplayed:
+        return []
     return [
         _side_row(
             year=year,

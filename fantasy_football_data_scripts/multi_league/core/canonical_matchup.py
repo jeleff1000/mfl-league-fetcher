@@ -434,7 +434,10 @@ def apply_playoff_outcomes(rows: list[dict]) -> None:
     else:
         champion_fid = max(pairing, key=lambda fid: (wins.get(fid, 0), totals.get(fid, 0.0)))
     for r in leg_rows:
-        r["is_championship"] = 1
+        # Keep the row's own flag type: Fleaflicker rows carry booleans, and a
+        # 1 among them made a mixed column DuckDB refused to load (every
+        # Fleaflicker full import failed at matchup save).
+        r["is_championship"] = True if isinstance(r.get("is_championship"), bool) else 1
         if r["franchise_id"] == champion_fid:
             r["champion"] = 1
 

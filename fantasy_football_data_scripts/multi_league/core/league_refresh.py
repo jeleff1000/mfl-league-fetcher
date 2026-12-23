@@ -1723,6 +1723,17 @@ def resolve_active_schedule_franchise_ids(
         if "year" in frame.columns:
             years = pd.to_numeric(frame["year"], errors="coerce")
             frame = frame.loc[years.eq(int(active_year))].copy()
+        # A no-game row (enforce_postseason_flags' playoff bye) is not a played
+        # game and carries the canonical id, while refetched weeks carry the
+        # provider's. At the same priority it made every bye team's name
+        # ambiguous on a full-season refresh (pimps_and_ochos 2026 wk15), so it
+        # only fills teams no played row identifies.
+        no_game = pd.Series(False, index=frame.index)
+        if table_name == "matchup":
+            if "opponent" in frame.columns:
+                no_game |= frame["opponent"].isna()
+            if "is_bye_week" in frame.columns:
+                no_game |= frame["is_bye_week"].astype(str).str.strip().str.lower().isin({"1", "1.0", "true"})
         columns = [
             column for column in ("team_key", "manager_guid", "team_name", "manager", "franchise_id")
             if column in frame.columns
@@ -1734,6 +1745,7 @@ def resolve_active_schedule_franchise_ids(
                 weeks = pd.to_numeric(frame["week"], errors="coerce")
                 hydrated = ~weeks.isin(fetched)
                 witness.loc[hydrated.to_numpy(), "_identity_priority"] = identity_priority + 2
+            witness.loc[no_game.to_numpy(), "_identity_priority"] = 9
             witnesses.append(witness)
     identity_source = None
     if not witnesses:

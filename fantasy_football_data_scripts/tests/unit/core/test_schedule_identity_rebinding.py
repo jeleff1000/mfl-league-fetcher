@@ -177,3 +177,29 @@ def test_a_team_sitting_out_a_playoff_week_is_a_bye_not_an_unresolved_game():
     assert pd.isna(bye["opponent_franchise_id"])
     assert bye["franchise_id"] == "f-nick"
     assert resolved.loc[resolved["manager"].eq("Ruben"), "opponent_franchise_id"].tolist() == ["f-mars"]
+
+
+def test_a_full_season_refresh_resolves_bye_rows_through_the_refetched_identities():
+    """pimps_and_ochos 2026: every week refetched (native ids) + a stored bye row (canonical id)."""
+    from multi_league.data_fetchers.yahoo.yahoo_schedules import _derive_schedule_df_from_matchup_df
+
+    matchup = pd.DataFrame({
+        "year": [2026] * 5, "week": [14, 14, 15, 15, 15],
+        "team_key": ["470.l.1.t.1", "470.l.1.t.2", "470.l.1.t.3", "470.l.1.t.4", None],
+        "manager": ["Baker", "Alex", "Neal", "Greg", "Baker"],
+        "manager_guid": [None] * 5,
+        "team_name": ["The Bakery", "Ladd", "Pickle", "Olave", "The Bakery"],
+        "opponent": ["Alex", "Baker", "Greg", "Neal", None],
+        "opponent_team_key": ["470.l.1.t.2", "470.l.1.t.1", "470.l.1.t.4", "470.l.1.t.3", None],
+        # refetched rows carry the provider-native id; the stored bye row the canonical one
+        "franchise_id": ["yh-nick-baker", "yh-nick-alex", "yh-nick-neal", "yh-nick-greg", "74AU42CANON"],
+        "is_bye_week": [False, False, False, False, True],
+    })
+    schedule = _derive_schedule_df_from_matchup_df(matchup, 2026, {})
+    resolved = resolve_active_schedule_franchise_ids(
+        LocalDB(matchup), schedule, active_year=2026, fetched_weeks=(14, 15),
+    )
+
+    bye = resolved.loc[resolved["week"].eq(15) & resolved["manager"].eq("Baker")].iloc[0]
+    assert bye["franchise_id"] == "yh-nick-baker"
+    assert bye["opponent"] == "BYE"

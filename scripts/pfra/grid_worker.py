@@ -388,7 +388,17 @@ class Form:
                     if t is not None and t.shape[0] > 8 and t.shape[1] > 30:
                         self.title_full.setdefault(sname, []).append(t)
                     prev_b = v["total"][1]
-        if SECTIONS_FIT:                 # the printed TOTALS word of every section's totals row, every reference printing
+        sp = md / "sections_tpl.npz"
+        if SECTIONS_FIT and sp.exists():   # S1T4 (12-23): templates harvested from OTHER printings' pages (the reference
+            z = np.load(sp)                # printing's own included) replace the reference-only sets
+            self.title_tpl, self.title_full, self.tot_tpl = {}, {}, []
+            for k in z.files:
+                kind, rest = k.split("_", 1)
+                if kind == "totals":
+                    self.tot_tpl.append(z[k])
+                else:
+                    (self.title_tpl if kind == "half" else self.title_full).setdefault(rest.rsplit("_", 1)[0], []).append(z[k])
+        if SECTIONS_FIT and not sp.exists():   # the printed TOTALS word of every section's totals row, every reference printing
             seen = set()
             for R, e in [(self.refs[0][0], "a"), (self.refs[0][0], "b")] + ([(self.refs[1][0], "c")] if "c" in eds else []):
                 for v in self.specs[e].values():

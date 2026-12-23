@@ -489,3 +489,25 @@ def test_unrelated_sleeper_draft_error_still_fails_closed():
 def test_future_schedule_boundary_comes_from_sleeper_not_requested_ceiling(settings, expected):
     from refresh_sleeper_active_season import _sleeper_future_schedule_weeks
     assert _sleeper_future_schedule_weeks({"settings": settings}, regular_season_end=8) == expected
+
+
+def test_playoff_rosters_sleeper_lists_without_a_matchup_are_the_idle_team_weeks():
+    """studio 2026 wk15: two byes each bracket; Sleeper lists them with matchup_id null."""
+    from refresh_sleeper_active_season import _sleeper_idle_playoff_team_weeks
+
+    class Client:
+        calls: list[int] = []
+
+        def get_league_matchups(self, league_id, week):
+            self.calls.append(week)
+            return [
+                {"roster_id": 1, "matchup_id": 1}, {"roster_id": 2, "matchup_id": 1},
+                {"roster_id": 5, "matchup_id": None}, {"roster_id": 10, "matchup_id": None},
+                {"roster_id": None, "matchup_id": None},
+            ]
+
+    client = Client()
+    idle = _sleeper_idle_playoff_team_weeks(client, "L", weeks=[13, 14, 15], playoff_start_week=15)
+
+    assert idle == ((15, "10"), (15, "5"))
+    assert client.calls == [15]  # regular-season weeks never declare a team idle

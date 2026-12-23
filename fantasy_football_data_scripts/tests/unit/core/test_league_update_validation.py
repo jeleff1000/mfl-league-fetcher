@@ -1092,6 +1092,35 @@ def test_tabular_scope_accepts_explicit_null_id_bye_rows_when_present():
     assert receipt["matchup_team_weeks"] == 4
 
 
+def test_tabular_scope_lets_teams_the_provider_lists_without_a_playoff_game_be_absent():
+    """studio 2026 wk15: Sleeper lists byes / teams out of both brackets with matchup_id null."""
+    values = _tabular_scope()
+    values["rosters"] = pd.concat([values["rosters"], pd.DataFrame([
+        {"year": 2026, "week": 1, "team_key": "3", "sleeper_player_id": "p3"},
+        {"year": 2026, "week": 1, "team_key": "4", "sleeper_player_id": "p4"},
+    ])], ignore_index=True)
+    for name in ("rosters", "matchups", "schedule"):
+        values[name]["week"] = 15
+
+    def run(idle):
+        return validate_tabular_active_scope(
+            provider="sleeper", league_id="s26", season=2026,
+            expected_team_ids=("1", "2", "3", "4"), requested_weeks=(15,),
+            finalized_weeks=(15,), player_id_column="sleeper_player_id",
+            idle_team_weeks=idle, **values,
+        )
+
+    assert run(((15, "3"), (15, "4")))["matchup_team_weeks"] == 2
+    with pytest.raises(IncompleteSourceError, match="matchup coverage"):
+        run(())
+    with pytest.raises(IncompleteSourceError, match="matchup coverage"):
+        run(((15, "3"),))  # team 4 is missing without the provider saying it sat out
+    with pytest.raises(IncompleteSourceError, match="idle team-week is outside"):
+        run(((14, "3"), (15, "4")))
+    with pytest.raises(IncompleteSourceError, match="idle team-week is outside"):
+        run(((15, "9"),))
+
+
 def test_actual_weekly_tabular_payload_rejects_three_teams_in_one_played_pair():
     values = _tabular_scope()
     values["rosters"] = pd.concat([values["rosters"], pd.DataFrame([

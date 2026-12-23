@@ -1285,8 +1285,15 @@ def validate_tabular_active_scope(
     matchups: pd.DataFrame,
     schedule: pd.DataFrame,
     draft: pd.DataFrame,
+    idle_team_weeks: tuple[tuple[int, str], ...] = (),
 ) -> dict[str, int]:
-    """Validate actual weekly fetch frames before partial-week filtering/publication."""
+    """Validate actual weekly fetch frames before partial-week filtering/publication.
+
+    ``idle_team_weeks`` are (week, team) slots the provider itself lists with no
+    game (Sleeper: a playoff-week roster with no matchup_id - a bye, or a team
+    out of both brackets). Only those may be absent from the matchup and
+    schedule frames; every other team-week must still be present.
+    """
     expected_ids = {str(value).strip() for value in expected_team_ids}
     if not expected_ids or "" in expected_ids or len(expected_ids) != len(expected_team_ids):
         raise IncompleteSourceError(f"{provider} expected team identities are incomplete")
@@ -1294,8 +1301,11 @@ def validate_tabular_active_scope(
     finalized = {int(week) for week in finalized_weeks}
     if not requested or any(week < 1 for week in requested) or not finalized <= requested:
         raise IncompleteSourceError(f"{provider} requested week scope is invalid")
+    idle = {(int(week), str(team).strip()) for week, team in idle_team_weeks}
+    if any(team not in expected_ids or week not in finalized for week, team in idle):
+        raise IncompleteSourceError(f"{provider} idle team-week is outside the active scope")
 
-    def coverage(frame: pd.DataFrame, *, name: str, weeks: set[int]) -> int:
+    def coverage(frame: pd.DataFrame, *, name: str, weeks: set[int], allow_idle: bool = False) -> int:
         if not isinstance(frame, pd.DataFrame):
             raise IncompleteSourceError(f"{provider} {name} payload is malformed")
         if not weeks:
@@ -1319,6 +1329,8 @@ def validate_tabular_active_scope(
         if len(observed) != len(frame):
             raise IncompleteSourceError(f"{provider} {name} has duplicate team-week rows")
         expected = {(week, team_id) for week in weeks for team_id in expected_ids}
+        if allow_idle:
+            expected -= idle - observed
         if observed != expected:
             raise IncompleteSourceError(
                 f"{provider} {name} coverage mismatch: missing={sorted(expected - observed)}, "
@@ -1334,7 +1346,7 @@ def validate_tabular_active_scope(
         player_id_column=player_id_column,
         rosters=rosters,
     )
-    matchup_keys = coverage(matchups, name="matchup", weeks=finalized)
+    matchup_keys = coverage(matchups, name="matchup", weeks=finalized, allow_idle=True)
     if finalized:
         score_columns = {"matchup_id", "team_points", "opponent_points"}
         if not score_columns <= set(matchups.columns):
@@ -1372,7 +1384,7 @@ def validate_tabular_active_scope(
         )
         if schedule_for_validation["team_key"].isna().any():
             raise IncompleteSourceError(f"{provider} schedule team identity is missing")
-    schedule_keys = coverage(schedule_for_validation, name="schedule", weeks=finalized)
+    schedule_keys = coverage(schedule_for_validation, name="schedule", weeks=finalized, allow_idle=True)
     if finalized and not paired.empty:
         score_columns = {"team_points", "opponent_points"}
         if not score_columns <= set(schedule_for_validation.columns):

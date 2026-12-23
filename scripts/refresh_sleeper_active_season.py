@@ -16,7 +16,7 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
@@ -383,6 +383,26 @@ def _sleeper_future_schedule_weeks(active_league: dict[str, Any], *, regular_sea
     return tuple(range(finalized + 1, int(regular_season_end) + 1)) if finalized >= 0 else ()
 
 
+def _sleeper_idle_playoff_team_weeks(
+    client: Any, league_id: str, *, weeks: Iterable[int], playoff_start_week: int,
+) -> tuple[tuple[int, str], ...]:
+    """Playoff-week rosters Sleeper itself lists with no game (matchup_id null).
+
+    Sleeper's weekly matchups list every roster. In a playoff week a roster
+    with no matchup_id has a bye or is out of both brackets, so it has no
+    matchup row; studio 2026 wk15 (2 byes each side) failed coverage on that.
+    """
+    idle: set[tuple[int, str]] = set()
+    for week in sorted({int(w) for w in weeks}):
+        if week < int(playoff_start_week):
+            continue
+        for row in client.get_league_matchups(league_id, week) or []:
+            roster_id = str(row.get("roster_id") or "").strip()
+            if roster_id and row.get("matchup_id") is None:
+                idle.add((week, roster_id))
+    return tuple(sorted(idle))
+
+
 def _merge_active_payloads(
     *,
     ctx: Any,
@@ -436,7 +456,12 @@ def _merge_active_payloads(
     ]
     matchups = pd.DataFrame()
     playoff_start_week = int(settings.iloc[0]["playoff_start_week"])
-    full_schedule_weeks = list(range(1, playoff_start_week))
+    # Finished playoff weeks too: the scope check compares their games with the
+    # matchup rows, and without them every finished playoff week failed it.
+    full_schedule_weeks = sorted(
+        set(range(1, playoff_start_week))
+        | {int(week) for week in final_matchup_weeks if int(week) >= playoff_start_week}
+    )
     schedule = SleeperScheduleFetcher(ctx, client).fetch_schedule_for_year(
         active_year, weeks=full_schedule_weeks
     )
@@ -563,6 +588,9 @@ def _merge_active_payloads(
         )
     schedule_rows = len(schedule) if schedule is not None else 0
     draft = local_db.read_table("draft", year=active_year) if local_db.table_exists("draft") else pd.DataFrame()
+    idle_team_weeks = _sleeper_idle_playoff_team_weeks(
+        client, league_id, weeks=final_matchup_weeks, playoff_start_week=playoff_start_week,
+    )
     if roster_weeks:
         validation = validate_tabular_active_scope(
             provider="sleeper",
@@ -579,6 +607,7 @@ def _merge_active_payloads(
                 if not schedule.empty and "week" in schedule else schedule
             ),
             draft=draft,
+            idle_team_weeks=idle_team_weeks,
         )
     else:
         validation = {

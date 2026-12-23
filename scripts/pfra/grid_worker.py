@@ -330,7 +330,39 @@ SLANT = 0     # px of slant a painted-out rule may have (stage 2 pilot S2D5RS); 
 REDRAW = 0    # 1 (with --dropout): a clean 3 px rule drawn back at the box's own left / right edge (stage 2 pilot S2D5R)
 
 
-def number_cells(w, spec, cut=None):
+INKFIT = 0    # 1 = a number box widened to hold whole every handwriting stroke overlapping it (stage 3 pilot S3F, 12-22)
+
+
+def hand_components(w):
+    """the panel's handwriting as connected components: the printed rules painted out (drop_rules), ink < 130,
+    specks under 12 px dropped -> (stats, centroids)"""
+    hw = (drop_rules(w, 5) < 130).astype(np.uint8)
+    _, _, st, cen = cv2.connectedComponentsWithStats(hw, connectivity=8)
+    keep = st[:, cv2.CC_STAT_AREA] >= 12
+    keep[0] = False
+    return st[keep], cen[keep]
+
+
+def fit_box(st, cen, x0, x1, y0, y1):
+    """FORM STAGE 3 pilot S3F (12-22): a random 12 of the test set's 1,553 failing columns - 4 fail on a digit written
+    ACROSS the column rule (38 read '8', a total 47 read '7', 51 read '5', 31 read '3'): the box cuts it. The crop is
+    widened (up to 60 px past each edge) to hold WHOLE every handwriting stroke that overlaps the box's interior by
+    >= 30% of the stroke's width and has its vertical centre inside the box's rows; no such stroke -> the template box."""
+    cx0, cx1, cy0, cy1 = max(0, x0 - PADX), x1 + PADX, y0 + INY, y1 - INY + 1
+    if not len(cen):
+        return cx0, cx1, cy0, cy1
+    sx0 = st[:, 0]; sx1 = st[:, 0] + st[:, 2]
+    ov = np.clip(np.minimum(sx1, x1) - np.maximum(sx0, x0), 0, None) / np.maximum(1, st[:, 2])
+    ins = (ov >= 0.30) & (cen[:, 1] >= y0) & (cen[:, 1] <= y1)
+    if not ins.any():
+        return cx0, cx1, cy0, cy1
+    bx0 = int(sx0[ins].min()); bx1 = int(sx1[ins].max())
+    cx0 = max(0, max(x0 - PADX - 60, min(cx0, bx0 - 3)))
+    cx1 = min(x1 + PADX + 60, max(cx1, bx1 + 3))
+    return cx0, cx1, cy0, cy1
+
+
+def number_cells(w, spec, cut=None, fit=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
     rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
     digit reader learned that the leftmost vertical stroke at a box edge is the printed rule - on rule-free boxes it
@@ -344,7 +376,11 @@ def number_cells(w, spec, cut=None):
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
-                crop = cut[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
+                if fit is not None:
+                    fx0, fx1, fy0, fy1 = fit_box(*fit, x0, x1, y0, y1)
+                    crop = cut[fy0:fy1, fx0:fx1]
+                else:
+                    crop = cut[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
                 if redraw:
                     crop = crop.copy(); o = max(0, x0 - PADX)
                     for xr in (x0 - o, x1 - o):
@@ -455,19 +491,21 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it")
+    ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -505,7 +543,8 @@ def main() -> int:
                     ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
                     if SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
-                    for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None):
+                    for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
+                                                          hand_components(w) if INKFIT else None):
                         if CLEAN:              # the box as the --clean reader trained on it; its ink from the clean box
                             img = crop_clean.clean(img); ink = crop_clean.inner_ink(img)
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,

@@ -3395,21 +3395,39 @@ def test_sleeper_weekly_chain_rejects_two_imported_ids_for_one_season():
         _load_persisted_sleeper_chain(Reader(), db_name="mixed_league")
 
 
+class _MatchupWeeksReader:
+    """Runs the watermark SQL against an in-memory public.matchup."""
+
+    def __init__(self, rows):
+        import duckdb
+
+        self.conn = duckdb.connect()
+        self.conn.execute("CREATE SCHEMA public")
+        self.conn.execute("CREATE TABLE public.matchup (db_name VARCHAR, year INTEGER, week INTEGER)")
+        self.conn.executemany("INSERT INTO public.matchup VALUES (?, ?, ?)", rows)
+
+    def query_scalar(self, sql, *, database):
+        assert database == "___leagues"
+        assert "FROM public.matchup" in sql
+        return self.conn.execute(sql).fetchone()[0]
+
+
 def test_shared_refresh_watermark_tracks_played_fantasy_matchups_not_nfl_player_weeks():
     from scripts.refresh_yahoo_active_season import _last_materialized_week
 
-    class Reader:
-        def query_scalar(self, sql, *, database):
-            assert database == "___leagues"
-            assert "FROM public.matchup" in sql
-            assert "db_name = 'kmffl'" in sql
-            assert "year = 2025" in sql
-            assert "MAX(" not in sql
-            assert "ORDER BY TRY_CAST(week AS INTEGER) DESC" in sql
-            assert "LIMIT 1" in sql
-            return 17
+    rows = [("kmffl", 2025, week) for week in range(1, 18)] + [("other", 2025, 18), ("kmffl", 2024, 18)]
+    assert _last_materialized_week(_MatchupWeeksReader(rows), db_name="kmffl", year=2025) == 17
+    assert _last_materialized_week(_MatchupWeeksReader(rows), db_name="nobody", year=2025) is None
 
-    assert _last_materialized_week(Reader(), db_name="kmffl", year=2025) == 17
+
+def test_refresh_resumes_at_the_first_missing_week_so_an_update_fills_the_hole():
+    """poop_legacy 2026 stored weeks 1, 2 and 15; the newest-week watermark never refetched 3-14."""
+    from scripts.refresh_yahoo_active_season import _last_materialized_week
+
+    holed = [("poop_legacy", 2026, week) for week in (1, 2, 15)]
+    assert _last_materialized_week(_MatchupWeeksReader(holed), db_name="poop_legacy", year=2026) == 3
+    late_start = [("late", 2026, week) for week in range(3, 10)]  # season starts in week 3
+    assert _last_materialized_week(_MatchupWeeksReader(late_start), db_name="late", year=2026) == 9
 
 
 def test_manual_week_ceiling_can_revisit_an_older_played_week(monkeypatch):

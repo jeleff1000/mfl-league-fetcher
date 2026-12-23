@@ -1277,11 +1277,23 @@ def _restore_frontend_configuration_rows(
 
 
 def _last_materialized_week(reader: Any, *, db_name: str, year: int) -> int | None:
-    value = reader.query_scalar(
-        "SELECT TRY_CAST(week AS INTEGER) FROM public.matchup "
+    """Where the refresh resumes: the first missing week, else the newest week.
+
+    Every finalized week from this watermark on is rebuilt. Taking only the
+    newest stored week meant a hole below it was never fetched again
+    (poop_legacy 2026 stored weeks 1, 2 and 15), so an owner's Update could not
+    catch the league back up. A hole counts only between the first and newest
+    stored weeks, so a season that starts late is not refetched every time.
+    """
+    weeks = (
+        "SELECT DISTINCT TRY_CAST(week AS INTEGER) AS wk FROM public.matchup "
         f"WHERE db_name = {_sql_literal(db_name)} AND year = {int(year)} "
-        "AND TRY_CAST(week AS INTEGER) IS NOT NULL "
-        "ORDER BY TRY_CAST(week AS INTEGER) DESC LIMIT 1",
+        "AND TRY_CAST(week AS INTEGER) IS NOT NULL"
+    )
+    value = reader.query_scalar(
+        f"WITH w AS ({weeks}) SELECT COALESCE("
+        "(SELECT MIN(wk) + 1 FROM w WHERE wk + 1 NOT IN (SELECT wk FROM w) "
+        "AND wk < (SELECT MAX(wk) FROM w)), (SELECT MAX(wk) FROM w))",
         database=LEAGUES_DATABASE,
     )
     return int(value) if value is not None else None

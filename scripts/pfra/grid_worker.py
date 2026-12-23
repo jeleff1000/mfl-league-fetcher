@@ -119,6 +119,165 @@ def align(ref_s, pan_s, s0):
     return M, cc
 
 
+SECTIONS_FIT = 0.0   # >0: a panel fitting the template below this cc places each section by its printed TOTALS word and
+                     # the page's own rules (form stage 1 pilot S1T, 12-23); 0 = the template's rows
+
+
+def _tight(img, thr=128, pad=3):
+    ys, xs = np.nonzero(img < thr)
+    if not len(ys):
+        return None
+    return img[max(0, ys.min() - pad):ys.max() + pad + 1, max(0, xs.min() - pad):xs.max() + pad + 1]
+
+
+def find_totals(w, tpls, x0, x1, thr=0.55):
+    """y centres of the printed 'TOTALS' words in the name column (template match at 7 scales, half resolution)"""
+    s = 0.5
+    strip = cv2.resize(w[:, max(0, x0):x1], None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    best = np.full(strip.shape[0], -1.0)
+    for T in tpls:
+        for sc in (0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15):
+            t = cv2.resize(T, None, fx=s * sc, fy=s * sc, interpolation=cv2.INTER_AREA)
+            if t.shape[0] + 2 >= strip.shape[0] or t.shape[1] + 2 >= strip.shape[1]:
+                continue
+            m = cv2.matchTemplate(strip, t, cv2.TM_CCOEFF_NORMED).max(1)
+            yy = np.arange(len(m)) + t.shape[0] // 2
+            best[yy] = np.maximum(best[yy], m)
+    out = []
+    for y in np.argsort(-best):
+        if best[y] < thr:
+            break
+        if all(abs(y - o) > 40 for o in out):
+            out.append(int(y))
+    return sorted(int(y / s) for y in out)
+
+
+def _rules(w, x0, x1, y0, y1):
+    """y centres of the horizontal rules printed across [x0, x1] between y0 and y1 (a rule may be broken - PASSING's
+    printed diagonal column: pieces >= 81 px, together >= half the width)"""
+    y0, y1 = max(0, y0), min(w.shape[0], y1)
+    if y1 - y0 < 10 or x1 - x0 < 30:
+        return []
+    band = (w[y0:y1, x0:x1] < 130).astype(np.uint8)
+    hm = cv2.morphologyEx(band, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (min(81, max(15, (x1 - x0) // 3)), 1)))
+    on = hm.sum(1) >= 0.5 * (x1 - x0)
+    out, st = [], None
+    for i, f in enumerate(np.append(on, False)):
+        if f and st is None:
+            st = i
+        elif not f and st is not None:
+            out.append(y0 + (st + i - 1) // 2); st = None
+    return out
+
+
+ORDER = ["RUSHING", "PASSING", "PASS RECEIVING", "INTERCEPTIONS", "PUNTING", "PUNT RETURNS", "KICKOFF RETURNS", "FUMBLES"]
+
+
+def find_titles(w, title_tpl, x0, x1, thr=0.6):
+    """section titles on the panel: every row where some title template matches >= thr (NMS 40 px), labelled by the
+    template that matches BEST there ('PASSING' vs 'PASS RECEIVING', 'PUNTING' vs 'PUNT RETURNS' compete), kept only
+    while the labels follow the form's order -> {section: y}"""
+    s = 0.5
+    strip = cv2.resize(w[:, max(0, x0):x1], None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    names = [n for n in ORDER if n in title_tpl]
+    prof = np.full((len(names), strip.shape[0]), -1.0)
+    for j, n in enumerate(names):
+        for T in title_tpl[n]:
+            for sc in (0.9, 1.0, 1.1):
+                t = cv2.resize(T, None, fx=s * sc, fy=s * sc, interpolation=cv2.INTER_AREA)
+                if t.shape[0] + 2 >= strip.shape[0] or t.shape[1] + 2 >= strip.shape[1]:
+                    continue
+                m = cv2.matchTemplate(strip, t, cv2.TM_CCOEFF_NORMED).max(1)
+                yy = np.arange(len(m)) + t.shape[0] // 2
+                prof[j, yy] = np.maximum(prof[j, yy], m)
+    best = prof.max(0)
+    peaks = []
+    for y in np.argsort(-best):
+        if best[y] < thr:
+            break
+        if all(abs(y - o) > 40 for o in peaks):
+            peaks.append(int(y))
+    out, last = {}, -1
+    for y in sorted(peaks):
+        j = int(prof[:, y].argmax()); n = names[j]
+        k = ORDER.index(n)
+        if k > last and n not in out:
+            out[n] = int(y / s); last = k
+    return out
+
+
+def place_sections(w, form, spec_fallback, ed0):
+    """FORM STAGE 1 pilot S1T (12-23): the test set's panels fitting the template below cc 0.45 prove 64.8% (<= 0.35) /
+    87.7% of their columns against ~93% elsewhere - 37% of all failing columns on 18% of them. They are mostly the same
+    form in OTHER PRINTINGS: the same sections in the same order, other row counts. Each section is found by its printed
+    TITLE word (template match, in the form's order) and ends in a printed TOTALS row; each TOTALS belongs to the nearest
+    title above it (v2 matched TOTALS to sections by their COUNT - one missed TOTALS shifted every section below it into
+    the wrong columns). A section's totals box = the rules bracketing its TOTALS (its top + one totals-row height when no
+    rule is below); its body rows = the regular ruled rows walked UP from the totals, never above its title. Columns are
+    the template's (the panel's edition ed0 when it has the section, else the edition that does), snapped to the page's
+    rules as always. A section not found keeps the template's placement (spec_fallback(ed0)); none found -> None."""
+    if not getattr(form, "tot_tpl", None) or not getattr(form, "title_tpl", None):
+        return None
+    spec0 = form.specs["a"]
+    xs0 = min(int(v["lines"][0]) for v in spec0.values()); xs1 = max(int(v["lines"][1]) for v in spec0.values())
+    tys = find_totals(w, form.tot_tpl, xs0 - 40, xs1 + 40)
+    if not tys:
+        return None
+    titles = find_titles(w, form.title_tpl, xs0 - 40, xs1 + 40)
+    if not titles:
+        return None
+    own = {}
+    for ty in tys:                                   # each TOTALS -> the nearest title above it
+        above = [(y, n) for n, y in titles.items() if y < ty]
+        if above:
+            n = max(above)[1]
+            if n not in own or ty < own[n]:
+                own[n] = ty
+    fb = spec_fallback(ed0)
+    out = dict(fb)
+    nxt = sorted(titles.values())
+    placed = 0
+    for sname, ty in own.items():
+        e = ed0 if sname in form.specs[ed0] else next((e for e in form.specs if sname in form.specs[e]), None)
+        if e is None:
+            continue
+        v = form.specs[e][sname]; L = v["lines"]; x0, x1 = int(L[1]), int(L[-1])
+        top_lim = titles[sname] + 20
+        R = _rules(w, x0, x1, titles[sname], ty + 90)
+        above = [r for r in R if r < ty - 8]; below = [r for r in R if r > ty + 8]
+        if not above:
+            continue
+        ra = above[-1]
+        rb = below[0] if below else ra + 2 * (ty - ra)
+        later = [y for y in nxt if y > ty]
+        if later and rb > later[0]:
+            rb = min(rb, later[0] - 10)
+        if not (25 <= rb - ra <= 110):
+            continue
+        rows, top = [], ra
+        for r in reversed([r for r in R if r < ra - 1]):
+            h = top - r
+            if h < 25 or r < top_lim:
+                break
+            if not rows:
+                if h >= 72:
+                    break
+                rows.append((r, top)); top = r; continue
+            med = float(np.median([bb - aa for aa, bb in rows]))
+            k = int(round(h / med))
+            if k == 1 and abs(h - med) <= 0.35 * med:
+                rows.append((r, top)); top = r
+            elif k in (2, 3) and abs(h - k * med) <= 0.2 * k * med:      # a rule not found: k rows, evenly
+                for j in range(k):
+                    rows.append((int(top - (j + 1) * h / k), int(top - j * h / k)))
+                top = r
+            else:
+                break
+        if rows and top <= titles[sname] + 75:        # the rows reach up to the title: the whole section is placed
+            v2 = dict(v); v2["rows"] = sorted(rows); v2["total"] = (ra, rb); out[sname] = v2; placed += 1
+    return (ed0, out) if placed else None
+
+
 def warp_full(img, M, shape):
     Fm = M.copy().astype(np.float64); Fm[:, 2] *= DS
     return cv2.warpAffine(img, Fm, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
@@ -178,6 +337,25 @@ class Form:
             rc = cv2.imread(str(md / "ref_c.png"), 0); self.refs.append((rc, small(linemask(rc))))
             self.specs["c"] = build_map(json.load(open(md / "tpl_rows_c.json")), C_MAP); eds.append("c")
         self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in eds}
+        self.tot_tpl, self.title_tpl = [], {}
+        if SECTIONS_FIT:                 # each reference printing's TITLE words (the header row's name cell, above the
+            pairs = [(self.refs[0][0], "a"), (self.refs[0][0], "b")] + ([(self.refs[1][0], "c")] if "c" in eds else [])
+            for R, e in pairs:                                                        # first body row) - per section
+                prev_b = None
+                for sname, v in self.specs[e].items():
+                    L = v["lines"]; r0 = int(v["rows"][0][0]); hb = r0 - 70 if prev_b is None else int(prev_b)
+                    t = _tight(R[hb + 4:r0 - 3, int(L[0]) + 4:int((L[0] + L[1]) / 2)])
+                    if t is not None and t.shape[0] > 8 and t.shape[1] > 30:
+                        self.title_tpl.setdefault(sname, []).append(t)
+                    prev_b = v["total"][1]
+        if SECTIONS_FIT:                 # the printed TOTALS word of every section's totals row, every reference printing
+            seen = set()
+            for R, e in [(self.refs[0][0], "a"), (self.refs[0][0], "b")] + ([(self.refs[1][0], "c")] if "c" in eds else []):
+                for v in self.specs[e].values():
+                    L = v["lines"]; t0, t1 = map(int, v["total"])
+                    t = _tight(R[t0 + 4:t1 - 3, int(L[0]) + 4:int(L[1]) - 4])
+                    if t is not None and 8 < t.shape[0] < 70 and 30 < t.shape[1] < 400 and (t.shape, int(t.sum())) not in seen:
+                        seen.add((t.shape, int(t.sum()))); self.tot_tpl.append(t)
 
     def edition(self, lm):
         x = lm[BAND[0]:BAND[1]].astype(np.float32)
@@ -491,13 +669,14 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--snap", type=int, default=SNAP, help="snap column edges to printed rules within +-N px (0 = the template's fixed edges)")
     ap.add_argument("--snap-rows", type=int, default=SNAP_ROWS, help="move each section's rows to the printed rules within +-N px (0 = the template's rows)")
     ap.add_argument("--dropout", type=int, default=DROPOUT, help="N > 0 = paint the panel's printed rules out before cutting the number boxes (rule breaks up to N px bridged)")
+    ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
@@ -505,7 +684,7 @@ def main() -> int:
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
-    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx
+    SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -541,7 +720,12 @@ def main() -> int:
                     continue
                 for side, cc, w in wp:
                     ed, sc = form.edition(linemask(w)); spec = form.specs[ed]
-                    if SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
+                    placed = (place_sections(w, form, lambda e: {s_: snap_rows(w, v_, SNAP_ROWS) if SNAP_ROWS else v_
+                                                                 for s_, v_ in form.specs[e].items()}, ed)
+                              if SECTIONS_FIT and cc < SECTIONS_FIT else None)
+                    if placed:           # stage 1 pilot S1T: sections placed on the page's TOTALS + rules
+                        ed, spec = placed
+                    elif SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
                                                           hand_components(w) if INKFIT else None):

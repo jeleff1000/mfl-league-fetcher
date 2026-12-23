@@ -369,6 +369,14 @@ class Form:
         if (md / "ref_c.png").exists():
             rc = cv2.imread(str(md / "ref_c.png"), 0); self.refs.append((rc, small(linemask(rc))))
             self.specs["c"] = build_map(json.load(open(md / "tpl_rows_c.json")), C_MAP); eds.append("c")
+        if (md / "ref_d.png").exists() and (md / "map_d.json").exists():
+            # edition d (12-23) = the 1986-87 printing: 53-59% of 1986-87 panels fit none of a / b / c (production,
+            # worst-panel cc < 0.45; ~248k cells). Built as edition c was: its own reference panel (a 1986 copy), 61
+            # 1986-87 panels registered to it (median cc 0.59) -> tpl_full_d / tpl_rows_d; 8 sections incl. PUNTING,
+            # uniform 52-53 px rows, explicit section map (map_d.json: section -> body row starts, total, column lines)
+            rd = cv2.imread(str(md / "ref_d.png"), 0); self.refs.append((rd, small(linemask(rd)))); self.ref_d_index = len(self.refs) - 1
+            dmap = {k: (v[0], v[1], v[2]) for k, v in json.load(open(md / "map_d.json")).items()}
+            self.specs["d"] = build_map(json.load(open(md / "tpl_rows_d.json")), dmap); eds.append("d")
         self.tpl = {e: np.load(md / f"tpl_full_{e}.npy")[BAND[0]:BAND[1]] for e in eds}
         self.tot_tpl, self.title_tpl, self.title_full = [], {}, {}
         if SECTIONS_FIT:                 # each reference printing's TITLE words (the header row's name cell, above the
@@ -419,10 +427,15 @@ class Form:
         for side, (a, b) in zip("VH", P):
             a2 = max(0, a - 30); b2 = min(g.shape[1], b + 30); pimg = g[:, a2:b2]
             ps = small(linemask(pimg)); best = None
-            for R, RS in self.refs:   # each panel takes the reference it fits best (editions a/b vs c)
+            fits = []
+            for R, RS in self.refs:   # each panel takes the reference it fits best (editions a/b vs c vs d)
                 M, cc = align(RS, ps, pimg.shape[1] / R.shape[1])
-                if best is None or cc > best[1]:
-                    best = (M, cc, R.shape)
+                fits.append((M, cc, R.shape))
+            di = getattr(self, "ref_d_index", None)
+            best = max((f for i, f in enumerate(fits) if i != di), key=lambda f: f[1])
+            if di is not None and fits[di][1] > best[1] + 0.05:
+                best = fits[di]       # edition d only by a clear margin: real 1986-87 panels win by 0.2+, a panel of
+                                      # another printing that fits d by a hair keeps its own edition (smoke 12-23)
             out.append((side, float(best[1]), warp_full(pimg, best[0], best[2])))
         return out
 

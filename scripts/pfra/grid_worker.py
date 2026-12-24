@@ -728,6 +728,26 @@ def fit_box(st, cen, x0, x1, y0, y1):
     return cx0, cx1, cy0, cy1
 
 
+def fit_box_cut(st, cen, x0, x1, y0, y1):
+    """FORM STAGE 3 pilot S3T (12-23, F34): 0.9% of written boxes have their own number running past a side edge, and a
+    column holding one fails 43% (vs 7.4%) - 8.4% of failing columns. S3F widened every box any stroke overlapped (also
+    a neighbour's digit crossing in) and was neutral. Here a box changes ONLY when a handwriting stroke whose centre is
+    inside the box (its column and its rows) extends past the crop; the crop is widened to hold those strokes whole
+    (at most 60 px past each edge). Every other box is the template box exactly"""
+    cx0, cx1, cy0, cy1 = max(0, x0 - PADX), x1 + PADX, y0 + INY, y1 - INY + 1
+    if not len(cen):
+        return cx0, cx1, cy0, cy1
+    own = (cen[:, 0] >= x0) & (cen[:, 0] <= x1) & (cen[:, 1] >= y0) & (cen[:, 1] <= y1)
+    if not own.any():
+        return cx0, cx1, cy0, cy1
+    sx0 = st[own, 0]; sx1 = st[own, 0] + st[own, 2]
+    if not ((sx0 < cx0) | (sx1 > cx1)).any():
+        return cx0, cx1, cy0, cy1
+    nx0 = max(0, max(x0 - PADX - 60, min(cx0, int(sx0.min()) - 3)))
+    nx1 = min(x1 + PADX + 60, max(cx1, int(sx1.max()) + 3))
+    return nx0, nx1, cy0, cy1
+
+
 def number_cells(w, spec, cut=None, fit=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
     rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
@@ -743,7 +763,7 @@ def number_cells(w, spec, cut=None, fit=None):
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
                 if fit is not None:
-                    fx0, fx1, fy0, fy1 = fit_box(*fit, x0, x1, y0, y1)
+                    fx0, fx1, fy0, fy1 = (fit_box_cut if INKFIT == 2 else fit_box)(*fit, x0, x1, y0, y1)
                     crop = cut[fy0:fy1, fx0:fx1]
                 else:
                     crop = cut[y0 + INY:y1 - INY + 1, max(0, x0 - PADX):x1 + PADX]
@@ -868,7 +888,7 @@ def main() -> int:
     ap.add_argument("--panelfix", type=int, default=PANELFIX, help="1 = retry a page with no usable panels: border out, deskew, 180 degrees")
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
-    ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it")
+    ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")

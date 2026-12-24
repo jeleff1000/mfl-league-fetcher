@@ -297,3 +297,84 @@ def test_sql_schedule_rebuild_preserves_bye_witness_for_refresh_health(tmp_path,
         assert _derived_refresh_gaps(Reader(), safe_db="odd_espn", active_season=2026) == (set(), False)
         bye_simulation_db.execute("DELETE FROM public.schedule WHERE week=2 AND franchise_id='fid-1'")
         assert _derived_refresh_gaps(Reader(), safe_db="odd_espn", active_season=2026)[1]
+
+
+def away_only_bye_week():
+    # Sanitized native week 2 of a 13-team ESPN league (1143436229, 2025): the bye
+    # team (4) is on the AWAY side. Weeks 1 and 3 list their byes home-only.
+    pairs = [(11, 13, "HOME"), (3, 12, "HOME"), (5, 7, "AWAY"), (1, 9, "HOME"), (8, 10, "HOME"), (2, 6, "AWAY")]
+    rows = [
+        {"id": index, "matchupPeriodId": 2, "playoffTierType": "NONE", "winner": winner,
+         "home": {"teamId": home, "totalPoints": 100.0}, "away": {"teamId": away, "totalPoints": 90.0}}
+        for index, (home, away, winner) in enumerate(pairs, start=1)
+    ]
+    rows.insert(4, {"id": 7, "matchupPeriodId": 2, "playoffTierType": "NONE", "winner": "UNDECIDED",
+                    "away": {"teamId": 4, "totalPoints": 0.0}})
+    return rows
+
+
+THIRTEEN = tuple(str(team) for team in range(1, 14))
+
+
+def test_an_away_only_bye_is_the_week_bye_once_normalized():
+    from multi_league.data_fetchers.espn.espn_api_client import normalize_espn_one_sided_matchups
+
+    raw = away_only_bye_week()
+    # As ESPN sends it, the period reads as incomplete (the old failure).
+    assert not espn_schedule_is_final(raw, expected_team_ids=THIRTEEN)
+    rows = normalize_espn_one_sided_matchups(raw)
+    bye = next(row for row in rows if row["id"] == 7)
+    assert bye["home"]["teamId"] == 4 and bye["away"] is None and bye["winner"] == "UNDECIDED"
+    assert espn_schedule_is_final(rows, expected_team_ids=THIRTEEN)
+
+    # The same league's week 1 lists its bye (13) home-only; both weeks build.
+    week1 = [
+        {"id": 100 + index, "matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "HOME",
+         "home": {"teamId": home, "totalPoints": 100.0}, "away": {"teamId": away, "totalPoints": 90.0}}
+        for index, (home, away) in enumerate([(9, 2), (5, 12), (4, 7), (6, 8), (11, 10), (3, 1)])
+    ] + [{"id": 199, "matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "UNDECIDED",
+          "home": {"teamId": 13, "totalPoints": 0.0}, "away": None}]
+    frame = espn_schedules.full_espn_schedule_frame(
+        ctx=context(), raw_schedule=week1 + rows, year=2025, regular_season_weeks=2,
+        expected_team_ids=THIRTEEN, current_matchup_period=17,
+    )
+    assert frame.groupby("week").size().to_dict() == {1: 13, 2: 13}
+    byes = frame.loc[frame.opponent.eq("BYE"), ["week", "franchise_id"]].values.tolist()
+    assert byes == [[1, "fid-13"], [2, "fid-4"]]
+
+
+def test_normalizer_only_moves_one_team_rows_and_flips_a_named_winner():
+    from multi_league.data_fetchers.espn.espn_api_client import normalize_espn_one_sided_matchups
+
+    rows = [
+        {"home": {"teamId": 1}, "away": {"teamId": 2}, "winner": "AWAY"},
+        {"home": {"teamId": 3}, "away": None, "winner": "UNDECIDED"},
+        {"away": {"teamId": 5}, "winner": "AWAY"},
+        {"home": None, "away": {"teamId": 6}, "winner": "UNDECIDED"},
+        "not a row",
+    ]
+    out = normalize_espn_one_sided_matchups(rows)
+    assert out is rows
+    assert rows[0] == {"home": {"teamId": 1}, "away": {"teamId": 2}, "winner": "AWAY"}
+    assert rows[1] == {"home": {"teamId": 3}, "away": None, "winner": "UNDECIDED"}
+    assert rows[2] == {"home": {"teamId": 5}, "away": None, "winner": "HOME"}
+    assert rows[3] == {"home": {"teamId": 6}, "away": None, "winner": "UNDECIDED"}
+    assert normalize_espn_one_sided_matchups(None) is None
+
+
+def test_every_raw_espn_league_payload_is_normalized_at_the_client():
+    from multi_league.data_fetchers.espn.espn_api_client import ESPNAPIClient
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"seasonId": 2025, "schedule": away_only_bye_week()}
+
+    client = ESPNAPIClient("1143436229", None, None)
+    client._session.get = lambda *args, **kwargs: Response()
+    raw = client.get_raw_league(2025, ["mMatchupScore"])
+    assert espn_schedule_is_final(raw["schedule"], expected_team_ids=THIRTEEN)
+    scheduled = client.get_raw_schedule(2025, 2)
+    assert next(row for row in scheduled if row["id"] == 7)["home"]["teamId"] == 4

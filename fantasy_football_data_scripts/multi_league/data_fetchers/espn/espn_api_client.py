@@ -111,6 +111,32 @@ def _find_legacy_key(value: Any, target_key: str) -> Any:
     return None
 
 
+def normalize_espn_one_sided_matchups(schedule: Any) -> Any:
+    """Put the team of a one-team ESPN matchup on the home side.
+
+    An odd-team league's weekly bye is a matchup with one team and no
+    opponent. ESPN lists that team on either side: league 1143436229 (13
+    teams, 2025) has its week 1 and week 3 byes as home-only rows and its
+    week 2 bye as an away-only row. The pipeline reads a bye as home-only, so
+    the away-only row looked like a truncated response and failed the quick
+    import closed. The bye checks still run on the result (one bye, every
+    team exactly once, result undecided), so real truncation still fails.
+    """
+    if not isinstance(schedule, list):
+        return schedule
+    for row in schedule:
+        if not isinstance(row, dict):
+            continue
+        if isinstance(row.get("home"), dict) or not isinstance(row.get("away"), dict):
+            continue
+        row["home"] = row.pop("away")
+        row["away"] = None
+        winner = str(row.get("winner") or "").strip().upper()
+        if winner in {"HOME", "AWAY"}:
+            row["winner"] = "HOME" if winner == "AWAY" else "AWAY"
+    return schedule
+
+
 def _fetch_legacy_draft_with_list_ids(league: Any) -> None:
     """Populate ``league.draft`` when ESPN's old payload uses list-valued IDs.
 
@@ -842,6 +868,7 @@ class ESPNAPIClient:
             if str(data.get("seasonId", year)) != str(year):
                 raise ESPNAPIError(f"ESPN returned a different season for {year}")
             self._history_routes[year] = history
+            normalize_espn_one_sided_matchups(data.get("schedule"))
             return data
 
     def get_raw_league(self, year: int, views: str | list[str] | tuple[str, ...] = "mSettings", **extra_params) -> dict:

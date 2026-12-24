@@ -470,6 +470,31 @@ def assert_repair_covers_season(refresh_weeks: Iterable[int], *, final_week: int
         raise RuntimeError(f"season repair must cover weeks 1-{final_week}; finalized NFL weeks give {weeks}")
 
 
+def repair_current_standings_franchises(reader: Any, *, db_name: str, repair_year: int) -> set[str] | None:
+    """Teams the homepage's current standings must cover after a past-season repair.
+
+    The current standings describe the latest season with a positive score (read
+    from Fly, as the homepage builder does), which a past-season republish leaves
+    untouched. None when the repaired season is itself the latest one; then the
+    refreshed season's own teams are the scope.
+    """
+    db = _sql_literal(db_name)
+    rows = reader.query(
+        "WITH latest AS (SELECT MAX(TRY_CAST(year AS INTEGER)) AS y FROM public.matchup "
+        f"WHERE db_name = {db} AND TRY_CAST(team_points AS DOUBLE) > 0) "
+        "SELECT (SELECT y FROM latest) AS latest_year, CAST(franchise_id AS VARCHAR) AS franchise_id "
+        f"FROM public.matchup WHERE db_name = {db} AND TRY_CAST(year AS INTEGER) = (SELECT y FROM latest) "
+        "AND team_points IS NOT NULL AND opponent_points IS NOT NULL GROUP BY 1, 2",
+        database="___leagues",
+    )
+    if not rows:
+        return None
+    latest = int(rows[0]["latest_year"])
+    if latest <= int(repair_year):
+        return None
+    return {str(row["franchise_id"] or "").strip() for row in rows}
+
+
 def _copy_local_db(local_db: Any, destination: Path) -> Path:
     """Copy the rebuilt local league DuckDB out of the temporary work dir (repair preview)."""
     import shutil
@@ -1221,6 +1246,10 @@ def main(argv: list[str] | None = None) -> int:
                 published_tables=publish_tables,
                 server_rebuilds_career_rollups=True,
                 server_rebuilds_homepage_rollups=False,
+                current_standings_franchises=(
+                    repair_current_standings_franchises(reader, db_name=args.db, repair_year=active_year)
+                    if repair_season is not None else None
+                ),
             )
             from multi_league.core.league_update_ownership import assert_publish_table_ownership
 

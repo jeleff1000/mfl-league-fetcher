@@ -864,6 +864,7 @@ def assert_refresh_derived_output_health(
     provider_id_column: str, published_tables: tuple[str, ...] | list[str],
     server_rebuilds_career_rollups: bool = False,
     server_rebuilds_homepage_rollups: bool = False,
+    current_standings_franchises: set[str] | None = None,
 ) -> dict[str, int | str | None]:
     """Check derived coverage and ownership under the actual publication contract.
 
@@ -871,6 +872,12 @@ def assert_refresh_derived_output_health(
     active-season scratch careers are checked here but must not be uploaded.
     Server-owned homepage generation and coverage validation also run in that atomic
     transaction; no historical homepage inputs are hydrated into worker scratch.
+
+    ``current_standings_franchises`` are the teams ``homepage_current_standings`` must
+    cover. An Update checks the refreshed season's teams (the default); a past-season
+    repair republishes an older year while the current standings stay the latest
+    season's, so it passes that season's teams (a 2022 team that later left the league
+    is rightly absent from them: giant_eaglers_xiv 2022 repair).
     """
     from multi_league.transformations.aggregation.aggregation_utils import (
         CAREER_ROLLUP_TABLES, HOMEPAGE_ROLLUP_TABLES,
@@ -986,16 +993,21 @@ def assert_refresh_derived_output_health(
             atomic_homepage and table in HOMEPAGE_ROLLUP_TABLES
         ):
             continue  # Server-owned complete-chain rollups are checked before COMMIT.
-        if not active_franchises:
+        expected_franchises = active_franchises
+        if table == "homepage_current_standings" and current_standings_franchises is not None:
+            expected_franchises = {str(fid).strip() for fid in current_standings_franchises}
+            if "" in expected_franchises or not expected_franchises:
+                raise IncompleteSourceError("current standings scope has no stable franchise identity")
+        if not expected_franchises:
             continue
         rows = _derived_id_rows(
             conn, db_name=db_name, table_name=table, identity_column="franchise_id",
             required_columns=frozenset({"db_name", "franchise_id", metric}),
         )
-        missing = active_franchises - rows.keys()
+        missing = expected_franchises - rows.keys()
         if missing:
             raise IncompleteSourceError(f"{table} lacks {len(missing)} active franchise(s)")
-        for franchise_id in active_franchises:
+        for franchise_id in expected_franchises:
             try:
                 value = int(rows[franchise_id][metric])
             except (TypeError, ValueError) as exc:

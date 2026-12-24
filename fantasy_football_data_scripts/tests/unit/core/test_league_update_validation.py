@@ -314,6 +314,21 @@ def test_scored_matchup_franchises_require_career_and_homepage_coverage():
             conn, db_name="afi_data", year=2026, weeks=(1,),
             provider_id_column="espn_player_id", published_tables=publish,
         )
+    # Past-season repair (giant_eaglers_xiv 2022): the republished season's team later
+    # left the league; the current standings cover the latest season's teams instead.
+    conn.execute("INSERT INTO public.homepage_current_standings VALUES ('afi_data','later-franchise',3)")
+    assert assert_refresh_derived_output_health(
+        conn, db_name="afi_data", year=2026, weeks=(1,),
+        provider_id_column="espn_player_id", published_tables=publish,
+        current_standings_franchises={"later-franchise"},
+    )["active_scored_career_franchises"] == 1
+    with pytest.raises(IncompleteSourceError, match="homepage_current_standings lacks"):
+        assert_refresh_derived_output_health(
+            conn, db_name="afi_data", year=2026, weeks=(1,),
+            provider_id_column="espn_player_id", published_tables=publish,
+            current_standings_franchises={"later-franchise", "absent-franchise"},
+        )
+    conn.execute("DELETE FROM public.homepage_current_standings WHERE db_name='afi_data'")
     for table in ("homepage_league_summary", "homepage_manager_rankings", "homepage_current_standings"):
         conn.execute(f"DROP TABLE public.{table}")
     conn.execute("DROP TABLE public.matchup_career")

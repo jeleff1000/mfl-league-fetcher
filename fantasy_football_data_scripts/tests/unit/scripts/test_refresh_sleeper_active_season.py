@@ -634,3 +634,35 @@ def test_keep_local_db_is_only_a_season_repair_option():
 
     with pytest.raises(SystemExit):
         main(["--db", "mixed_league", "--keep-local-db", "x.duckdb"])
+
+
+def test_season_repair_checks_current_standings_against_the_latest_scored_season():
+    """giant_eaglers_xiv 2022 repair: a 2022 team that later left is not in the
+    current standings, which describe the latest season with a positive score."""
+    import duckdb
+    from refresh_sleeper_active_season import repair_current_standings_franchises
+
+    conn = duckdb.connect(":memory:")
+    conn.execute("CREATE SCHEMA public")
+    conn.execute(
+        "CREATE TABLE public.matchup (db_name VARCHAR, year INTEGER, franchise_id VARCHAR, "
+        "team_points DOUBLE, opponent_points DOUBLE)"
+    )
+    conn.execute(
+        "INSERT INTO public.matchup VALUES "
+        "('lg', 2022, 'left_after_2022', 100, 90), ('lg', 2022, 'stayed', 90, 100), "
+        "('lg', 2026, 'stayed', 110, 95), ('lg', 2026, 'joined_2023', 95, 110), "
+        "('lg', 2027, 'stayed', NULL, NULL), ('lg', 2027, 'joined_2023', NULL, NULL), "
+        "('other', 2026, 'not_this_league', 80, 70)"
+    )
+
+    class Reader:
+        def query(self, sql, *, database):
+            assert database == "___leagues"
+            cursor = conn.execute(sql)
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    assert repair_current_standings_franchises(Reader(), db_name="lg", repair_year=2022) == {"stayed", "joined_2023"}
+    # Repairing the latest scored season keeps the refreshed season's own teams.
+    assert repair_current_standings_franchises(Reader(), db_name="lg", repair_year=2026) is None

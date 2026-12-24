@@ -796,6 +796,35 @@ def own_strokes(L, y0, y1, own):
     return out
 
 
+def edge_own(cut, own, x0, x1, y0, y1):
+    """N19b (12-24, after --own 1 failed: 91.62 -> 86.74% on the test set): the template box, EXCEPT for handwriting
+    strokes that cross one of its side edges (a number written over the column line, or a neighbour's stroke reaching
+    in). Such a stroke belongs to the side holding most of its ink: if this box, the crop widens to hold it whole (at
+    most 60 px); if the neighbour, its pixels are blanked here. Strokes wholly inside or outside are untouched - no
+    grouping, no merging across a printed rule. -> (crop, inner ink)"""
+    lab, st, cen, keep = own
+    cx0, cx1, cy0, cy1 = max(0, x0 - PADX), x1 + PADX, y0 + INY, y1 - INY + 1
+    ids = [i for i in np.flatnonzero(keep) if y0 - 4 <= cen[i, 1] <= y1 + 4]
+    mine, theirs = [], []
+    for i in ids:
+        a, b = st[i, 0], st[i, 0] + st[i, 2]
+        for edge in (x0, x1):
+            if a < edge - 1 and b > edge + 1:            # the stroke crosses this edge
+                inside = max(0, min(b, x1) - max(a, x0)); total = max(1, b - a)
+                (mine if inside * 2 >= total else theirs).append(int(i))
+                break
+    if mine:
+        cx0 = max(0, max(x0 - PADX - 60, min(cx0, int(st[mine, 0].min()) - 3)))
+        cx1 = min(x1 + PADX + 60, max(cx1, int((st[mine, 0] + st[mine, 2]).max()) + 3))
+    crop = cut[cy0:cy1, cx0:cx1].copy()
+    inner = cut[y0 + 10:y1 - 8, x0 + 8:x1 - 8].copy()
+    if theirs:
+        crop[np.isin(lab[cy0:cy1, cx0:cx1], theirs)] = 255
+        if inner.size:
+            inner[np.isin(lab[y0 + 10:y1 - 8, x0 + 8:x1 - 8], theirs)] = 255
+    return crop, (float((inner < 130).mean()) if inner.size else 0.0)
+
+
 def number_cells(w, spec, cut=None, fit=None, own=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
     rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
@@ -808,7 +837,7 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
     for s, v in spec.items():
         L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
-            owned = own_strokes(L, y0, y1, own) if own is not None else None
+            owned = own_strokes(L, y0, y1, own) if (own is not None and OWN == 1) else None
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
                 if owned is not None:     # N18: the box holds its OWN numbers whole and nobody else's strokes
@@ -828,6 +857,10 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
                     if inner.size:
                         inner[keep[isub] & ~np.isin(isub, mine)] = 255
                     res.append((s, k, c, norm_cell(crop), float((inner < 130).mean()) if inner.size else 0.0))
+                    continue
+                if own is not None and OWN == 2:   # N19b: only strokes CROSSING this box's side edges change anything
+                    crop, inner_ink = edge_own(cut, own, x0, x1, y0, y1)
+                    res.append((s, k, c, norm_cell(crop), inner_ink))
                     continue
                 if fit is not None:
                     fx0, fx1, fy0, fy1 = (fit_box_cut if INKFIT == 2 else fit_box)(*fit, x0, x1, y0, y1)
@@ -984,7 +1017,7 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
-    ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18)")
+    ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")

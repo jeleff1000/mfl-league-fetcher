@@ -1452,8 +1452,14 @@ def _build_active_year_ops_cache(
     if missing:
         raise RuntimeError("active-year ops schema is missing required columns: " + ", ".join(missing))
     stats_projection = ", ".join(_quoted_identifier(name) for name in stats_columns)
+    # Preseason is never fantasy data, and its player_week keys repeat the
+    # regular-season weeks (``<id>_2022_1`` is preseason AND regular-season
+    # week 1). A completed season carries ~5,000 PRE rows: expansion turned
+    # every preseason-only player into a zero-point Unrostered row in weeks
+    # 0-3 (the_long_con 2022 season repair). The full import never sees them.
+    season_scope = f"year = {int(year)} AND COALESCE(season_type, 'REG') <> 'PRE'"
     stats = reader.query_df_parquet(
-        f"SELECT {stats_projection} FROM {stats_target} WHERE year = {int(year)}",
+        f"SELECT {stats_projection} FROM {stats_target} WHERE {season_scope}",
         database=OPS_DATABASE,
         **OPS_REFRESH_READ_KWARGS,
     )
@@ -1471,7 +1477,7 @@ def _build_active_year_ops_cache(
     bios = reader.query_df_parquet(
         f"SELECT {bio_projection} FROM {bio_target} "
         f"WHERE NFL_player_id IN (SELECT DISTINCT NFL_player_id FROM {stats_target} "
-        f"WHERE year = {int(year)})",
+        f"WHERE {season_scope})",
         database=OPS_DATABASE,
         **OPS_REFRESH_READ_KWARGS,
     )

@@ -52,6 +52,10 @@ on:
         required: false
         type: boolean
         default: false
+      repair_season:
+        description: 'Admin repair: rebuild one completed, imported season (e.g. 2022) and publish that season only'
+        required: false
+        type: string
 permissions:
   contents: read
 
@@ -176,6 +180,7 @@ jobs:
           EXECUTE: ${{ inputs.execute }}
           OBSERVED_MANIFEST_DIGEST: ${{ inputs.observed_manifest_digest }}
           FULL_ACTIVE_SEASON: ${{ github.event_name == 'workflow_dispatch' && inputs.full_active_season && 'true' || 'false' }}
+          REPAIR_SEASON: ${{ inputs.repair_season }}
         run: |
           set -euo pipefail
           args=(--db "${DB_NAME}" --json-out sleeper_active_season_refresh.json)
@@ -197,6 +202,9 @@ jobs:
           fi
           if [ "${FULL_ACTIVE_SEASON}" = "true" ]; then
             args+=(--full-active-season)
+          fi
+          if [ -n "${REPAIR_SEASON}" ]; then
+            args+=(--repair-season "${REPAIR_SEASON}")
           fi
           remaining=$(( LEAGUE_UPDATE_DEADLINE_EPOCH - $(date +%s) ))
           if [ "${remaining}" -le 0 ]; then

@@ -2801,6 +2801,53 @@ def test_active_refresh_ops_projection_skips_the_large_unused_correction_log():
     )
 
 
+def test_active_year_ops_cache_never_carries_preseason_rows(tmp_path):
+    """the_long_con 2022 season repair: a completed season's ~5,000 PRE rows share
+    player_week keys with regular-season weeks 0-3, so expansion made every
+    preseason-only player a zero-point Unrostered row. The cache keeps REG + POST."""
+    import duckdb
+
+    from scripts.refresh_yahoo_active_season import _build_active_year_ops_cache
+
+    source = duckdb.connect(":memory:")
+    source.execute("CREATE SCHEMA nfl_historical")
+    source.execute(
+        "CREATE TABLE nfl_historical.nfl_player_stats_all (NFL_player_id VARCHAR, year INTEGER, week INTEGER, "
+        "season_type VARCHAR, nfl_team VARCHAR, opponent_nfl_team VARCHAR, player_week VARCHAR)"
+    )
+    source.execute(
+        "INSERT INTO nfl_historical.nfl_player_stats_all VALUES "
+        "('star', 2022, 1, 'REG', 'KC', 'ARI', 'star_2022_1'), "
+        "('star', 2022, 1, 'PRE', 'KC', 'CHI', 'star_2022_1'), "
+        "('camp_body', 2022, 0, 'PRE', 'KC', 'LV', 'camp_body_2022_0'), "
+        "('camp_body', 2022, 2, 'PRE', 'KC', 'WAS', 'camp_body_2022_2'), "
+        "('star', 2022, 20, 'POST', 'KC', 'JAX', 'star_2022_20')"
+    )
+    source.execute("CREATE TABLE nfl_historical.player_bio (NFL_player_id VARCHAR, player VARCHAR)")
+    source.execute("INSERT INTO nfl_historical.player_bio VALUES ('star', 'Star'), ('camp_body', 'Camp Body')")
+
+    class _Reader:
+        def query(self, sql, *, database, **kwargs):
+            cursor = source.execute(sql)
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+        def query_df_parquet(self, sql, *, database, **kwargs):
+            return source.execute(sql).df()
+
+    output = tmp_path / "ops_cache.duckdb"
+    _build_active_year_ops_cache(_Reader(), output=output, year=2022, scoring_info={})
+
+    cache = duckdb.connect(str(output), read_only=True)
+    try:
+        assert cache.execute(
+            "SELECT season_type, week FROM nfl_historical.nfl_player_stats_all ORDER BY week"
+        ).fetchall() == [("REG", 1), ("POST", 20)]
+        assert cache.execute("SELECT NFL_player_id FROM nfl_historical.player_bio").fetchall() == [("star",)]
+    finally:
+        cache.close()
+
+
 def test_weekly_worker_builds_a_bounded_active_year_ops_cache(tmp_path):
     """Weekly refreshes must not restore the all-years NFL cache."""
     import duckdb

@@ -297,9 +297,7 @@ def _build_context(
     active_league_id: str | None = None,
 ) -> tuple[Any, Path, Any, dict[str, Any] | None]:
     """Create the active Sleeper context from Fly registry/context state."""
-    from initial_import_v3 import _load_frontend_context_settings
     from multi_league.data_fetchers.sleeper.sleeper_api_client import SleeperAPIClient
-    from multi_league.data_fetchers.sleeper.sleeper_context import SleeperContext
 
     frontend, known_league_ids = _load_persisted_sleeper_chain(
         reader,
@@ -344,18 +342,39 @@ def _build_context(
     if not renewal:
         return None, Path(), client, None
     known_league_ids[str(active_year)] = str(renewal["league_id"])
+    ctx, context_path = _season_context(
+        reader, client, db_name=db_name, year=active_year, league=renewal,
+        known_league_ids=known_league_ids, frontend=frontend, work_dir=work_dir,
+    )
+    return ctx, context_path, client, renewal
+
+
+def _season_context(
+    reader: Any,
+    client: Any,
+    *,
+    db_name: str,
+    year: int,
+    league: dict[str, Any],
+    known_league_ids: dict[str, str],
+    frontend: dict[str, Any],
+    work_dir: Path,
+) -> tuple[Any, Path]:
+    """One-season Sleeper context with the league's saved settings and roster names."""
+    from initial_import_v3 import _load_frontend_context_settings
+    from multi_league.data_fetchers.sleeper.sleeper_context import SleeperContext
 
     frontend_settings = _load_frontend_context_settings(reader, db_name.replace("'", "''"))
-    league_name = (frontend_settings.get("league_name") or renewal.get("name") or frontend.get("league_name") or "").strip()
+    league_name = (frontend_settings.get("league_name") or league.get("name") or frontend.get("league_name") or "").strip()
     if not league_name:
         raise RuntimeError(f"Fly has no league name for Sleeper league {db_name}")
-    renewal_id = str(renewal["league_id"])
+    league_id = str(league["league_id"])
     ctx = SleeperContext(
-        league_id=renewal_id,
+        league_id=league_id,
         league_name=league_name,
         username="",
-        start_year=active_year,
-        end_year=active_year,
+        start_year=year,
+        end_year=year,
         data_directory=work_dir,
         database_name=db_name,
         league_ids=known_league_ids,
@@ -367,12 +386,99 @@ def _build_context(
         is_private=frontend_settings.get("is_private") is True,
         import_mode="quick",
     )
-    users = client.get_league_users(renewal_id)
-    rosters = client.get_league_rosters(renewal_id)
+    users = client.get_league_users(league_id)
+    rosters = client.get_league_rosters(league_id)
     ctx.build_roster_mappings(rosters, users)
     context_path = work_dir / "sleeper_context.json"
     ctx.save(context_path)
-    return ctx, context_path, client, renewal
+    return ctx, context_path
+
+
+def _resolve_repair_league(
+    reader: Any,
+    *,
+    db_name: str,
+    year: int,
+    client: Any = None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any], Any]:
+    """Prove which Sleeper league one completed, already-imported season is.
+
+    The season's league ID must be the one its imported ``league_settings`` row
+    records (no renewal discovery), Sleeper must report that league as this
+    season, and the season must be complete: the active season keeps the normal
+    refresh, which owns freshness and the Update claim.
+
+    Returns (league, known_league_ids, saved context, client).
+    """
+    if client is None:
+        from multi_league.data_fetchers.sleeper.sleeper_api_client import SleeperAPIClient
+
+        client = SleeperAPIClient()
+    frontend, known_league_ids = _load_persisted_sleeper_chain(reader, db_name=db_name)
+    imported = reader.query(
+        "SELECT DISTINCT LOWER(TRIM(platform)) AS platform, CAST(league_key AS VARCHAR) AS league_key "
+        f"FROM public.league_settings WHERE db_name = {_sql_literal(db_name)} AND year = {int(year)}",
+        database="___leagues",
+    )
+    owners = {(str(row.get("platform") or ""), str(row.get("league_key") or "").strip()) for row in imported}
+    if len(owners) != 1 or next(iter(owners))[0] != "sleeper" or not next(iter(owners))[1]:
+        raise RuntimeError(f"{db_name} {year} is not one imported Sleeper season: {sorted(owners)}")
+    league_id = next(iter(owners))[1]
+    if str(known_league_ids.get(str(year)) or league_id) != league_id:
+        raise RuntimeError(f"{db_name} {year}: saved chain and imported settings disagree on the league ID")
+    league = client.get_league(league_id) or {}
+    if str(league.get("league_id") or "") != league_id or str(league.get("season") or "") != str(year):
+        raise RuntimeError(f"Sleeper league {league_id} is not the {year} season of {db_name}")
+    if str(league.get("status") or "").strip().lower() != "complete":
+        raise RuntimeError(
+            f"{db_name} {year} is not a completed Sleeper season; the normal refresh owns the active season"
+        )
+    known_league_ids[str(year)] = league_id
+    return league, known_league_ids, frontend, client
+
+
+def _build_repair_context(
+    *,
+    reader: Any,
+    db_name: str,
+    year: int,
+    work_dir: Path,
+    resolved: tuple[dict[str, Any], dict[str, str], dict[str, Any], Any] | None = None,
+) -> tuple[Any, Path, Any, dict[str, Any]]:
+    """Context for rebuilding one completed, already-imported Sleeper season."""
+    league, known_league_ids, frontend, client = resolved or _resolve_repair_league(
+        reader, db_name=db_name, year=year,
+    )
+    ctx, context_path = _season_context(
+        reader, client, db_name=db_name, year=year, league=league,
+        known_league_ids=known_league_ids, frontend=frontend, work_dir=work_dir,
+    )
+    return ctx, context_path, client, league
+
+
+def assert_repair_covers_season(refresh_weeks: Iterable[int], *, final_week: int | None) -> None:
+    """A season repair republishes the whole season partition, so it must hold every week.
+
+    NFL facts for a week the league scored can be missing (an ops gap); then a
+    rebuilt partition would silently drop that week, so the repair fails closed.
+    """
+    if not final_week or final_week < 1:
+        raise RuntimeError("season repair needs Sleeper's last scored week")
+    weeks = sorted({int(week) for week in refresh_weeks})
+    expected = list(range(1, int(final_week) + 1))
+    if weeks != expected:
+        raise RuntimeError(f"season repair must cover weeks 1-{final_week}; finalized NFL weeks give {weeks}")
+
+
+def _copy_local_db(local_db: Any, destination: Path) -> Path:
+    """Copy the rebuilt local league DuckDB out of the temporary work dir (repair preview)."""
+    import shutil
+
+    local_db.close()
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(local_db.db_path, destination)
+    return destination
 
 
 def _sleeper_future_schedule_weeks(active_league: dict[str, Any], *, regular_season_end: int) -> tuple[int, ...]:
@@ -651,7 +757,28 @@ def main(argv: list[str] | None = None) -> int:
         help="QA: refresh every finalized active-season week instead of the planned scope",
     )
     parser.add_argument("--json-out", type=Path, help="Optional non-secret run receipt path")
+    parser.add_argument(
+        "--repair-season",
+        type=int,
+        default=None,
+        help=(
+            "Admin repair: rebuild one completed, already-imported season from Sleeper through the "
+            "normal refresh pipeline and publish that season's partition (no Update claim or freshness)"
+        ),
+    )
+    parser.add_argument(
+        "--keep-local-db",
+        type=Path,
+        help="Repair preview: copy the rebuilt local league DuckDB here (publishes only with --execute)",
+    )
     args = parser.parse_args(argv)
+    repair_season = args.repair_season
+    if repair_season is not None and (
+        args.year or args.through_week or args.full_active_season or args.league_id or args.observed_manifest_digest
+    ):
+        parser.error("--repair-season takes its season, weeks and league ID from the imported season only")
+    if args.keep_local_db is not None and repair_season is None:
+        parser.error("--keep-local-db is a --repair-season preview option")
 
     os.environ["DATABASE_BACKEND"] = "fly"
     from multi_league.core.fleet_publish import build_fleet_partition_bundle
@@ -701,12 +828,15 @@ def main(argv: list[str] | None = None) -> int:
     from multi_league.core.league_update_status import start_league_update_execution
     from scripts.claim_manual_league_update import prepare_update_execution
     writer = FlyWriter()
+    # A season repair is not an Update: it neither captures the active-season
+    # manifest nor claims the Update lifecycle, so freshness never advances
+    # from a past-season publication.
     execution = prepare_update_execution(
         reader,
         writer,
         db_name=args.db,
         platform="sleeper",
-        execute=args.execute,
+        execute=args.execute and repair_season is None,
         observed_manifest_digest=args.observed_manifest_digest,
         dispatch_token=os.environ.get("LEAGUE_UPDATE_TOKEN"),
         attempt_id=os.environ.get("LEAGUE_UPDATE_ATTEMPT_ID"),
@@ -715,9 +845,21 @@ def main(argv: list[str] | None = None) -> int:
         run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0),
         output_path=Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None,
     )
-    active_year = args.year or int(
+    active_year = repair_season or args.year or int(
         reader.query_scalar("SELECT MAX(year) FROM nfl_historical.nfl_player_stats_all", database=OPS_DATABASE)
     )
+    repair_league = (
+        _resolve_repair_league(reader, db_name=args.db, year=repair_season)
+        if repair_season is not None else None
+    )
+    # The whole season, through Sleeper's own last scored week (the bound a
+    # full import uses); NFL week 18 is not a fantasy week in a 17-week league.
+    repair_final_week = (
+        int((repair_league[0].get("settings") or {}).get("last_scored_leg") or 0)
+        if repair_league is not None else None
+    )
+    if repair_final_week is not None and repair_final_week < 1:
+        raise RuntimeError(f"Sleeper reports no scored weeks for {args.db} {repair_season}")
     from multi_league.core.league_update_lineage import assert_canonical_history_complete
 
     # The source-plan and active-input scans share the same Fly DuckDB. Run
@@ -741,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     canonical_history = preflight["canonical_history"]
     source_plan_stage_seconds: dict[str, float] = {}
     source_stage_started = perf_counter()
-    persisted_plan = load_persisted_refresh_plan(
+    persisted_plan = None if repair_season is not None else load_persisted_refresh_plan(
         reader,
         database_name=args.db,
         active_season=active_year,
@@ -753,14 +895,17 @@ def main(argv: list[str] | None = None) -> int:
         reader,
         db_name=args.db,
         year=active_year,
-        through_week=args.through_week,
+        through_week=repair_final_week if repair_season is not None else args.through_week,
     )
     source_plan_stage_seconds["active_inputs"] = round(perf_counter() - source_stage_started, 3)
     print(f"[weekly-refresh-source] {source_plan_stage_seconds}")
     if finalized_ops.empty:
         raise RuntimeError(f"No finalized regular-season ops facts for {active_year}")
-    if args.execute and persisted_plan is None:
-        raise RuntimeError("executing update requires a captured source manifest")
+    # Only an Update owns freshness, so only an Update needs the captured manifest;
+    # a season repair publishes a past season and never advances freshness.
+    if repair_season is None:
+        if args.execute and persisted_plan is None:
+            raise RuntimeError("executing update requires a captured source manifest")
     captured_league_id = active_provider_league_id(persisted_plan, provider="sleeper")
     if args.league_id and captured_league_id and str(args.league_id) != captured_league_id:
         raise RuntimeError("caller and captured manifest have conflicting active Sleeper league IDs")
@@ -768,9 +913,11 @@ def main(argv: list[str] | None = None) -> int:
         planned_weeks=persisted_plan.weeks if persisted_plan is not None else None,
         finalized_weeks=finalized_ops["week"].dropna().tolist(),
         last_materialized_week=last_materialized_week,
-        through_week=args.through_week,
-        full_active_season=args.full_active_season,
+        through_week=repair_final_week if repair_season is not None else args.through_week,
+        full_active_season=args.full_active_season or repair_season is not None,
     )
+    if repair_season is not None:
+        assert_repair_covers_season(refresh_weeks, final_week=repair_final_week)
     receipt: dict[str, Any] = {
         "db_name": args.db,
         "year": active_year,
@@ -779,6 +926,8 @@ def main(argv: list[str] | None = None) -> int:
         "source_plan_stage_seconds": source_plan_stage_seconds,
         "canonical_history": canonical_history,
     }
+    if repair_season is not None:
+        receipt["repair_season"] = int(repair_season)
     receipt.update(finalized_source_boundary(finalized_ops, year=active_year))
     from multi_league.core.league_refresh import size_update_deadline
 
@@ -825,13 +974,18 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix=f"{args.db}_weekly_refresh_") as temp_dir:
         work_dir = Path(temp_dir)
-        ctx, context_path, client, active_league = _build_context(
-            reader=reader,
-            db_name=args.db,
-            active_year=active_year,
-            work_dir=work_dir,
-            active_league_id=captured_league_id or args.league_id,
-        )
+        if repair_league is not None:
+            ctx, context_path, client, active_league = _build_repair_context(
+                reader=reader, db_name=args.db, year=active_year, work_dir=work_dir, resolved=repair_league,
+            )
+        else:
+            ctx, context_path, client, active_league = _build_context(
+                reader=reader,
+                db_name=args.db,
+                active_year=active_year,
+                work_dir=work_dir,
+                active_league_id=captured_league_id or args.league_id,
+            )
         if ctx is None:
             receipt["status"] = "NO_ACTIVE_RENEWAL"
             receipt["phase_seconds"] = timer.finish()
@@ -847,9 +1001,11 @@ def main(argv: list[str] | None = None) -> int:
         timer.mark("source_snapshot")
         from multi_league.core.homepage_refresh import _load_homepage_source_frames
 
+        # A repair preview runs the whole graph locally; only --execute publishes.
+        builds_locally = bool(args.execute or repair_season is not None)
         homepage_source_future = start_background_refresh_call(
             lambda: _load_homepage_source_frames(reader, args.db)
-        ) if args.execute else None
+        ) if builds_locally else None
         receipt["base_generation"] = base_generation
         # Context is required by the shared segment resolver. Settings can be
         # absent for a first played season; the normal provider fetch below
@@ -910,7 +1066,7 @@ def main(argv: list[str] | None = None) -> int:
                     work_dir=work_dir,
                     scoring_info=active_scoring,
                 )
-            ) if args.execute else nullcontext(None)
+            ) if builds_locally else nullcontext(None)
             with ops_context as ops_future:
                 receipt["fetch_rows"] = _merge_active_payloads(
                     ctx=ctx,
@@ -936,7 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
                     and receipt["fetch_rows"].get("draft_validated") is True
                 )
                 timer.mark("provider_fetch")
-                if not args.execute:
+                if not builds_locally:
                     receipt["status"] = "DRY_RUN_READY"
                     receipt["phase_seconds"] = timer.finish()
                     _write_receipt(receipt, args.json_out)
@@ -1031,9 +1187,11 @@ def main(argv: list[str] | None = None) -> int:
             local_db.connect()
             from multi_league.core.league_update_publish_claim import renew_claim_for_publication
 
+            # A season repair holds no Update claim (it was never dispatched by the
+            # UI); the generation-fenced merge below still rejects a stale base.
             claim_future = start_background_refresh_call(
                 lambda: renew_claim_for_publication(reader, database_name=args.db, platform="sleeper")
-            )
+            ) if repair_season is None else None
             stage_timer = PhaseTimer()
             from multi_league.core.league_update_ownership import (
                 assert_refresh_preservation,
@@ -1068,6 +1226,14 @@ def main(argv: list[str] | None = None) -> int:
 
             receipt["ownership"] = assert_publish_table_ownership(publish_tables)
             stage_timer.mark("derived_output_validation")
+            receipt["publish_tables"] = list(publish_tables)
+            if repair_season is not None and not args.execute:
+                receipt["status"] = "REPAIR_PREVIEW_READY"
+                if args.keep_local_db is not None:
+                    receipt["local_db_copy"] = str(_copy_local_db(local_db, args.keep_local_db))
+                receipt["phase_seconds"] = timer.finish()
+                _write_receipt(receipt, args.json_out)
+                return 0
             stage = stage_refresh_partitions(
                 local_db.connect(),
                 db_name=args.db,
@@ -1087,7 +1253,8 @@ def main(argv: list[str] | None = None) -> int:
                     rebuild_career_rollups=True,
                     rebuild_homepage_rollups=False,
                     repair_missing_season_rollups=(
-                        "missing_derived_aggregate" in persisted_plan.reasons
+                        persisted_plan is not None
+                        and "missing_derived_aggregate" in persisted_plan.reasons
                     ),
                 )
             finally:
@@ -1095,7 +1262,8 @@ def main(argv: list[str] | None = None) -> int:
             stage_timer.mark("bundle_build")
             receipt["homepage_preservation_stage_seconds"] = stage_timer.finish()
             timer.mark("homepage_preservation_stage")
-            claim_future.result()
+            if claim_future is not None:
+                claim_future.result()
             timer.mark("prepublish_claim")
             result = FlyTarget().merge_fleet_partition(
                 bundle.path,

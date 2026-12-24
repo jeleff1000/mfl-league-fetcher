@@ -511,3 +511,126 @@ def test_playoff_rosters_sleeper_lists_without_a_matchup_are_the_idle_team_weeks
 
     assert idle == ((15, "10"), (15, "5"))
     assert client.calls == [15]  # regular-season weeks never declare a team idle
+
+
+class RepairReader(ChainReader):
+    """ChainReader plus the season-repair league_settings lookup for one year."""
+
+    def __init__(self, *, context: dict, settings: list[dict]):
+        super().__init__(context=context, settings=settings)
+
+    def query(self, sql: str, *, database: str):
+        if "FROM public.league_settings" in sql and "AND year = " in sql:
+            year = int(sql.rsplit("AND year = ", 1)[1].split()[0])
+            return [
+                {"platform": row["platform"], "league_key": row["league_key"]}
+                for row in self.settings if int(row["year"]) == year
+            ]
+        return super().query(sql, database=database)
+
+
+def _repair_provider(leagues: dict):
+    class Provider:
+        def get_league(self, league_id):
+            return leagues.get(league_id)
+
+        def get_league_users(self, league_id):
+            return [{"user_id": "u1", "display_name": "Owner", "metadata": {}}]
+
+        def get_league_rosters(self, league_id):
+            return [{"roster_id": 1, "owner_id": "u1", "players": [], "settings": {}}]
+
+    return Provider()
+
+
+_REPAIR_SETTINGS = [
+    {"year": 2022, "platform": "sleeper", "league_key": "s2022"},
+    {"year": 2026, "platform": "sleeper", "league_key": "s2026"},
+]
+_REPAIR_CONTEXT = {"platform": "sleeper", "league_id": "s2026", "league_name": "Saved Name",
+                   "league_ids_json": '{"2022":"s2022","2026":"s2026"}'}
+
+
+def test_season_repair_rebuilds_the_imported_league_for_that_completed_season(tmp_path):
+    """we_bleed_maroon 2022: the repair targets exactly the season's imported league ID."""
+    from refresh_sleeper_active_season import _build_repair_context, _resolve_repair_league
+
+    provider = _repair_provider({
+        "s2022": {"league_id": "s2022", "season": "2022", "status": "complete", "name": "Saved Name",
+                  "settings": {"last_scored_leg": 17}},
+    })
+    reader = RepairReader(context=_REPAIR_CONTEXT, settings=_REPAIR_SETTINGS)
+    resolved = _resolve_repair_league(reader, db_name="mixed_league", year=2022, client=provider)
+    ctx, path, _, league = _build_repair_context(
+        reader=reader, db_name="mixed_league", year=2022, work_dir=tmp_path, resolved=resolved,
+    )
+
+    assert league["league_id"] == "s2022"
+    assert ctx.league_id == "s2022"
+    assert (ctx.start_year, ctx.end_year) == (2022, 2022)
+    assert ctx.get_league_id_for_year(2022) == "s2022"
+    assert path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("league", "message"),
+    [
+        ({"league_id": "s2022", "season": "2023", "status": "complete"}, "is not the 2022 season"),
+        ({"league_id": "other", "season": "2022", "status": "complete"}, "is not the 2022 season"),
+        ({"league_id": "s2022", "season": "2022", "status": "in_season"}, "not a completed Sleeper season"),
+    ],
+)
+def test_season_repair_refuses_a_league_sleeper_does_not_confirm_as_that_completed_season(league, message):
+    from refresh_sleeper_active_season import _resolve_repair_league
+
+    provider = _repair_provider({"s2022": league})
+    reader = RepairReader(context=_REPAIR_CONTEXT, settings=_REPAIR_SETTINGS)
+    with pytest.raises(RuntimeError, match=message):
+        _resolve_repair_league(reader, db_name="mixed_league", year=2022, client=provider)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        [{"year": 2026, "platform": "sleeper", "league_key": "s2026"}],  # season never imported
+        [{"year": 2022, "platform": "yahoo", "league_key": "y2022"},
+         {"year": 2026, "platform": "sleeper", "league_key": "s2026"}],  # another provider's season
+    ],
+)
+def test_season_repair_only_rebuilds_a_season_imported_from_sleeper(settings):
+    from refresh_sleeper_active_season import _resolve_repair_league
+
+    provider = _repair_provider({"s2022": {"league_id": "s2022", "season": "2022", "status": "complete"}})
+    context = {**_REPAIR_CONTEXT, "league_ids_json": '{"2026":"s2026"}'}
+    with pytest.raises(RuntimeError, match="is not one imported Sleeper season"):
+        _resolve_repair_league(RepairReader(context=context, settings=settings),
+                               db_name="mixed_league", year=2022, client=provider)
+
+
+def test_season_repair_must_republish_every_week_of_the_season():
+    from refresh_sleeper_active_season import assert_repair_covers_season
+
+    assert_repair_covers_season([1, 2, 3], final_week=3)
+    with pytest.raises(RuntimeError, match="must cover weeks 1-17"):
+        assert_repair_covers_season([w for w in range(1, 18) if w != 9], final_week=17)
+    with pytest.raises(RuntimeError, match="last scored week"):
+        assert_repair_covers_season([1, 2], final_week=0)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--year", "2026"], ["--through-week", "3"], ["--full-active-season"], ["--league-id", "x"],
+     ["--observed-manifest-digest", "d"]],
+)
+def test_season_repair_cannot_be_mixed_with_active_season_scope_flags(extra):
+    from refresh_sleeper_active_season import main
+
+    with pytest.raises(SystemExit):
+        main(["--db", "mixed_league", "--repair-season", "2022", *extra])
+
+
+def test_keep_local_db_is_only_a_season_repair_option():
+    from refresh_sleeper_active_season import main
+
+    with pytest.raises(SystemExit):
+        main(["--db", "mixed_league", "--keep-local-db", "x.duckdb"])

@@ -748,7 +748,55 @@ def fit_box_cut(st, cen, x0, x1, y0, y1):
     return nx0, nx1, cy0, cy1
 
 
-def number_cells(w, spec, cut=None, fit=None):
+OWN = 0       # 1 = STROKE OWNERSHIP (Joe 12-24, N18): every handwriting stroke belongs to ONE box
+
+
+def hand_labels(w):
+    """the panel's handwriting components WITH their label map (printed rules painted out, ink < 130, >= 12 px)"""
+    hw = (drop_rules(w, 5) < 130).astype(np.uint8)
+    _, lab, st, cen = cv2.connectedComponentsWithStats(hw, connectivity=8)
+    keep = st[:, cv2.CC_STAT_AREA] >= 12
+    keep[0] = False
+    return lab, st, cen, keep
+
+
+def own_strokes(L, y0, y1, own):
+    """Joe 12-24: 'the same number in the same handwriting can be in back-to-back cells, or a piece of a number and the
+    whole number in the next cell' - one stroke cut into two boxes. The row's strokes (centre inside the row band) are
+    grouped into NUMBERS (a horizontal gap <= 0.3 row heights joins them) and each number goes to the ONE column
+    holding its ink-weighted centre (the name column included, so a name's ink leaves the number boxes).
+    -> {column index (-1 = name): [component labels]}"""
+    lab, st, cen, keep = own
+    h = max(1, y1 - y0)
+    ids = [i for i in np.flatnonzero(keep) if y0 <= cen[i, 1] <= y1 and L[0] - 4 <= cen[i, 0] <= L[-1] + 4]
+    ids.sort(key=lambda i: st[i, 0])
+    groups, cur, right = [], [], None
+    for i in ids:
+        x0_, x1_ = st[i, 0], st[i, 0] + st[i, 2]
+        if cur and x0_ - right <= max(4, 0.3 * h):
+            cur.append(i); right = max(right, x1_)
+        else:
+            if cur:
+                groups.append(cur)
+            cur, right = [i], x1_
+    if cur:
+        groups.append(cur)
+    out = {}
+    for g in groups:
+        a = st[g, cv2.CC_STAT_AREA].astype(float)
+        cx = float((cen[g, 0] * a).sum() / a.sum())
+        c = -1
+        for j in range(len(L) - 2):
+            if L[j + 1] <= cx < L[j + 2]:
+                c = j
+                break
+        if cx >= L[-1]:
+            c = len(L) - 3
+        out.setdefault(c, []).extend(int(i) for i in g)
+    return out
+
+
+def number_cells(w, spec, cut=None, fit=None, own=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
     rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
     digit reader learned that the leftmost vertical stroke at a box edge is the printed rule - on rule-free boxes it
@@ -760,8 +808,27 @@ def number_cells(w, spec, cut=None, fit=None):
     for s, v in spec.items():
         L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
+            owned = own_strokes(L, y0, y1, own) if own is not None else None
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
+                if owned is not None:     # N18: the box holds its OWN numbers whole and nobody else's strokes
+                    lab, st, _, keep = own
+                    mine = owned.get(c, [])
+                    cx0, cx1, cy0, cy1 = max(0, x0 - PADX), x1 + PADX, y0 + INY, y1 - INY + 1
+                    if mine:
+                        bx0 = int(st[mine, 0].min()) - 3; bx1 = int((st[mine, 0] + st[mine, 2]).max()) + 3
+                        by0 = int(st[mine, 1].min()) - 1; by1 = int((st[mine, 1] + st[mine, 3]).max()) + 1
+                        cx0 = max(0, max(x0 - PADX - 60, min(cx0, bx0))); cx1 = min(x1 + PADX + 60, max(cx1, bx1))
+                        cy0 = max(0, max(y0 - 6, min(cy0, by0))); cy1 = min(y1 + 6, max(cy1, by1))
+                    crop = cut[cy0:cy1, cx0:cx1].copy()
+                    sub = lab[cy0:cy1, cx0:cx1]
+                    crop[keep[sub] & ~np.isin(sub, mine)] = 255
+                    inner = cut[y0 + 10:y1 - 8, x0 + 8:x1 - 8].copy()
+                    isub = lab[y0 + 10:y1 - 8, x0 + 8:x1 - 8]
+                    if inner.size:
+                        inner[keep[isub] & ~np.isin(isub, mine)] = 255
+                    res.append((s, k, c, norm_cell(crop), float((inner < 130).mean()) if inner.size else 0.0))
+                    continue
                 if fit is not None:
                     fx0, fx1, fy0, fy1 = (fit_box_cut if INKFIT == 2 else fit_box)(*fit, x0, x1, y0, y1)
                     crop = cut[fy0:fy1, fx0:fx1]
@@ -904,7 +971,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -917,6 +984,7 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
+    ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
@@ -924,6 +992,7 @@ def main() -> int:
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
     SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix, a.anchorfit, a.tkdsplit
+    OWN = a.own
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -975,7 +1044,8 @@ def main() -> int:
                     elif SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
-                                                          hand_components(w) if INKFIT else None):
+                                                          hand_components(w) if INKFIT else None,
+                                                          hand_labels(w) if OWN else None):
                         if CLEAN:              # the box as the --clean reader trained on it; its ink from the clean box
                             img = crop_clean.clean(img); ink = crop_clean.inner_ink(img)
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,

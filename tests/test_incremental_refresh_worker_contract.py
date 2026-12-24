@@ -630,7 +630,7 @@ def test_espn_refresh_validates_raw_roster_team_coverage_before_safe_filtering()
     assert "validate_provider_team_inventory(" in text
     assert text.index("validate_active_roster_frame(") < text.index("filter_rosters_to_finalized_games(")
     assert text.index("validate_active_roster_frame(") < text.index("bundle = build_fleet_partition_bundle(")
-    assert "espn_schedule_is_final(normalized, expected_team_ids=expected_team_ids)" in text
+    assert "espn_schedule_is_final(normalized, expected_team_ids=expected_team_ids, period_complete=True)" in text
     assert "validate_espn_final_matchup_frame(" in text
     assert text.index("validate_espn_final_matchup_frame(") < text.index(
         'merge_provider_refresh_table(\n            local_db,\n            "matchup"'

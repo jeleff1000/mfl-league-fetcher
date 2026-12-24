@@ -1009,17 +1009,27 @@ def espn_regular_season_bye_team_ids(
     schedule_rows: Iterable[dict[str, Any]],
     *,
     expected_team_ids: Iterable[str] | None,
+    period_complete: bool = False,
 ) -> set[str]:
-    """Recognize ESPN's single bye only in a complete odd-team native graph.
+    """Recognize ESPN regular-season byes only in a complete native graph.
 
     Regular-season byes have no away side and remain UNDECIDED forever.
-    A one-sided row alone cannot distinguish that from a truncated response.
+    A one-sided row alone cannot distinguish that from a truncated response,
+    so a bye is recognized only when every team appears exactly once:
+
+    - an odd-team week with exactly one team alone (the weekly bye), or
+    - a week with no head-to-head games at all, every team alone: a schedule
+      longer than its round-robin (13 teams over 14 weeks, league 1143436229
+      week 14; the_rubes week 14). Nothing in such a week ever resolves, so it
+      counts only once its period is over (``period_complete``) and only when
+      every team carries a score (played lineups, not unscheduled slots).
     """
     expected = {str(team_id).strip() for team_id in expected_team_ids or ()}
-    if len(expected) < 3 or len(expected) % 2 != 1 or "" in expected:
+    if len(expected) < 2 or "" in expected:
         return set()
     observed: list[str] = []
     byes: set[str] = set()
+    bye_points: list[float | None] = []
     periods: set[int] = set()
     for row in schedule_rows:
         if not isinstance(row, dict) or str(row.get("playoffTierType") or "").strip().upper() != "NONE":
@@ -1042,19 +1052,31 @@ def espn_regular_season_bye_team_ids(
             if str(row.get("winner") or "").strip().upper() != "UNDECIDED":
                 return set()
             byes.add(home_id)
+            try:
+                bye_points.append(float(home.get("totalPoints")))
+            except (TypeError, ValueError):
+                bye_points.append(None)
         elif isinstance(away, dict) and str(away.get("teamId") or "").strip():
             observed.append(str(away["teamId"]).strip())
         else:
             return set()
-    if len(periods) != 1 or len(byes) != 1 or len(observed) != len(expected) or set(observed) != expected:
+    if len(periods) != 1 or len(observed) != len(expected) or set(observed) != expected:
         return set()
-    return byes
+    if len(byes) == 1 and len(expected) >= 3 and len(expected) % 2 == 1:
+        return byes
+    if (
+        period_complete and byes == expected
+        and all(points is not None for points in bye_points) and any(points > 0 for points in bye_points)
+    ):
+        return byes
+    return set()
 
 
 def espn_schedule_is_final(
     schedule_rows: Iterable[dict[str, Any]],
     *,
     expected_team_ids: Iterable[str] | None = None,
+    period_complete: bool = False,
 ) -> bool:
     """Whether ESPN has resolved every matchup in one scoring period.
 
@@ -1066,7 +1088,9 @@ def espn_schedule_is_final(
     if not rows:
         return False
     expected = None if expected_team_ids is None else {str(team_id).strip() for team_id in expected_team_ids}
-    regular_byes = espn_regular_season_bye_team_ids(rows, expected_team_ids=expected)
+    regular_byes = espn_regular_season_bye_team_ids(
+        rows, expected_team_ids=expected, period_complete=period_complete,
+    )
     final_outcomes = {"HOME", "AWAY", "TIE"}
     observed_teams: set[str] = set()
     for row in rows:

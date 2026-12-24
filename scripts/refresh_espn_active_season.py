@@ -92,7 +92,10 @@ def _closed_espn_schedule(
     if native_period < 1 or native_period >= int(current_matchup_period):
         return None
 
-    regular_byes = espn_regular_season_bye_team_ids(schedule_rows, expected_team_ids=expected_team_ids)
+    # Gated above: this period ended before the current one.
+    regular_byes = espn_regular_season_bye_team_ids(
+        schedule_rows, expected_team_ids=expected_team_ids, period_complete=True,
+    )
     normalized: list[dict[str, Any]] = []
     for source_row in schedule_rows:
         if not isinstance(source_row, dict):
@@ -148,7 +151,7 @@ def _closed_espn_schedule(
             )
         normalized.append(row)
 
-    if not espn_schedule_is_final(normalized, expected_team_ids=expected_team_ids):
+    if not espn_schedule_is_final(normalized, expected_team_ids=expected_team_ids, period_complete=True):
         return None
     return normalized
 
@@ -269,7 +272,7 @@ def _hydrate_zero_espn_schedule_scores(
                 f"missing={sorted(expected - set(totals))}, extra={sorted(set(totals) - expected)}"
             )
 
-        regular_byes = espn_regular_season_bye_team_ids(schedule_rows, expected_team_ids=expected)
+        regular_byes = espn_regular_season_bye_team_ids(schedule_rows, expected_team_ids=expected, period_complete=True)
         for row in schedule_rows:
             if row.get("away") is None and str((row.get("home") or {}).get("teamId")) in regular_byes:
                 continue
@@ -293,7 +296,7 @@ def _hydrate_zero_espn_schedule_scores(
                 else "TIE"
             )
 
-        if not espn_schedule_is_final(schedule_rows, expected_team_ids=tuple(expected)):
+        if not espn_schedule_is_final(schedule_rows, expected_team_ids=tuple(expected), period_complete=True):
             raise IncompleteSourceError(f"ESPN week {week} lineup-derived matchup graph is incomplete")
 
 
@@ -835,6 +838,7 @@ def _merge_active_payloads(
                 expected_team_ids=expected_team_ids,
                 raw_schedule=final_schedule_graphs[week],
                 matchups=weekly_matchups,
+                period_complete=True,
             )
         merge_provider_refresh_table(
             local_db,

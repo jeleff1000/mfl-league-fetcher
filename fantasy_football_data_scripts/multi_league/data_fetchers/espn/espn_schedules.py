@@ -63,7 +63,10 @@ def full_espn_schedule_frame(
             for week, period in period_by_week.items() if period == native_period
         )
     byes_by_period = {
-        period: espn_regular_season_bye_team_ids(matches, expected_team_ids=expected)
+        period: espn_regular_season_bye_team_ids(
+            matches, expected_team_ids=expected,
+            period_complete=current_matchup_period is not None and int(current_matchup_period) > int(period),
+        )
         for period, matches in native_rows.items()
     }
     for week, native_period, matchup in expanded:

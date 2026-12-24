@@ -226,14 +226,30 @@ def _fetch_raw_scoring_week_schedule(client, league, year: int, week: int):
     )
 
 
-def _matchup_period_is_final(schedule: list[dict], *, expected_team_ids=None) -> bool:
+def _espn_week_period_complete(league, week: int) -> bool:
+    """Whether ESPN's current matchup period is already past this week's native period."""
+    from multi_league.core.espn_playoff_settings import espn_matchup_periods_for_weeks
+    from multi_league.core.league_refresh import RefreshScopeError
+
+    try:
+        current = int(getattr(league, "currentMatchupPeriod", None) or 0)
+        mapping = getattr(getattr(league, "settings", None), "matchup_periods", None)
+        native = int(espn_matchup_periods_for_weeks(mapping, [int(week)])[int(week)])
+    except (TypeError, ValueError, KeyError, RefreshScopeError):
+        return False
+    return current > 0 and native < current
+
+
+def _matchup_period_is_final(schedule: list[dict], *, expected_team_ids=None, period_complete: bool = False) -> bool:
     """Respect explicit outcomes without changing legacy missing-winner fallback."""
     if not any(str(row.get("winner") or "").strip() for row in schedule):
         return True
     # Playoff scoreboards legitimately contain only the remaining bracket.
     # Regular byes require the independent league inventory as proof.
     regular = all(str(row.get("playoffTierType") or "").strip().upper() == "NONE" for row in schedule)
-    return espn_schedule_is_final(schedule, expected_team_ids=expected_team_ids if regular else None)
+    return espn_schedule_is_final(
+        schedule, expected_team_ids=expected_team_ids if regular else None, period_complete=period_complete,
+    )
 
 
 def _box_score_snapshot_signature(box_scores: list, raw_schedule_lookup: dict | None = None) -> tuple:
@@ -468,6 +484,7 @@ def fetch_espn_matchups_modern(
         if not _matchup_period_is_final(
             raw_schedule,
             expected_team_ids=tuple(str(team.team_id) for team in getattr(league, "teams", []) or []) or None,
+            period_complete=_espn_week_period_complete(league, week),
         ):
             log(f"  [MATCHUPS] {year} week {week}: fantasy outcomes not final; holding matchup rows")
             break
@@ -810,6 +827,7 @@ def fetch_espn_matchups_legacy(
         if not _matchup_period_is_final(
             raw_schedule,
             expected_team_ids=tuple(str(team.team_id) for team in getattr(league, "teams", []) or []) or None,
+            period_complete=_espn_week_period_complete(league, week),
         ):
             log(f"  [MATCHUPS] {year} week {week}: fantasy outcomes not final; holding matchup rows")
             continue

@@ -1201,12 +1201,13 @@ def validate_espn_final_matchup_frame(
     expected_team_ids: tuple[str, ...],
     raw_schedule: list[dict[str, Any]],
     matchups: pd.DataFrame,
+    period_complete: bool = False,
 ) -> int:
     """Compare ESPN's fetched final rows with its already-read raw pair graph."""
     from multi_league.core.league_refresh import espn_schedule_is_final
 
     expected = {str(team_id).strip() for team_id in expected_team_ids}
-    if not espn_schedule_is_final(raw_schedule, expected_team_ids=expected_team_ids):
+    if not espn_schedule_is_final(raw_schedule, expected_team_ids=expected_team_ids, period_complete=period_complete):
         raise IncompleteSourceError("ESPN raw final matchup graph is incomplete")
     required = {"year", "week", "team_key", "matchup_id", "is_bye_week", "team_points", "opponent_points"}
     if not isinstance(matchups, pd.DataFrame) or not required <= set(matchups):

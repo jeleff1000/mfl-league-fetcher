@@ -378,3 +378,81 @@ def test_every_raw_espn_league_payload_is_normalized_at_the_client():
     assert espn_schedule_is_final(raw["schedule"], expected_team_ids=THIRTEEN)
     scheduled = client.get_raw_schedule(2025, 2)
     assert next(row for row in scheduled if row["id"] == 7)["home"]["teamId"] == 4
+
+
+def no_matchup_week(team_ids, period=14):
+    # A schedule longer than its round-robin: every team alone, no head-to-head games
+    # (13-team league 1143436229 2025 week 14; 10-team the_rubes 2026 week 14).
+    return [
+        {"id": index, "matchupPeriodId": period, "playoffTierType": "NONE", "winner": "UNDECIDED",
+         "home": {"teamId": int(team), "totalPoints": 100.0 + index}, "away": None}
+        for index, team in enumerate(team_ids, start=1)
+    ]
+
+
+@pytest.mark.parametrize("team_ids", [THIRTEEN, tuple(str(team) for team in range(1, 11))])
+def test_a_week_without_head_to_head_games_is_an_all_bye_week_once_it_is_over(team_ids):
+    from multi_league.core.league_refresh import espn_regular_season_bye_team_ids
+
+    rows = no_matchup_week(team_ids)
+    # While its period could still be live, nothing distinguishes it from a partial response.
+    assert espn_regular_season_bye_team_ids(rows, expected_team_ids=team_ids) == set()
+    assert not espn_schedule_is_final(rows, expected_team_ids=team_ids)
+    assert espn_regular_season_bye_team_ids(rows, expected_team_ids=team_ids, period_complete=True) == set(team_ids)
+    assert espn_schedule_is_final(rows, expected_team_ids=team_ids, period_complete=True)
+
+
+@pytest.mark.parametrize("variant", ["missing_team", "duplicate_team", "extra_pair_plus_byes", "decided_bye", "unscored_slots"])
+def test_an_all_bye_week_still_rejects_an_incomplete_graph(variant):
+    from multi_league.core.league_refresh import espn_regular_season_bye_team_ids
+
+    rows = no_matchup_week(THIRTEEN)
+    if variant == "missing_team":
+        rows.pop()
+    if variant == "duplicate_team":
+        rows[-1]["home"]["teamId"] = 1
+    if variant == "extra_pair_plus_byes":
+        rows[0]["away"] = {"teamId": rows[1]["home"]["teamId"]}
+        rows[0]["winner"] = "HOME"
+        rows.pop(1)
+    if variant == "decided_bye":
+        rows[0]["winner"] = "HOME"
+    if variant == "unscored_slots":  # unscheduled placeholders carry no scores
+        for row in rows:
+            row["home"].pop("totalPoints")
+    assert espn_regular_season_bye_team_ids(rows, expected_team_ids=THIRTEEN, period_complete=True) == set()
+    assert not espn_schedule_is_final(rows, expected_team_ids=THIRTEEN, period_complete=True)
+
+
+def test_schedule_builds_an_all_bye_week_only_after_its_period():
+    week13 = no_matchup_week(THIRTEEN, period=1)
+    # Make week 1 a normal odd-team week: six pairs and one bye.
+    week13 = [
+        {"id": 100 + index, "matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "HOME",
+         "home": {"teamId": home, "totalPoints": 100.0}, "away": {"teamId": away, "totalPoints": 90.0}}
+        for index, (home, away) in enumerate([(9, 2), (5, 12), (4, 7), (6, 8), (11, 10), (3, 1)])
+    ] + [{"id": 199, "matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "UNDECIDED",
+          "home": {"teamId": 13, "totalPoints": 0.0}, "away": None}]
+    rows = week13 + no_matchup_week(THIRTEEN, period=2)
+    frame = espn_schedules.full_espn_schedule_frame(
+        ctx=context(), raw_schedule=rows, year=2025, regular_season_weeks=2,
+        expected_team_ids=THIRTEEN, current_matchup_period=17,
+    )
+    assert frame.groupby("week").size().to_dict() == {1: 13, 2: 13}
+    assert frame.loc[frame.week.eq(2), "opponent"].eq("BYE").all()
+    assert frame.loc[frame.week.eq(2), ["win", "loss"]].isna().all().all()
+    # While week 2 is the current period it is not a verified bye week: its rows
+    # stay unscheduled placeholders (no opponent, not BYE) like any live week.
+    live = espn_schedules.full_espn_schedule_frame(
+        ctx=context(), raw_schedule=rows, year=2025, regular_season_weeks=2,
+        expected_team_ids=THIRTEEN, current_matchup_period=2,
+    )
+    assert not live.loc[live.week.eq(2), "opponent"].eq("BYE").any()
+
+
+@pytest.mark.parametrize("current, week, expected", [(17, 14, True), (14, 14, False), (None, 3, False)])
+def test_matchup_fetcher_knows_when_a_week_period_is_over(current, week, expected):
+    from multi_league.data_fetchers.espn.espn_matchups import _espn_week_period_complete
+
+    league = SimpleNamespace(currentMatchupPeriod=current, settings=SimpleNamespace(matchup_periods=None))
+    assert _espn_week_period_complete(league, week) is expected

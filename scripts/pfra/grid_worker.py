@@ -947,6 +947,20 @@ def read(net, imgs, bs=512):
 TKDSPLIT = 0   # 1 = F44 (12-24): TKD/YDS boxes read by halves along their printed diagonal
 
 
+SPLITROWS = 0   # 1 = MEASURE split rows (N22): non-sack boxes holding a hand-drawn diagonal read by halves into column 'sp'
+
+
+def has_diagonal(im, min_len=70):
+    """a long rising diagonal stroke in the box (Hough on its ink, slope as the sack box's printed diagonal) - a split row
+    (N22, 12-24: 'CLARK / KAY', two players in one printed row, each box '2/1', '14/3' across a hand-drawn diagonal)"""
+    ink = (im < 128).astype(np.uint8) * 255
+    L = cv2.HoughLinesP(ink, 1, np.pi / 180, threshold=25, minLineLength=min_len, maxLineGap=12)
+    for x1, y1, x2, y2 in (L.reshape(-1, 4) if L is not None else []):
+        if x2 != x1 and -0.8 < (y2 - y1) / (x2 - x1) < -0.12:
+            return True
+    return False
+
+
 def tkd_halves(im):
     """the TKD/YDS box's two halves: the printed diagonal (longest falling line, Hough; else corner to corner), each
     triangle kept alone (3 px off the line), cropped and normalised like any box -> [upper, lower] (None = no ink).
@@ -1004,7 +1018,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1017,6 +1031,7 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
+    ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
     ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
@@ -1026,6 +1041,7 @@ def main() -> int:
     a = ap.parse_args()
     SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix, a.anchorfit, a.tkdsplit
     OWN = a.own
+    SPLITROWS = a.splitrows
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -1093,6 +1109,17 @@ def main() -> int:
                 bid = str(m.get("game") or "")
                 net_ = team_nets.get(bid[9:12], main_net) if len(bid) >= 12 else main_net
                 d = pd.DataFrame(rows); d["p"], d["pconf"] = read(net_, imgs)
+                if SPLITROWS:                 # N22 measurement: a split row's boxes read by halves into 'sp' (p unchanged)
+                    d["sp"] = ""
+                    for i_ in range(len(d)):
+                        if (d.at[i_, "sec"] == "PASSING" and d.at[i_, "col"] == 3) or not has_diagonal(imgs[i_]):
+                            continue
+                        hs_ = tkd_halves(imgs[i_])
+                        if hs_[0] is None or hs_[1] is None:
+                            continue
+                        (ta, tb), _ = read(net_, hs_)
+                        if re.fullmatch(r"-?\d+(\.\d)?", ta or "") and re.fullmatch(r"-?\d+(\.\d)?", tb or ""):
+                            d.at[i_, "sp"] = f"{ta}/{tb}"
                 if TKDSPLIT:                  # F44: TKD/YDS by halves -> 'a/b' (only when both halves read a number)
                     for i_ in np.flatnonzero(((d.sec == "PASSING") & (d.col == 3)).values):
                         hs_ = tkd_halves(imgs[i_])

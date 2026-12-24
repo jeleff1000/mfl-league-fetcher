@@ -257,6 +257,52 @@ def test_aggregate_standings_normalizes_text_week_columns():
     ]
 
 
+def test_median_record_counts_only_regular_season_games():
+    """quarter_mile_league 2025: a consolation-bracket week's median result was added to
+    total_wins (moony84 showed 12 total wins; Sleeper's regular season record is 11-17).
+    Median wins/losses use the same regular-season scope as head-to-head wins/losses."""
+    from multi_league.transformations.aggregation.aggregate_standings import aggregate_standings
+
+    conn = duckdb.connect(":memory:")
+    conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+    db_name = _db_name(conn)
+    conn.execute(
+        """
+        CREATE TABLE public.matchup (
+            db_name VARCHAR, year INTEGER, week INTEGER, manager VARCHAR, team_name VARCHAR,
+            opponent VARCHAR, team_points DOUBLE, opponent_points DOUBLE, win INTEGER, loss INTEGER,
+            is_playoffs INTEGER, playoff_round VARCHAR, consolation_round VARCHAR, champion INTEGER,
+            sacko INTEGER, is_consolation INTEGER, final_playoff_seed INTEGER, is_bye_week INTEGER,
+            franchise_id VARCHAR, opponent_franchise_id VARCHAR, above_league_median INTEGER
+        )
+        """
+    )
+    conn.execute(f"CREATE TABLE public.league_settings (db_name VARCHAR, year INTEGER, uses_median BOOLEAN)")
+    conn.execute(f"INSERT INTO public.league_settings VALUES ('{db_name}', 2024, TRUE)")
+    rows = [
+        # Regular season: Alice wins and beats the median.
+        (db_name, 2024, 1, "Alice", "Alpha", "Bob", 110.0, 100.0, 1, 0, 0, None, None, 0, 0, 0, 1, 0, "A", "B", 1),
+        (db_name, 2024, 1, "Bob", "Beta", "Alice", 100.0, 110.0, 0, 1, 0, None, None, 0, 0, 0, 2, 0, "B", "A", 0),
+        # Consolation bracket week: Bob wins and beats the median; not a standings game.
+        (db_name, 2024, 15, "Alice", "Alpha", "Bob", 90.0, 120.0, 0, 1, 0, None, "consolation", 0, 0, 1, 1, 0, "A", "B", 0),
+        (db_name, 2024, 15, "Bob", "Beta", "Alice", 120.0, 90.0, 1, 0, 0, None, "consolation", 0, 0, 1, 2, 0, "B", "A", 1),
+    ]
+    conn.executemany(f"INSERT INTO public.matchup VALUES ({', '.join(['?'] * 21)})", rows)
+
+    aggregate_standings(conn, db_name, [2024])
+
+    result = conn.execute(
+        """
+        SELECT manager, wins, losses, above_median_wins, above_median_losses, total_wins, total_losses
+        FROM public.standings_by_year ORDER BY manager
+        """
+    ).fetchall()
+    assert result == [
+        ("Alice", 1, 0, 1, 0, 2, 0),
+        ("Bob", 0, 1, 0, 1, 0, 2),
+    ]
+
+
 def test_aggregate_standings_keeps_duplicate_manager_names_separate_by_franchise_id():
     from multi_league.transformations.aggregation.aggregate_standings import aggregate_standings
 

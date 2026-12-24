@@ -171,11 +171,18 @@ def aggregate_standings(
         median_select = ""
         if any_median:
             if has_median:
+                # Same regular-season scope as the head-to-head wins/losses: a
+                # consolation-bracket week's median result is not a standings game
+                # (quarter_mile_league 2025 showed 12 total wins for an 11-17 team).
+                regular = (
+                    "COALESCE(b.is_playoffs, 0) = 0 AND COALESCE(b.is_consolation, 0) = 0 "
+                    "AND COALESCE(b.is_bye_week, FALSE) = FALSE"
+                )
                 median_select = (
                     ",\n"
-                    "            SUM(CASE WHEN COALESCE(b.is_playoffs, 0) = 0 "
+                    f"            SUM(CASE WHEN {regular} "
                     "AND b.above_league_median = 1 THEN 1 ELSE 0 END) AS above_median_wins,\n"
-                    "            SUM(CASE WHEN COALESCE(b.is_playoffs, 0) = 0 "
+                    f"            SUM(CASE WHEN {regular} "
                     "AND b.above_league_median = 0 THEN 1 ELSE 0 END) AS above_median_losses"
                 )
             else:

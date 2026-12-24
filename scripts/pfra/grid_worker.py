@@ -904,6 +904,12 @@ def main() -> int:
         (out / "pilot.txt").write_text(a.pilot)
     form = Form(md)
     main_net = CRNN(); main_net.load_state_dict(torch.load(md / "crnn_ed0.pt", map_location="cpu")); main_net.eval()
+    avg_net = None                    # 12-24: AVG columns keep the reader that reads decimals (Joe's exam: production
+    if (md / "crnn_avg.pt").exists():  # reader AVG 71%, GF1 21%, GF2A 46% - AVG has no printed total to teach it)
+        avg_net = CRNN(); avg_net.load_state_dict(torch.load(md / "crnn_avg.pt", map_location="cpu")); avg_net.eval()
+    team_nets = {}                    # 12-24 (F39): one reader per home team - the crew that wrote the page
+    for tp in sorted((md / "team").glob("*.pt")):
+        n_ = CRNN(); n_.load_state_dict(torch.load(tp, map_location="cpu")); n_.eval(); team_nets[tp.stem] = n_
     folds = {}
     for p in sorted((md / "fold").glob("*.pt")):
         n = CRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); folds[p.stem] = n
@@ -953,7 +959,14 @@ def main() -> int:
                     pd.DataFrame([dict(occ16=occ16, page=page, side="", cc=-9.0, sec="NOPANELS", row="", col=-1, ink=0.0, p="", pconf=0.0)]).to_parquet(out / "pred" / f"{key}.parquet")
                     tally["nopanels"] = tally.get("nopanels", 0) + 1
                     continue
-                d = pd.DataFrame(rows); d["p"], d["pconf"] = read(main_net, imgs)
+                bid = str(m.get("game") or "")
+                net_ = team_nets.get(bid[9:12], main_net) if len(bid) >= 12 else main_net
+                d = pd.DataFrame(rows); d["p"], d["pconf"] = read(net_, imgs)
+                if avg_net is not None:
+                    av = np.flatnonzero(((d.sec == "RUSHING") | (d.sec == "PUNTING")).values & (d.col == 2).values)
+                    if len(av):
+                        pa_, ca_ = read(avg_net, [imgs[i] for i in av])
+                        d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
                 d.to_parquet(out / "pred" / f"{key}.parquet")
                 np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
                 game = m.get("game") or f"page:{key}"

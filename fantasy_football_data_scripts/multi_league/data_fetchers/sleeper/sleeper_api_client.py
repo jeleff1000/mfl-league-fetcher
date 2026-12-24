@@ -35,6 +35,26 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def official_matchup_points(matchup: dict[str, Any]) -> float:
+    """Sleeper's official score for one roster's matchup row, to the hundredth.
+
+    A commissioner override (``custom_points``) wins over the computed
+    ``points``. Sleeper serves overrides as float32 values (107.9 arrives as
+    107.9000015258789), so the raw number must be rounded to Sleeper's two
+    decimals before two teams are compared: a commissioner who forces a tie
+    by entering the opponent's score would otherwise produce a win for
+    whichever side the float noise favors (los_culeros 2024: Sleeper's
+    standings show 15 ties, the unrounded compare scored them as wins).
+    """
+    score = matchup.get("custom_points")
+    if score is None:
+        score = matchup.get("points", 0)
+    try:
+        return round(float(score or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 @dataclass
 class SleeperAPIConfig:
     """Configuration for Sleeper API client."""

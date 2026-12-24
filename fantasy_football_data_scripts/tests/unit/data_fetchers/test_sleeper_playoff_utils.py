@@ -534,6 +534,131 @@ def test_matchup_fetcher_uses_sleeper_custom_points_for_completed_championship(t
     assert battlecats["champion"] == 0
 
 
+def test_a_commissioner_forced_tie_is_a_tie_despite_float32_overrides(tmp_path: Path):
+    # los_culeros 2024: roster 10 was empty (0 points every week) and the commissioner
+    # entered the opponent's score as its custom_points, so Sleeper's standings show
+    # 15 ties. Sleeper serves the override as float32: 107.9 arrives as
+    # 107.9000015258789 (above the real score) and 145.98 as 145.97999572753906
+    # (below it). Compared unrounded, the empty team "won" week 6 and lost week 8.
+    league = {
+        "name": "Los Culeros",
+        "season": "2024",
+        "status": "complete",
+        "sport": "nfl",
+        "total_rosters": 10,
+        "settings": {
+            "playoff_teams": 6,
+            "playoff_week_start": 16,
+            "playoff_round_type": 0,
+            "last_scored_leg": 17,
+            "start_week": 1,
+            "type": 0,
+        },
+        "scoring_settings": {"rec": 1.0},
+        "roster_positions": ["QB", "RB", "WR", "TE", "FLEX", "BN"],
+    }
+    users = [
+        {"user_id": "u4", "display_name": "screwedupd", "metadata": {}},
+        {"user_id": "u5", "display_name": "shutemeagain", "metadata": {}},
+        {"user_id": "u10", "display_name": "NahManChill", "metadata": {}},
+    ]
+    rosters = [
+        {"roster_id": 4, "owner_id": "u4"},
+        {"roster_id": 5, "owner_id": "u5"},
+        {"roster_id": 10, "owner_id": "u10"},
+    ]
+    matchups_by_week = {
+        6: [
+            {"roster_id": 4, "matchup_id": 5, "points": 107.9, "custom_points": None},
+            {"roster_id": 10, "matchup_id": 5, "points": 0.0, "custom_points": 107.9000015258789},
+        ],
+        8: [
+            {"roster_id": 5, "matchup_id": 5, "points": 145.98, "custom_points": None},
+            {"roster_id": 10, "matchup_id": 5, "points": 0.0, "custom_points": 145.97999572753906},
+        ],
+    }
+
+    def _client():
+        return _FakeSleeperClient(league, matchups_by_week=matchups_by_week, users=users, rosters=rosters)
+
+    ctx = SleeperContext(
+        league_id="los_culeros_2024",
+        league_name="Los Culeros",
+        username="tester",
+        data_directory=tmp_path / "los_culeros",
+    )
+    matchups = SleeperMatchupFetcher(ctx, client=_client())
+    schedules = SleeperScheduleFetcher(ctx, client=_client())
+    for week in (6, 8):
+        for fetch, roster_map in (
+            (matchups.fetch_matchups_for_week, matchups._get_roster_mappings("los_culeros_2024")),
+            (schedules.fetch_schedule_for_week, schedules._get_roster_mappings("los_culeros_2024")),
+        ):
+            rows = fetch("los_culeros_2024", 2024, week, roster_map)
+            assert len(rows) == 2
+            for row in rows:
+                assert row["team_points"] == row["opponent_points"], (week, row["manager"])
+                assert (row["win"], row["loss"]) == (0, 0), (week, row["manager"])
+            for row in rows:
+                if "tie" in row:
+                    assert row["tie"] == 1, (week, row["manager"])
+
+
+def test_a_tied_playoff_game_takes_the_bracket_winner(tmp_path: Path):
+    # giant_eaglers_xiv 2022 third-place game (week 17): the commissioner entered
+    # Alex's 137.3 as Heather's custom_points (served as 137.3000030517578). Sleeper's
+    # bracket gives the game to roster 2 (Alex); the unrounded compare gave it to Heather.
+    league = {
+        "name": "Giant Eaglers",
+        "season": "2022",
+        "status": "complete",
+        "sport": "nfl",
+        "total_rosters": 10,
+        "settings": {
+            "playoff_teams": 6,
+            "playoff_week_start": 15,
+            "playoff_round_type": 0,
+            "last_scored_leg": 17,
+            "start_week": 1,
+            "type": 0,
+        },
+        "scoring_settings": {"rec": 1.0},
+        "roster_positions": ["QB", "RB", "WR", "TE", "FLEX", "BN"],
+    }
+    users = [
+        {"user_id": "u2", "display_name": "Alex", "metadata": {}},
+        {"user_id": "u4", "display_name": "Heather", "metadata": {}},
+    ]
+    rosters = [{"roster_id": 2, "owner_id": "u2"}, {"roster_id": 4, "owner_id": "u4"}]
+    winners_bracket = [
+        {"p": 1, "m": 6, "r": 3, "l": 5, "w": 8, "t1": 5, "t2": 8},
+        {"p": 3, "m": 7, "r": 3, "l": 4, "w": 2, "t1": 2, "t2": 4},
+    ]
+    matchups_by_week = {
+        17: [
+            {"roster_id": 2, "matchup_id": 2, "points": 137.3, "custom_points": None},
+            {"roster_id": 4, "matchup_id": 2, "points": 124.62, "custom_points": 137.3000030517578},
+        ]
+    }
+    client = _FakeSleeperClient(
+        league, winners_bracket=winners_bracket, matchups_by_week=matchups_by_week, users=users, rosters=rosters
+    )
+    ctx = SleeperContext(
+        league_id="giant_eaglers_2022",
+        league_name="Giant Eaglers",
+        username="tester",
+        data_directory=tmp_path / "giant_eaglers",
+    )
+    fetcher = SleeperMatchupFetcher(ctx, client=client)
+    rows = fetcher.fetch_matchups_for_week("giant_eaglers_2022", 2022, 17, fetcher._get_roster_mappings("giant_eaglers_2022"))
+    alex = next(row for row in rows if row["manager"] == "Alex")
+    heather = next(row for row in rows if row["manager"] == "Heather")
+
+    assert alex["team_points"] == heather["team_points"] == 137.3
+    assert (alex["win"], alex["loss"], alex["tie"]) == (1, 0, 0)
+    assert (heather["win"], heather["loss"], heather["tie"]) == (0, 1, 0)
+
+
 def test_matchup_fetcher_keeps_api_pairings_over_playoff_bracket(tmp_path: Path):
     users, rosters = _four_team_users_and_rosters()
     league = _all_rounds_multiweek_league()

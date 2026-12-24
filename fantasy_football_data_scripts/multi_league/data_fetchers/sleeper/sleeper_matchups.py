@@ -33,7 +33,7 @@ from typing import Any
 
 import pandas as pd
 
-from .sleeper_api_client import SleeperAPIClient
+from .sleeper_api_client import SleeperAPIClient, official_matchup_points
 from .sleeper_context import SleeperContext, YearFilter, resolve_years_to_fetch
 from .playoff_utils import (
     bracket_final_ranks,
@@ -101,16 +101,7 @@ class SleeperMatchupFetcher:
         self._winners_bracket_cache: dict[str, list[dict]] = {}
         self._bracket_matchups_cache: dict[str, Any] = {}
 
-    @staticmethod
-    def _effective_points(matchup: dict[str, Any]) -> float:
-        """Return Sleeper's official fantasy score for a matchup row."""
-        score = matchup.get("custom_points")
-        if score is None:
-            score = matchup.get("points", 0)
-        try:
-            return float(score or 0)
-        except (TypeError, ValueError):
-            return 0.0
+    _effective_points = staticmethod(official_matchup_points)
 
     def _get_playoff_structure(self, league_id: str) -> dict[str, Any]:
         """
@@ -452,19 +443,28 @@ class SleeperMatchupFetcher:
         return {}
 
     def _determine_winner_from_bracket(
-        self, league_id: str, week: int, roster_id_1: int, roster_id_2: int
+        self,
+        league_id: str,
+        week: int,
+        roster_id_1: int,
+        roster_id_2: int,
+        final_leg_only: bool = False,
     ) -> tuple[int, int, int, int, int, int]:
         """
-        Determine win/loss from bracket when point data is missing (0 points).
+        Determine win/loss from the bracket when the scores cannot decide.
 
-        This handles historical Sleeper data where /matchups API returns 0 points
-        but the winners_bracket API has the correct winner.
+        Two cases: historical Sleeper data where /matchups returns 0 points but
+        the bracket has the winner, and a tied playoff game, which Sleeper
+        settles in the bracket (giant_eaglers_xiv 2022 third-place game: the
+        commissioner tied the scores, the bracket advanced roster 2).
 
         Args:
             league_id: Sleeper league_id
             week: Week number
             roster_id_1: First team's roster_id
             roster_id_2: Second team's roster_id
+            final_leg_only: only answer in the week the bracket round ends, so a
+                tied first leg of a two-week round stays a tie
 
         Returns:
             Tuple of (win_1, loss_1, tie_1, win_2, loss_2, tie_2)
@@ -483,7 +483,7 @@ class SleeperMatchupFetcher:
             t1, t2 = bracket_team_ids(matchup)
             winner = bracket_winner(matchup)
 
-            if matchup_week_start <= week <= matchup_week_end:
+            if matchup_week_start <= week <= matchup_week_end and not (final_leg_only and week != matchup_week_end):
                 # Check if this bracket matchup matches our teams
                 if {t1, t2} == {roster_id_1, roster_id_2}:
                     if winner == roster_id_1:
@@ -501,7 +501,7 @@ class SleeperMatchupFetcher:
             t1, t2 = bracket_team_ids(matchup)
             winner = bracket_winner(matchup)
 
-            if matchup_week_start <= week <= matchup_week_end:
+            if matchup_week_start <= week <= matchup_week_end and not (final_leg_only and week != matchup_week_end):
                 if {t1, t2} == {roster_id_1, roster_id_2}:
                     if winner == roster_id_1:
                         return (1, 0, 0, 0, 1, 0)
@@ -1105,9 +1105,13 @@ class SleeperMatchupFetcher:
                     win_1, loss_1, tie_1 = 0, 0, 1
                     win_2, loss_2, tie_2 = 0, 0, 1
 
-                # If both teams have 0 points during playoffs, use bracket data for winner
-                if points_1 == 0 and points_2 == 0 and week >= playoff_start:
-                    bracket_result = self._determine_winner_from_bracket(league_id, week, roster_id_1, roster_id_2)
+                # A playoff-week tie is settled by Sleeper's bracket. Both teams at 0
+                # is historical data with missing points, so any leg takes the
+                # round's winner; a real tied score is decided in the round's last week.
+                if points_1 == points_2 and week >= playoff_start:
+                    bracket_result = self._determine_winner_from_bracket(
+                        league_id, week, roster_id_1, roster_id_2, final_leg_only=points_1 != 0
+                    )
                     if bracket_result != (0, 0, 0, 0, 0, 0):
                         win_1, loss_1, tie_1, win_2, loss_2, tie_2 = bracket_result
                         logger.debug(

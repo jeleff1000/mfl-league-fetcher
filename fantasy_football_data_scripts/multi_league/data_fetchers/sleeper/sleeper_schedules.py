@@ -32,7 +32,7 @@ import pandas as pd
 
 _verbose = "--verbose" in sys.argv
 
-from .sleeper_api_client import SleeperAPIClient
+from .sleeper_api_client import SleeperAPIClient, official_matchup_points
 from .sleeper_context import SleeperContext, YearFilter, resolve_years_to_fetch
 from .playoff_utils import (
     calculate_playoff_rounds,
@@ -76,16 +76,7 @@ class SleeperScheduleFetcher:
         self._winners_bracket_cache: dict[str, list[dict[str, Any]]] = {}
         self._championship_contenders_cache: dict[str, dict[int, set[int]]] = {}
 
-    @staticmethod
-    def _effective_points(matchup: dict[str, Any]) -> float:
-        """Return Sleeper's official fantasy score for a matchup row."""
-        score = matchup.get("custom_points")
-        if score is None:
-            score = matchup.get("points", 0)
-        try:
-            return float(score or 0)
-        except (TypeError, ValueError):
-            return 0.0
+    _effective_points = staticmethod(official_matchup_points)
 
     def _get_roster_mappings(self, league_id: str) -> dict[int, dict[str, str]]:
         """

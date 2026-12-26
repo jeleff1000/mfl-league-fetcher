@@ -1141,7 +1141,11 @@ def hand_ink(w, diagonals=()):
     b = binar(w)
     hl = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))),
                           cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (61, 1)))
-    vl = vrule_mask(w)
+    # a tall straight handwritten 1 survives vrule_mask's 45 px opening and was painted out as a printed rule (Joe's
+    # four-method cards 12-25: 'misses some 1s' on 9 of 50 cards): printed rules run through many rows, so only vertical
+    # runs over 100 px (gaps <= 15 px bridged) are removed here; fragments left near an edge go by section_entries' filter
+    vl = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15))),
+                          cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 101)))
     lines = cv2.dilate(hl | vl, np.ones((3, 3), np.uint8))
     for d in diagonals:
         cv2.line(lines, (int(d[0]), int(round(d[1]))), (int(d[2]), int(round(d[3]))), 1, 7)
@@ -1197,8 +1201,12 @@ def section_entries(v, L, hi, tkd=None):
             groups.append(cur)
         for g in groups:
             a = st[g, cv2.CC_STAT_AREA].astype(float)
-            if a.sum() < 25:
-                continue
+            gx0 = int(st[g, 0].min()); gx1 = int((st[g, 0] + st[g, 2]).max())
+            gy0 = int(st[g, 1].min()); gy1 = int((st[g, 1] + st[g, 3]).max())
+            if a.sum() < 25 or (a.sum() < 60 and max(gx1 - gx0, gy1 - gy0) < 15):
+                continue                                   # a speck (Joe: 'grabs a speck in an empty row'); a dash is wider
+            if gy1 - gy0 < 0.3 * h and a.sum() < 120 and (gy1 >= y1 - 5 or gy0 <= y0 + 5):
+                continue                                   # a smudge on the row ruling ('looks like the top of a row ruling')
             cx = float((cen[g, 0] * a).sum() / a.sum())
             c = next((j for j in range(len(L) - 2) if L[j + 1] <= cx < L[j + 2]), None)
             if c is not None:

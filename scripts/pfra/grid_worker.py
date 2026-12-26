@@ -1106,6 +1106,129 @@ def edge_own(cut, own, x0, x1, y0, y1):
     return crop, (float((inner < 130).mean()) if inner.size else 0.0)
 
 
+TKD_SEC, TKD_COL = "PASSING", 3      # the sack box: a printed diagonal corner to corner in every row (number column 3)
+
+
+def tkd_lines(b, v, L):
+    """per row of the TKD/YDS column: the printed diagonal on the panel as (x0, y at x0, x1, y at x1) - the longest
+    falling Hough line inside the box (tkd_halves' rule), extended across the box; else corner to corner"""
+    c = TKD_COL; x0, x1 = int(L[c + 1]), int(L[c + 2]); out = {}
+    rows = [tuple(map(int, r)) for r in v["rows"]] + [tuple(map(int, v["total"]))]
+    for ri, (y0, y1) in enumerate(rows):
+        box = (b[y0:y1, x0:x1] > 0).astype(np.uint8) * 255
+        if box.size == 0:
+            continue
+        H = cv2.HoughLinesP(box, 1, np.pi / 180, threshold=25, minLineLength=max(10, int(0.4 * (x1 - x0))), maxLineGap=12)
+        best = None
+        for a1, b1, a2, b2 in (H.reshape(-1, 4) if H is not None else []):
+            if a2 != a1 and -0.8 < (b2 - b1) / (a2 - a1) < -0.12:
+                ln = np.hypot(a2 - a1, b2 - b1)
+                if best is None or ln > best[0]:
+                    best = (ln, a1, b1, a2, b2)
+        if best:
+            _, a1, b1, a2, b2 = best; m = (b2 - b1) / (a2 - a1)
+            out[ri] = (x0, y0 + b1 - m * a1, x1, y0 + b1 + m * (x1 - x0 - a1))
+        else:
+            out[ri] = (x0, float(y1), x1, float(y0))
+    return out
+
+
+def hand_ink(w, diagonals=()):
+    """handwriting components after TABLE-LINE REMOVAL by morphology (close along the line, then open - scanned rules
+    and dotted row lines are broken, so open-only removal leaves fragments that join or split the digits) and the sack
+    boxes' printed diagonals painted out (Joe 12-25: 'where we know TKD is diagonals isn't that the exact type of thing
+    we can solve for?') -> (labels, stats, centres, keep, vertical-rule mask)"""
+    b = binar(w)
+    hl = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))),
+                          cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (61, 1)))
+    vl = vrule_mask(w)
+    lines = cv2.dilate(hl | vl, np.ones((3, 3), np.uint8))
+    for d in diagonals:
+        cv2.line(lines, (int(d[0]), int(round(d[1]))), (int(d[2]), int(round(d[3]))), 1, 7)
+    ink = ((b > 0) & (lines == 0)).astype(np.uint8)
+    _, lab, st, cen = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    keep = st[:, cv2.CC_STAT_AREA] >= 12
+    keep[0] = False
+    return lab, st, cen, keep, cv2.dilate(vl, np.ones((1, 5), np.uint8))
+
+
+def section_entries(v, L, hi, tkd=None):
+    """N27 DETECT, THEN ASSIGN (12-25, Joe: 'is cutting grids the right tool at all?'): per row (and TOTALS), the
+    handwriting components centred in the row band are grouped into ENTRIES - a gap <= 0.35 row height joins strokes,
+    a printed column rule or the sack diagonal breaks a group (a stroke straddling a rule stays one component, so a
+    number written across a rule stays whole); printed leftovers (rule fragments, row-line fragments, long thin strokes)
+    are skipped; each entry goes to the column holding its ink-weighted centre, the sack box's entries to the side of
+    the diagonal they sit on (a = TKD above, b = YDS below); pieces of one entry in one box merge.
+    -> {(row, col): [component labels]}"""
+    lab, st, cen, keep, _ = hi
+    rows = [tuple(map(float, r)) for r in v["rows"]] + [tuple(map(float, v["total"]))]
+    cw = min(L[j + 1] - L[j] for j in range(1, len(L) - 1))
+
+    def printed(i, h):
+        x, y, ww, hh, a = st[i]
+        if ww <= 7 and hh >= 0.5 * h and min(abs(x + ww / 2 - e) for e in L[1:]) <= 6:
+            return True
+        if hh <= 6 and ww >= 25:
+            return True
+        return bool(ww >= 0.6 * cw and a / max(1, ww * hh) < 0.2 and ww > 1.5 * hh)
+
+    def side(i, ri):
+        if tkd is None or ri not in tkd or not (L[TKD_COL + 1] <= cen[i, 0] < L[TKD_COL + 2]):
+            return ""
+        d = tkd[ri]; ly = d[1] + (d[3] - d[1]) * (cen[i, 0] - d[0]) / max(1.0, d[2] - d[0])
+        return "a" if cen[i, 1] < ly else "b"
+
+    out = {}
+    for ri, (y0, y1) in enumerate(rows):
+        h = max(1.0, y1 - y0); rk = "T" if ri == len(rows) - 1 else ri
+        ids = [i for i in np.flatnonzero(keep) if y0 <= cen[i, 1] < y1 and L[1] - 6 <= cen[i, 0] <= L[-1] + 6 and not printed(i, h)]
+        ids.sort(key=lambda i: st[i, 0])
+        groups, cur, right = [], [], None
+        for i in ids:
+            x0_, x1_ = st[i, 0], st[i, 0] + st[i, 2]
+            brk = cur and (any(right - 2 <= e <= x0_ + 2 for e in L[1:-1]) or side(i, ri) != side(cur[-1], ri))
+            if cur and x0_ - right <= max(4, 0.35 * h) and not brk:
+                cur.append(i); right = max(right, x1_)
+            else:
+                if cur:
+                    groups.append(cur)
+                cur, right = [i], x1_
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            a = st[g, cv2.CC_STAT_AREA].astype(float)
+            if a.sum() < 25:
+                continue
+            cx = float((cen[g, 0] * a).sum() / a.sum())
+            c = next((j for j in range(len(L) - 2) if L[j + 1] <= cx < L[j + 2]), None)
+            if c is not None:
+                out.setdefault((rk, c), []).extend(int(i) for i in g)
+    return out
+
+
+def entry_crop(w, hi, mine, others, x0, x1, y0, y1):
+    """the box as the reader expects it, holding its OWN entry whole and nobody else's: the cut box, widened (<= 60 px,
+    <= 8 px up/down) to take every stroke of its entry; strokes of entries assigned to other boxes painted out; when
+    widened past a printed rule, the rules inside are painted out and the box edges redrawn where the reader expects
+    them (REDRAW's lesson: a rule left inside reads as a leading 1)"""
+    lab, st, _, keep, vl = hi
+    cx0, cx1, cy0, cy1 = max(0, x0 - PADX), x1 + PADX, y0 + INY, y1 - INY + 1
+    if mine:
+        bx0 = int(st[mine, 0].min()) - 4; bx1 = int((st[mine, 0] + st[mine, 2]).max()) + 4
+        by0 = int(st[mine, 1].min()) - 2; by1 = int((st[mine, 1] + st[mine, 3]).max()) + 2
+        cx0 = max(0, max(x0 - PADX - 60, min(cx0, bx0))); cx1 = min(w.shape[1], min(x1 + PADX + 60, max(cx1, bx1)))
+        cy0 = max(0, max(y0 - 8, min(cy0, by0))); cy1 = min(w.shape[0], min(y1 + 8, max(cy1, by1)))
+    crop = w[cy0:cy1, cx0:cx1].copy()
+    sub = lab[cy0:cy1, cx0:cx1]
+    if others:
+        crop[np.isin(sub, others)] = 255
+    if cx0 < x0 - PADX - 1 or cx1 > x1 + PADX + 1:
+        crop[vl[cy0:cy1, cx0:cx1] > 0] = 255
+        for xr in (0, crop.shape[1] - 1):
+            crop[:, max(0, xr - 1):xr + 2] = 30
+    inner = crop.copy()
+    return crop, float((inner[6:-6, 8:-8] < 130).mean()) if inner[6:-6, 8:-8].size else 0.0
+
 def number_cells(w, spec, cut=None, fit=None, own=None):
     """boxes placed on w (the rules snap to the panel as printed); cut from `cut` when given (the stage 2 pilot's
     rule-free panel) - the read and the box's ink both come from what is cut. REDRAW (12-22, S2D5 finding): the
@@ -1115,12 +1238,27 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
     redraw = REDRAW and cut is not None
     cut = w if cut is None else cut
     res = []
+    ents = {}
+    if OWN == 3:                  # N27: detect the handwritten entries once per panel, assign them per section
+        Ls = {s: (snap_lines(w, v, SNAP) if SNAP else v["lines"]) for s, v in spec.items()}
+        tk = tkd_lines(binar(w), spec[TKD_SEC], Ls[TKD_SEC]) if TKD_SEC in spec and spec[TKD_SEC].get("n", 0) > TKD_COL else {}
+        hi = hand_ink(w, tk.values())
+        for s, v in spec.items():
+            if v.get("rows"):
+                ents[s] = section_entries(v, [float(x) for x in Ls[s]], hi, tk if s == TKD_SEC else None)
     for s, v in spec.items():
         L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
         for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
             owned = own_strokes(L, y0, y1, own) if (own is not None and OWN == 1) else None
             for c in range(v["n"]):
                 x0, x1 = int(L[c + 1]), int(L[c + 2])
+                if OWN == 3:
+                    se = ents.get(s, {})
+                    mine = se.get((k, c), [])
+                    others = [i for kk, ids in se.items() if kk != (k, c) for i in ids]
+                    crop, ink_ = entry_crop(cut, hi, mine, others, x0, x1, int(y0), int(y1))
+                    res.append((s, k, c, norm_cell(crop), ink_))
+                    continue
                 if owned is not None:     # N18: the box holds its OWN numbers whole and nobody else's strokes
                     lab, st, _, keep = own
                     mine = owned.get(c, [])
@@ -1343,7 +1481,7 @@ def main() -> int:
     ap.add_argument("--abcut", type=int, default=ABCUT, help="1 = save A/B cut cards (adopted cutter vs lattice column fit) into ab/")
     ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
-    ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
+    ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b); 3 = detect, then assign: handwritten entries found after morphological line removal, each read whole in the box it is assigned to (N27)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")

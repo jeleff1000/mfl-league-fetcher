@@ -588,6 +588,107 @@ SNAP = 20     # px: column edges snapped to the printed rules within +-20 px (AD
               # pilot 373 pages - crops on their lines 92.43 -> 93.21%, columns proven 82.07 -> 82.87%); 0 = fixed edges
 
 
+COLFIT = 0    # 1 = LATTICE column fit (N26, 12-25): the template's column pattern aligned as a whole to the section's printed rules
+
+
+def rule_peaks(prof, need):
+    """x centres of the printed vertical rules: profile runs >= need, adjacent columns merged"""
+    xs = np.flatnonzero(prof >= need)
+    if not len(xs):
+        return []
+    groups, cur = [], [xs[0]]
+    for x in xs[1:]:
+        if x - cur[-1] <= 3:
+            cur.append(x)
+        else:
+            groups.append(cur); cur = [x]
+    groups.append(cur)
+    return [float(np.average(g, weights=prof[g])) for g in groups]
+
+
+def vrule_mask(w):
+    """the printed VERTICAL rules of a warped panel: scanned rules are broken and thin, so the ink is CLOSED along the
+    rule (gaps <= 9 px bridged) before it is OPENED (runs < 45 px - digit strokes - dropped); the snap's open-only mask
+    loses most scanned rules (12-25 debug: page 01741f91af48bf7bp006, the snap returned the template in every section
+    while its rules stood 3-37 px away)"""
+    b = binar(w)
+    return cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))),
+                            cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45)))
+
+
+def match_edges(T, P, R):
+    """order-preserving match of template edges T to detected rules P (both ascending): DP over (edge, rule) with a
+    match cost |t - p| (only within R), an unmatched edge costing R and an extra rule (a stray stroke, a rule the template
+    lacks) costing 0.3 R. Returns {edge index: rule x}."""
+    n, m = len(T), len(P)
+    INF = 1e18
+    D = np.full((n + 1, m + 1), INF); D[0, :] = np.arange(m + 1) * 0.3 * R; D[:, 0] = np.arange(n + 1) * R
+    B = np.zeros((n + 1, m + 1), np.int8)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            c = [D[i - 1, j] + R, D[i, j - 1] + 0.3 * R]
+            d = abs(T[i - 1] - P[j - 1])
+            c.append(D[i - 1, j - 1] + d if d <= R else INF)
+            k = int(np.argmin(c)); D[i, j] = c[k]; B[i, j] = k
+    out, i, j = {}, n, m
+    while i > 0 and j > 0:
+        k = B[i, j]
+        if k == 2:
+            out[i - 1] = float(P[j - 1]); i -= 1; j -= 1
+        elif k == 0:
+            i -= 1
+        else:
+            j -= 1
+    return out, float(D[n, m])
+
+
+def fit_columns(w, v, vm=None):
+    """N26 LATTICE column fit (Joe 12-25: 'scans of physical pages... askew or bigger or smaller or change a little page to
+    page, these are solved problems'): lattice-mode table reading - the section's OWN printed vertical rules are found
+    (vrule_mask over its rows: runs covering >= 40% of the band) and the template's column edges are matched to them in
+    order (match_edges) after the best overall shift; each matched edge takes its rule, an unmatched edge moves by its
+    matched neighbours' offsets (interpolated). The template then only says which column is which, not where it is."""
+    ys = [y for row in v["rows"] for y in row] + list(v["total"])
+    y0, y1 = max(0, int(min(ys))), int(max(ys))
+    L = np.array([float(x) for x in v["lines"]])
+    if y1 - y0 < 20 or len(L) < 3:
+        return v
+    if vm is None:
+        vm = vrule_mask(w)
+    prof = (vm[y0:y1] > 0).sum(0).astype(float)
+    P = np.array(rule_peaks(prof, 0.4 * (y1 - y0)))
+    if len(P) < 2:
+        return v
+    R = float(min(40.0, 0.45 * np.diff(L).min()))
+    best = None
+    for s in range(-40, 41, 2):
+        mt, cost = match_edges(L + s, P, R)
+        if best is None or (len(mt), -cost) > (len(best[0]), -best[1]):
+            best = (mt, cost, s)
+    mt, _, s = best
+    if len(mt) < 2:
+        return v
+    # a table has a fixed column count: the edges left unmatched between two matched anchors take the unused rules
+    # found between those anchors, in order, when the counts agree (a form edition whose column printed narrower/wider
+    # than the template's - 12-25 page 01741f91af48bf7bp006 PASS RECEIVING: NO. column 62 px narrower)
+    ix = sorted(mt)
+    used = set(mt.values())
+    for a_, b_ in zip(ix, ix[1:]):
+        gap = list(range(a_ + 1, b_))
+        if not gap:
+            continue
+        free = [float(p) for p in P if p not in used and mt[a_] + 20 < p < mt[b_] - 20]
+        if len(free) == len(gap):
+            for i_, p_ in zip(gap, free):
+                mt[i_] = p_
+    ix = sorted(mt)
+    off = np.interp(np.arange(len(L)), ix, [mt[i] - L[i] for i in ix])
+    out = [mt[i] if i in mt else float(L[i] + off[i]) for i in range(len(L))]
+    if out[0] < 0 or out[-1] > w.shape[1] or any(out[i] - out[i - 1] < 0.5 * (L[i] - L[i - 1]) for i in range(1, len(out))):
+        return v
+    return dict(v, lines=out)
+
+
 def snap_lines(w, v, r):
     """FORM STAGE 1 pilot (12-21): the panel is warped to the reference ONCE, then every box is cut at the template's
     fixed x - 92% of the boxes found off their lines are shifted SIDEWAYS. Each template column edge moves to the
@@ -1040,7 +1141,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1053,6 +1154,7 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
+    ap.add_argument("--colfit", type=int, default=COLFIT, help="1 = lattice column fit: the template's column pattern aligned as a whole to the printed rules (N26)")
     ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
     ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
@@ -1066,6 +1168,7 @@ def main() -> int:
     OWN = a.own
     SPLITROWS = a.splitrows
     ROWSTRIPS = a.rowstrips
+    COLFIT = a.colfit
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -1117,6 +1220,9 @@ def main() -> int:
                         ed, spec = placed
                     elif SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
+                    if COLFIT:               # N26: the column pattern fitted to the printed rules (numbers, names, strips)
+                        vm_ = vrule_mask(w)
+                        spec = {s_: fit_columns(w, v_, vm_) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
                                                           hand_components(w) if INKFIT else None,
                                                           hand_labels(w) if OWN else None):

@@ -876,6 +876,28 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
     return res
 
 
+ROWSTRIPS = 0   # 1 = save each row's full-width strip (name to last column) for a row reader that needs no box cut (N24)
+RH, RW = 48, 1024
+
+
+def row_strips(w, spec):
+    """N24 (12-25): every row (and TOTALS) as ONE strip, name column to the last column, height 48, aspect kept, padded to
+    1024 - with the printed column rules' positions in strip pixels (for labelling column by column)"""
+    res = []
+    for s, v in spec.items():
+        L = snap_lines(w, v, SNAP) if SNAP else v["lines"]
+        for k, (y0, y1) in [(k, r) for k, r in enumerate(v["rows"])] + [("T", v["total"])]:
+            x0, x1 = max(0, int(L[0]) - 2), int(L[-1]) + 4
+            crop = w[max(0, int(y0) + 1):int(y1), x0:x1]
+            if crop.size == 0:
+                continue
+            sc = RH / crop.shape[0]
+            c = cv2.resize(crop, (min(RW, max(1, int(crop.shape[1] * sc))), RH), interpolation=cv2.INTER_AREA)
+            out = np.full((RH, RW), 255, np.uint8); out[:, :c.shape[1]] = c
+            res.append((s, str(k), out, [round((float(x) - x0) * sc, 1) for x in L]))
+    return res
+
+
 def name_cells(w, spec):
     res = []
     for s, v in spec.items():
@@ -1018,7 +1040,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1031,6 +1053,7 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
+    ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
     ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
@@ -1042,6 +1065,7 @@ def main() -> int:
     SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix, a.anchorfit, a.tkdsplit
     OWN = a.own
     SPLITROWS = a.splitrows
+    ROWSTRIPS = a.rowstrips
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
     for d in ("pred", "cells", "fold_reads", "names", "name_scores"):
@@ -1075,6 +1099,7 @@ def main() -> int:
             try:
                 g = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
                 rows, imgs, nrows, nimgs = [], [], [], []
+                srows, simgs = [], []
                 wp = form.warped_panels(g)
                 if PANELFIX and (not wp or max(cc for _, cc, _ in wp) < CC_SKIP):
                     wp = retry_panels(form, g, wp)
@@ -1100,6 +1125,9 @@ def main() -> int:
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
                                          ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,
                                          sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)
+                    if ROWSTRIPS:
+                        for s_, k_, im_, b_ in row_strips(w, spec):
+                            srows.append(dict(side=side, sec=s_, row=k_, cc=cc, edition=ed, bounds=json.dumps(b_))); simgs.append(im_)
                     for s, k, img, ink in name_cells(w, spec):
                         nrows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, sec=s, row=str(k), ink=ink)); nimgs.append(img)
                 if not rows:
@@ -1135,6 +1163,10 @@ def main() -> int:
                         d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
                 d.to_parquet(out / "pred" / f"{key}.parquet")
                 np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
+                if ROWSTRIPS and simgs:
+                    (out / "rows").mkdir(exist_ok=True)
+                    pd.DataFrame(srows).to_parquet(out / "rows" / f"{key}.parquet", index=False)
+                    np.savez_compressed(out / "rows" / f"{key}.npz", imgs=np.stack(simgs))
                 game = m.get("game") or f"page:{key}"
                 ma, mb = f"a{fold_of('a', game)}", f"b{fold_of('b', game)}"
                 pa, _ = read(folds[ma], imgs); pb, _ = read(folds[mb], imgs)

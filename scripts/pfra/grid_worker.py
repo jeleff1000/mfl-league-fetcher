@@ -1308,6 +1308,18 @@ ABCUT = 0       # 1 = A/B cut cards (12-25, Joe: 'Do I need to A/B test some dif
                 # cutter (A) and the lattice column fit (B, --colfit) put some column edge >= 6 px apart, the section's
                 # image + both edge sets + its rows are saved into ab/ - Joe judges which grid sits on the printed lines
 ROWSTRIPS = 0   # 1 = save each row's full-width strip (name to last column) for a row reader that needs no box cut (N24)
+ROWREAD = ""    # N24 (12-26): the row reader's model file - every row strip read whole; its per-box values -> pred 'row_p' (p unchanged)
+ROW_W = 640     # the row reader's strip width (row_train / rowlabels.strip_img)
+
+
+def row_strip_640(im, b):
+    """the strip as the row reader trained on it: first to last column rule (+6 / +7 px), right-padded or squeezed to ROW_W"""
+    x0 = max(0, int(b[1]) - 6); x1 = min(im.shape[1], int(b[-1]) + 7)
+    s_ = im[:, x0:x1]
+    if s_.shape[1] > ROW_W:
+        s_ = cv2.resize(s_, (ROW_W, s_.shape[0]), interpolation=cv2.INTER_AREA)
+    o_ = np.full((im.shape[0], ROW_W), 255, np.uint8); o_[:, :s_.shape[1]] = s_
+    return o_
 RH, RW = 48, 1024
 
 
@@ -1471,7 +1483,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT, ABMODE   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT, ABMODE, ROWREAD   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1488,6 +1500,7 @@ def main() -> int:
     ap.add_argument("--abmode", type=int, default=ABMODE, help="the column fit drawn as B on the A/B cards (1 rule lattice, 2 joint)")
     ap.add_argument("--abcut", type=int, default=ABCUT, help="1 = save A/B cut cards (adopted cutter vs lattice column fit) into ab/")
     ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
+    ap.add_argument("--rowread", default=ROWREAD, help="N24: row reader model (models/row_crnn.pt) - each row strip read whole into pred row_p")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
     ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b); 3 = detect, then assign: handwritten entries found after morphological line removal, each read whole in the box it is assigned to (N27)")
     ap.add_argument("--padx", type=int, default=PADX, help="px a number box reaches past its column rules (stage 3 pilot S3P)")
@@ -1500,6 +1513,11 @@ def main() -> int:
     OWN = a.own
     SPLITROWS = a.splitrows
     ROWSTRIPS = a.rowstrips
+    ROWREAD = a.rowread
+    rnet = None
+    if ROWREAD:
+        import row_train as RT
+        rnet = RT.RowCRNN(); rnet.load_state_dict(torch.load(ROWREAD, map_location="cpu")); rnet.eval()
     ABCUT = a.abcut; ABMODE = a.abmode
     COLFIT = a.colfit
     torch.set_num_threads(a.threads)
@@ -1582,7 +1600,7 @@ def main() -> int:
                         rows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed,
                                          ed_margin=abs(sc["a"] - sc["b"]) if "a" in sc and "b" in sc else 1.0,
                                          sec=s, row=str(k), col=c, ink=ink)); imgs.append(img)
-                    if ROWSTRIPS:
+                    if ROWSTRIPS or rnet is not None:
                         for s_, k_, im_, b_ in row_strips(w, spec):
                             srows.append(dict(side=side, sec=s_, row=k_, cc=cc, edition=ed, bounds=json.dumps(b_))); simgs.append(im_)
                     for s, k, img, ink in name_cells(w, spec):
@@ -1618,6 +1636,25 @@ def main() -> int:
                     if len(av):
                         pa_, ca_ = read(avg_net, [imgs[i] for i in av])
                         d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
+                if rnet is not None:            # N24: each row strip read whole; a read with one value per column -> row_p
+                    d["row_p"] = None
+                    if simgs:
+                        bl_ = [json.loads(r_["bounds"]) for r_ in srows]
+                        xs_ = [row_strip_640(im_, b_) for im_, b_ in zip(simgs, bl_)]
+                        rd_ = []
+                        with torch.no_grad():
+                            for j_ in range(0, len(xs_), 128):
+                                rd_ += RT.decode(rnet(RT.to_tensor(xs_[j_:j_ + 128])).log_softmax(-1))
+                        ix_of = {(sd_, sc_, str(rw_), int(cl_)): i_ for i_, (sd_, sc_, rw_, cl_) in enumerate(zip(d.side, d.sec, d.row, d.col))}
+                        for r_, x_ in zip(srows, rd_):
+                            cs_ = RT.cells_of(x_)
+                            idx_ = [ix_of.get((r_["side"], r_["sec"], str(r_["row"]), c_)) for c_ in range(len(cs_ or []))]
+                            ncol_ = int(d.col[(d.side == r_["side"]) & (d.sec == r_["sec"])].max() + 1) if cs_ else 0
+                            if cs_ is None or len(cs_) != ncol_ or any(i_ is None for i_ in idx_):
+                                tally["row_unaligned"] = tally.get("row_unaligned", 0) + 1; continue
+                            tally["row_aligned"] = tally.get("row_aligned", 0) + 1
+                            for i_, v_ in zip(idx_, cs_):
+                                d.at[i_, "row_p"] = v_
                 d.to_parquet(out / "pred" / f"{key}.parquet")
                 np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
                 if ABCUT and abrows:

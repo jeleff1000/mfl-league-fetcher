@@ -325,7 +325,7 @@ def _ink_lines(img, xs, y0, y1, sp=None):
     return out
 
 
-def _ink_cut(img, words, name, vals, bands, hb, H, W):
+def _ink_cut(img, words, name, vals, bands, hb, H, W, last=False):
     """rows cut around the written lines, not between the rules: each line's band = its ink extent padded to the rule
     spacing; the TOTAL line = the written line nearest the band holding the printed word TOTAL -> (rows, total) or None"""
     sp = float(np.median([b - a for a, b in bands[hb + 1:]])) if len(bands) > hb + 1 else 40.0
@@ -335,6 +335,8 @@ def _ink_cut(img, words, name, vals, bands, hb, H, W):
         return None
     tb = next((bd for bd in bands[hb + 1:] if any("TOTAL" in _norm(r.text) for r in words.itertuples()
               if bd[0] - 4 <= (r.y0 + r.y1) / 2 * H <= bd[1] + 4 and name[0] <= (r.x0 + r.x1) / 2 * W <= name[1])), None)
+    if tb is None and last and "S4A" in FL.PILOT and len(bands) > hb + 1:
+        tb = bands[-1]          # S4A (WO 4a): the printing's TOTALS row = the last ruled band of the team's last sub-table
     # the rules the hand wrote across are whitened (a printed line through a digit reads as a strike / another digit)
     ya, yb, xa, xb = max(0, y0 - int(sp)), min(img.shape[0], y1 + int(sp)), name[0], vals[-1][1]
     reg = img[ya:yb, xa:xb]
@@ -361,7 +363,7 @@ def _ink_cut(img, words, name, vals, bands, hb, H, W):
     return crops, tot
 
 
-def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False):
+def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False, last=False):
     """one sub-table's body row crops (+ its TOTALS crop) and the heading words over its value columns"""
     bands = _bands(img, name[0], vals[-1][1], y - 0.03 * H, y_end)
     if not bands:
@@ -380,7 +382,7 @@ def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False):
              for a, b in vals]
     rows, tot = [], None
     if ink and hb + 1 < len(bands):
-        got = _ink_cut(img, words, name, vals, bands, hb, H, W)
+        got = _ink_cut(img, words, name, vals, bands, hb, H, W, last=last)
         if got is not None:
             return got[0], got[1], heads
     for bd in bands[hb + 1:]:
@@ -391,6 +393,8 @@ def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False):
             tot = crop
             break
         rows.append(crop)
+    if tot is None and last and "S4A" in FL.PILOT and rows:
+        tot = rows.pop()        # S4A: OCR missed the printed TOTAL word - the last ruled band is the totals row
     return rows, tot, heads
 
 
@@ -414,8 +418,8 @@ def _groups_early(img, words, why):
             per["V" if (name[0] + vals[-1][1]) / 2 < W / 2 else "H"].append((name, vals))
         for panel, tabs in per.items():
             rows, tot, heads = [], None, None
-            for name, vals in tabs:
-                got = _cut_rows(img, words, name, vals, y, y_end, title, H, W)
+            for k_, (name, vals) in enumerate(tabs):
+                got = _cut_rows(img, words, name, vals, y, y_end, title, H, W, last=k_ == len(tabs) - 1 and tot is None)
                 if got is None:
                     why.append((s, panel, "no header band"))
                     continue
@@ -522,8 +526,8 @@ def _groups_later(img, words, why):
             per[_side(words, name, y, H, W) or ("V" if (name[0] + vals[-1][1]) / 2 < W / 2 else "H")].append((name, vals))
         for panel, tabs in per.items():
             rows, tot, heads, codes = [], None, None, None
-            for name, vals in tabs:
-                got = _cut_rows(img, words, name, vals, y, y_end, True, H, W, ink=True)
+            for k_, (name, vals) in enumerate(tabs):
+                got = _cut_rows(img, words, name, vals, y, y_end, True, H, W, ink=True, last=k_ == len(tabs) - 1 and tot is None)
                 if got is None:
                     continue
                 cds = later_codes(s, got[2])

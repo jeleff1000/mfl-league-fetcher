@@ -567,7 +567,7 @@ def name_headers(ys, T, H):
     # there - the printing never skips a section. Page 2 of the 1964-67 printing prints PASS RECEIVING on its top line
     # beside the teams and date (OCR reads it as part of that line), so its first header was never named and the
     # page's biggest section went unread (28 header rows on 40 sampled pages)
-    if known and "F51" in PILOT:
+    if known:
         f, l_ = known[0], known[-1]
         if 0 < f <= idx[f]:
             for k in range(f):
@@ -645,8 +645,6 @@ def geometry_titled(img, words, why=None):
             # double divider stops at every section title, so none was found and W / 2 cut the right table's PLAYER
             # interval (1222-1690) out of it - its next column was taken as the names: '3 value intervals for 5' on
             # 86 right-hand tables of 40 sampled pages
-            if "F51" not in PILOT:
-                return [v for v in iv if v[1] <= divider + 4], [v for v in iv if v[0] >= divider - 4]
             sd = [x for x in vxs if 0.42 * W <= x <= 0.58 * W]
             dv = min(sd, key=lambda x: abs(x - W / 2)) if sd else divider
             return [v for v in iv if (v[0] + v[1]) / 2 <= dv], [v for v in iv if (v[0] + v[1]) / 2 > dv]

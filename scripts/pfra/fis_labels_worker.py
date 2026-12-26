@@ -60,7 +60,10 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
     if len(W) and SS.is_scoresheet(W):
         # f13 (F14, 12-21): the OFFICIAL NFL SCORE SHEET (the era's FIS) - its sub-tables stacked into FIS sections
-        st, C, D, G = SS.read(img, W, net)
+        if "S4B" in FL.PILOT:
+            st, C, D, G = _s4b_read(img, W, net)
+        else:
+            st, C, D, G = SS.read(img, W, net)
         if C is not None:
             K = FL.checks(C)
             if net2 is not None:
@@ -92,6 +95,39 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
         C3 = FL.read_cells(img, G, net3)
         C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
     return "OK", C, K, img, G
+
+
+S4B_TALLY = {"no_fallback": 0, "confirmed": 0, "reverted": 0}
+
+
+def _s4b_read(img, W, net):
+    """WO 4a refined (12-26): the score sheet read WITHOUT and WITH the S4A fallback (TOTALS = the last ruled band of a
+    team's last sub-table when OCR misses the TOTAL word); the fallback read is kept only when EVERY table it gave a
+    totals row has a column adding up with that row (PROVEN / SOLVED) - the S4A pilot took a player row as the total in
+    ~213 of 1,592 tables (nothing added up there). Page-level choice, so the composed image and its cells stay one read."""
+    FL.PILOT.discard("S4A")
+    r0 = SS.read(img, W, net)
+    FL.PILOT.add("S4A")
+    try:
+        r1 = SS.read(img, W, net)
+    finally:
+        FL.PILOT.discard("S4A")
+    if r1[1] is None or r0[1] is None:
+        S4B_TALLY["no_fallback"] += 1
+        return r0 if r0[1] is not None else r1
+    def tot(C):
+        return {(p, s) for p, s, t in zip(C.panel, C.section, C.total) if bool(t)}
+    fb = tot(r1[1]) - tot(r0[1])
+    if not fb:
+        S4B_TALLY["no_fallback"] += 1
+        return r1
+    K1 = FL.checks(r1[1])
+    good = {(p, s) for p, s, k in zip(K1.panel, K1.section, K1["check"]) if k in ("PROVEN", "SOLVED")}
+    if fb <= good:
+        S4B_TALLY["confirmed"] += 1
+        return r1
+    S4B_TALLY["reverted"] += 1
+    return r0
 
 
 def name_scores(img, G, m, nets):
@@ -244,6 +280,8 @@ def main():
         "panel": pd.Series(dtype=str), "section": pd.Series(dtype=str), "col": pd.Series(dtype=str),
         "check": pd.Series(dtype=str), "cells": pd.Series(dtype="int64"), "key": pd.Series(dtype=str)})
      ).to_parquet(out / "fis_checks.parquet", index=False)
+    if "S4B" in FL.PILOT:
+        print("S4B score sheets:", S4B_TALLY, flush=True)
     pd.DataFrame(colrecs, columns=["key", "panel", "section", "col", "x0", "x1", "heads", "heading", "layout"]
                  ).to_parquet(out / "fis_cols.parquet", index=False)
     pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]

@@ -645,6 +645,11 @@ def geometry_titled(img, words, why=None):
             # double divider stops at every section title, so none was found and W / 2 cut the right table's PLAYER
             # interval (1222-1690) out of it - its next column was taken as the names: '3 value intervals for 5' on
             # 86 right-hand tables of 40 sampled pages
+            # f17 (12-26): ONLY when the page divider was not found. Where it was, the page's own rule stands (f16 used
+            # the section's rule nearest mid-page everywhere: a left table running past 0.42 W had one of its own column
+            # rules taken for the divider and was cut in two - 218 proven columns lost on 108 pages)
+            if mid and "F17" in PILOT:        # pilot-gated until measured (production = f16)
+                return [v for v in iv if v[1] <= divider + 4], [v for v in iv if v[0] >= divider - 4]
             sd = [x for x in vxs if 0.42 * W <= x <= 0.58 * W]
             dv = min(sd, key=lambda x: abs(x - W / 2)) if sd else divider
             return [v for v in iv if (v[0] + v[1]) / 2 <= dv], [v for v in iv if (v[0] + v[1]) / 2 > dv]

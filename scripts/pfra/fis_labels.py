@@ -563,6 +563,19 @@ def name_headers(ys, T, H):
         if gap and idx[b_] - idx[a_] - 1 == len(gap):
             for j, k in enumerate(gap):
                 names[k] = TITLED_ORDER[idx[a_] + 1 + j]
+    # 12-26: the unnamed run ABOVE the first named header (and below the last) takes the sections the order puts right
+    # there - the printing never skips a section. Page 2 of the 1964-67 printing prints PASS RECEIVING on its top line
+    # beside the teams and date (OCR reads it as part of that line), so its first header was never named and the
+    # page's biggest section went unread (28 header rows on 40 sampled pages)
+    if known and "F51" in PILOT:
+        f, l_ = known[0], known[-1]
+        if 0 < f <= idx[f]:
+            for k in range(f):
+                names[k] = TITLED_ORDER[idx[f] - f + k]
+        tail = len(names) - 1 - l_
+        if 0 < tail <= len(TITLED_ORDER) - 1 - idx[l_]:
+            for j in range(tail):
+                names[l_ + 1 + j] = TITLED_ORDER[idx[l_] + 1 + j]
     return names
 
 
@@ -627,7 +640,16 @@ def geometry_titled(img, words, why=None):
         def _tables(dotted):
             vxs = sorted(set([0] + rules(img, "v", 0, W, header[0], y_end, 0.35, dotted=dotted) + [W - 1]))
             iv = [(a_, b_) for a_, b_ in zip(vxs, vxs[1:]) if b_ - a_ > 8]
-            return [v for v in iv if v[1] <= divider + 4], [v for v in iv if v[0] >= divider - 4]
+            # 12-26: the SECTION's own divider (its rule nearest mid-page) and each interval sided by its MIDPOINT. The
+            # page divider is a rule running the whole height below the first header; on the 1964-67 printing the
+            # double divider stops at every section title, so none was found and W / 2 cut the right table's PLAYER
+            # interval (1222-1690) out of it - its next column was taken as the names: '3 value intervals for 5' on
+            # 86 right-hand tables of 40 sampled pages
+            if "F51" not in PILOT:
+                return [v for v in iv if v[1] <= divider + 4], [v for v in iv if v[0] >= divider - 4]
+            sd = [x for x in vxs if 0.42 * W <= x <= 0.58 * W]
+            dv = min(sd, key=lambda x: abs(x - W / 2)) if sd else divider
+            return [v for v in iv if (v[0] + v[1]) / 2 <= dv], [v for v in iv if (v[0] + v[1]) / 2 > dv]
         tabs = _tables(False)
         if any(len(t) < len(codes) for t in tabs):       # faint copies: the column rules as chains of dots (as geometry)
             td = _tables(True)

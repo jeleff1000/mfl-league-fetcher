@@ -977,6 +977,9 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
     return res
 
 
+ABCUT = 0       # 1 = A/B cut cards (12-25, Joe: 'Do I need to A/B test some different cuts?'): per section where the adopted
+                # cutter (A) and the lattice column fit (B, --colfit) put some column edge >= 6 px apart, the section's
+                # image + both edge sets + its rows are saved into ab/ - Joe judges which grid sits on the printed lines
 ROWSTRIPS = 0   # 1 = save each row's full-width strip (name to last column) for a row reader that needs no box cut (N24)
 RH, RW = 48, 1024
 
@@ -1141,7 +1144,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1155,6 +1158,7 @@ def main() -> int:
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
     ap.add_argument("--colfit", type=int, default=COLFIT, help="1 = lattice column fit: the template's column pattern aligned as a whole to the printed rules (N26)")
+    ap.add_argument("--abcut", type=int, default=ABCUT, help="1 = save A/B cut cards (adopted cutter vs lattice column fit) into ab/")
     ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
     ap.add_argument("--own", type=int, default=OWN, help="1 = stroke ownership: each handwriting stroke goes to ONE box, cut whole, others blanked (N18, not adopted); 2 = only strokes crossing a box edge: whole to the side holding most of them, blanked on the other (N19b)")
@@ -1168,6 +1172,7 @@ def main() -> int:
     OWN = a.own
     SPLITROWS = a.splitrows
     ROWSTRIPS = a.rowstrips
+    ABCUT = a.abcut
     COLFIT = a.colfit
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
@@ -1202,6 +1207,7 @@ def main() -> int:
             try:
                 g = render(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0))
                 rows, imgs, nrows, nimgs = [], [], [], []
+                abrows = []
                 srows, simgs = [], []
                 wp = form.warped_panels(g)
                 if PANELFIX and (not wp or max(cc for _, cc, _ in wp) < CC_SKIP):
@@ -1220,6 +1226,23 @@ def main() -> int:
                         ed, spec = placed
                     elif SNAP_ROWS:      # the row pilot moves numbers AND names together (one row identity)
                         spec = {s_: snap_rows(w, v_, SNAP_ROWS) for s_, v_ in spec.items()}
+                    if ABCUT:
+                        vm_ = vrule_mask(w)
+                        for s_, v_ in spec.items():
+                            if "lines" not in v_ or "rows" not in v_ or not v_["rows"]:
+                                continue
+                            LA = snap_lines(w, v_, SNAP) if SNAP else list(v_["lines"])
+                            fv = fit_columns(w, v_, vm_)
+                            LB = snap_lines(w, fv, SNAP) if SNAP else list(fv["lines"])
+                            if len(LA) != len(LB) or max(abs(a_ - b_) for a_, b_ in zip(LA, LB)) < 6:
+                                continue
+                            ys_ = [y for r_ in v_["rows"] for y in r_] + list(v_["total"])
+                            y0_, y1_ = max(0, int(min(ys_)) - 40), min(w.shape[0], int(max(ys_)) + 8)
+                            ok_, jpg_ = cv2.imencode(".jpg", w[y0_:y1_], [cv2.IMWRITE_JPEG_QUALITY, 80])
+                            abrows.append(dict(side=side, sec=s_, cc=float(cc), edition=ed, y0=y0_, LA=json.dumps([float(x) for x in LA]),
+                                               LB=json.dumps([float(x) for x in LB]),
+                                               rows=json.dumps([list(map(int, r_)) for r_ in v_["rows"]] + [list(map(int, v_["total"]))]),
+                                               jpg=jpg_.tobytes()))
                     if COLFIT:               # N26: the column pattern fitted to the printed rules (numbers, names, strips)
                         vm_ = vrule_mask(w)
                         spec = {s_: fit_columns(w, v_, vm_) for s_, v_ in spec.items()}
@@ -1269,6 +1292,9 @@ def main() -> int:
                         d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
                 d.to_parquet(out / "pred" / f"{key}.parquet")
                 np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
+                if ABCUT and abrows:
+                    (out / "ab").mkdir(exist_ok=True)
+                    pd.DataFrame(abrows).to_parquet(out / "ab" / f"{key}.parquet", index=False)
                 if ROWSTRIPS and simgs:
                     (out / "rows").mkdir(exist_ok=True)
                     pd.DataFrame(srows).to_parquet(out / "rows" / f"{key}.parquet", index=False)

@@ -642,30 +642,56 @@ def match_edges(T, P, R):
     return out, float(D[n, m])
 
 
-def fit_columns(w, v, vm=None):
-    """N26 LATTICE column fit (Joe 12-25: 'scans of physical pages... askew or bigger or smaller or change a little page to
-    page, these are solved problems'): lattice-mode table reading - the section's OWN printed vertical rules are found
-    (vrule_mask over its rows: runs covering >= 40% of the band) and the template's column edges are matched to them in
-    order (match_edges) after the best overall shift; each matched edge takes its rule, an unmatched edge moves by its
-    matched neighbours' offsets (interpolated). The template then only says which column is which, not where it is."""
+def section_rules(w, v, vm):
+    """(template edges, the section's printed vertical rules) - rules = runs of the closed+opened mask covering >= 40%
+    of the section's band; None when the section is too small to judge"""
     ys = [y for row in v["rows"] for y in row] + list(v["total"])
     y0, y1 = max(0, int(min(ys))), int(max(ys))
     L = np.array([float(x) for x in v["lines"]])
     if y1 - y0 < 20 or len(L) < 3:
-        return v
+        return None
+    prof = (vm[y0:y1] > 0).sum(0).astype(float)
+    return L, np.array(rule_peaks(prof, 0.4 * (y1 - y0)))
+
+
+def global_fit(L, P):
+    """the scale a (0.85-1.15) and shift s under which the most template edges land within 10 px of a printed rule
+    (ties -> least error, then nearest the identity): (n matched, -error, tie, a, s)"""
+    gl = (0, 0.0, 0.0, 1.0, 0.0)
+    for a in np.linspace(0.85, 1.15, 31):
+        aL = a * L
+        for lj in aL:
+            for pk in P:
+                d = np.abs((aL + (pk - lj))[:, None] - P[None, :]).min(1); k = d <= 10
+                sc = (int(k.sum()), -float(d[k].sum()), -abs(a - 1) - abs(pk - lj) / 1000)
+                if sc > gl[:3]:
+                    gl = (*sc, float(a), float(pk - lj))
+    return gl
+
+
+def fit_columns(w, v, vm=None):
+    """N26 LATTICE column fit (Joe 12-25: 'scans of physical pages... askew or bigger or smaller or change a little page to
+    page, these are solved problems'): lattice-mode table reading - the section's OWN printed vertical rules are found
+    (section_rules) and the template's column edges are matched to them IN ORDER (match_edges) after the best shift or
+    the section's own scale fit (global_fit); a table's column count is
+    fixed, so edges left between two matched anchors take the unused rules there when the counts agree; an unmatched
+    edge moves by its matched neighbours' offsets. The template then only says which column is which, not where it is."""
     if vm is None:
         vm = vrule_mask(w)
-    prof = (vm[y0:y1] > 0).sum(0).astype(float)
-    P = np.array(rule_peaks(prof, 0.4 * (y1 - y0)))
-    if len(P) < 2:
+    r = section_rules(w, v, vm)
+    if r is None or len(r[1]) < 2:
         return v
-    R = float(min(40.0, 0.45 * np.diff(L).min()))
+    L, P = r
+    gl = global_fit(L, P)
+    cands = [(1.0, float(s)) for s in range(-40, 41, 2)] + [gl[3:]]
     best = None
-    for s in range(-40, 41, 2):
-        mt, cost = match_edges(L + s, P, R)
+    for a, s in cands:
+        Lf = a * L + s
+        R = float(min(40.0, 0.45 * np.diff(Lf).min()))
+        mt, cost = match_edges(Lf, P, R)
         if best is None or (len(mt), -cost) > (len(best[0]), -best[1]):
-            best = (mt, cost, s)
-    mt, _, s = best
+            best = (mt, cost, Lf)
+    mt, _, Lf = best
     if len(mt) < 2:
         return v
     # a table has a fixed column count: the edges left unmatched between two matched anchors take the unused rules
@@ -682,12 +708,166 @@ def fit_columns(w, v, vm=None):
             for i_, p_ in zip(gap, free):
                 mt[i_] = p_
     ix = sorted(mt)
-    off = np.interp(np.arange(len(L)), ix, [mt[i] - L[i] for i in ix])
-    out = [mt[i] if i in mt else float(L[i] + off[i]) for i in range(len(L))]
-    if out[0] < 0 or out[-1] > w.shape[1] or any(out[i] - out[i - 1] < 0.5 * (L[i] - L[i - 1]) for i in range(1, len(out))):
+    off = np.interp(np.arange(len(L)), ix, [mt[i] - Lf[i] for i in ix])
+    out = [mt[i] if i in mt else float(Lf[i] + off[i]) for i in range(len(L))]
+    out[0] = max(0.0, out[0]); out[-1] = min(float(w.shape[1] - 1), out[-1])      # a scaled panel pushes the last edge off it
+    if any(out[i] - out[i - 1] < (0.3 if i == len(out) - 1 else 0.5) * (L[i] - L[i - 1]) for i in range(1, len(out))):
         return v
     return dict(v, lines=out)
 
+
+HB0, HB1 = 62, 4      # a section's printed column headings sit in rows r0-62 .. r0-4 of the reference (r0 = its first row)
+
+
+def head_templates(ref, v):
+    """per number column j (1..n-2): (tight crop of its printed heading on the reference, half width) or None"""
+    r0 = int(v["rows"][0][0]); L = [float(x) for x in v["lines"]]; out = []
+    for j in range(1, len(L) - 1):
+        x0, x1 = int(L[j]) + 6, int(L[j + 1]) - 6
+        c = ref[max(0, r0 - HB0):max(0, r0 - HB1), x0:x1]
+        ink = c < 160
+        ys, xs = np.flatnonzero(ink.any(1)), np.flatnonzero(ink.any(0))
+        if len(xs) < 5 or len(ys) < 5:
+            out.append(None); continue
+        t = c[max(0, ys[0] - 2):ys[-1] + 3, max(0, xs[0] - 2):xs[-1] + 3]
+        out.append((cv2.GaussianBlur(t, (0, 0), 1.2), t.shape[1] / 2))
+    return out
+
+
+def head_curves(w, v, heads):
+    """per number column: its heading's match score at every x of the section's header band (max over scales 0.9-1.14)"""
+    r0 = int(v["rows"][0][0])
+    band = cv2.GaussianBlur(w[max(0, r0 - HB0 - 25):max(1, r0 + 6)], (0, 0), 1.2)
+    out = []
+    for h in heads:
+        cur = np.zeros(w.shape[1]); half = 10.0
+        if h is not None:
+            t, half = h
+            for sc in (0.9, 0.96, 1.02, 1.08, 1.14):
+                ts = cv2.resize(t, None, fx=sc, fy=sc)
+                if ts.shape[0] >= band.shape[0] or ts.shape[1] >= band.shape[1]:
+                    continue
+                r = cv2.matchTemplate(band, ts, cv2.TM_CCOEFF_NORMED).max(0)
+                xc = np.clip((np.arange(len(r)) + ts.shape[1] / 2).astype(int), 0, w.shape[1] - 1)
+                np.maximum.at(cur, xc, r)
+        out.append((np.clip(cur, 0, None), half))
+    return out
+
+
+J_MERGE, J_SPLIT, J_WK = 0.35, 0.35, 0.6
+
+
+def lattice_fit(w, v, heads, vm):
+    """N26b JOINT lattice + heading column fit (12-25; Joe: 'scans of physical pages... askew or bigger or smaller or
+    change a little page to page - solved problems'). Page 01741f91af48bf7bp006 showed why neither half alone works: the
+    printing's columns differ from every template (narrow NO., wide YARDS), the home panel's sections scale differently
+    (RUSHING 1.07, PASSING 0.97), and short headings (TD, LG.) on a faint scan match their neighbour. So: the section's
+    strong printed rules (plus the panel's ends) cut it into intervals; the number columns take a contiguous run of
+    intervals IN ORDER - each column one interval, or two (a stray rule inside it), or two columns share one (a faint
+    rule missing: split at a weak rule, else by the template's proportions); score = the column's printed heading matched
+    inside it + width plausibility (|log(width / template width)|). Best by DP. A column closed only by the panel's end
+    is capped at the template width x the section's measured scale (a table's right border is often the row lines
+    ending, no vertical rule). Returns the new edges or None."""
+    ys = [y for row in v["rows"] for y in row] + list(v["total"]); y0, y1 = max(0, int(min(ys))), int(max(ys))
+    L = [float(x) for x in v["lines"]]; n = len(L); ncol = n - 2
+    if y1 - y0 < 20 or ncol < 1 or len(heads) != ncol:
+        return None
+    W = w.shape[1]
+    prof = (vm[y0:y1] > 0).sum(0).astype(float)
+    strong = rule_peaks(prof, 0.4 * (y1 - y0)); weak = rule_peaks(prof, 0.2 * (y1 - y0))
+    if len(strong) < 2:
+        return None
+    B = sorted(set([0.0, float(W - 1)] + [float(p) for p in strong]))
+    B = [b for i, b in enumerate(B) if i == 0 or b - B[i - 1] > 8]
+    cur = head_curves(w, v, heads)
+    # MARGIN scoring: a heading counts only by how much better it matches than every other column's heading at the same
+    # x (one-vs-rest) - on a faint scan 'TD' matched 'LG.' at 0.58 while 'LG.' itself scored 0.82 there
+    allc = np.stack([c for c, _ in cur])
+    marg = []
+    for j, (c, half) in enumerate(cur):
+        others = np.delete(allc, j, axis=0).max(0) if len(cur) > 1 else np.zeros_like(c)
+        marg.append((np.clip(c - others, 0, None), half))
+    cur = marg
+
+    def hscore(j, lo, hi):
+        c, half = cur[j]; a, b = int(lo + 0.6 * half), int(hi - 0.6 * half)
+        return float(c[max(0, a):min(W, b + 1)].max()) if b >= a else 0.0
+
+    def wpen(j, lo, hi):
+        r = max(hi - lo, 1.0) / (L[j + 2] - L[j + 1])
+        if (hi >= W - 1 or lo <= 0) and r < 1.2:       # closed by the panel's end: its true width is unknown (cut off)
+            return 0.0
+        return J_WK * abs(np.log(r))
+
+    def split_at(j, lo, hi):
+        tw = (L[j + 2] - L[j + 1]) / (L[j + 3] - L[j + 1]); guess = lo + tw * (hi - lo)
+        wk = [p for p in weak if lo + 15 < p < hi - 15]
+        return float(min(wk, key=lambda p: abs(p - guess))) if wk else guess
+
+    m = len(B) - 1; NEG = -1e9
+    D = [[NEG] * (m + 1) for _ in range(ncol + 1)]; BK = [[None] * (m + 1) for _ in range(ncol + 1)]
+    for i in range(m):
+        D[0][i] = 0.0
+    for j in range(ncol):
+        for i in range(m):
+            base = D[j][i]
+            if base == NEG:
+                continue
+            lo, hi = B[i], B[i + 1]
+            opts = [(1, base + hscore(j, lo, hi) - wpen(j, lo, hi), ("one", lo, hi))]
+            if i + 1 < m:
+                lo2, hi2 = B[i], B[i + 2]
+                opts.append((2, base + hscore(j, lo2, hi2) - wpen(j, lo2, hi2) - J_MERGE, ("two", lo2, hi2)))
+            for step, sc, info in opts:
+                if sc > D[j + 1][i + step]:
+                    D[j + 1][i + step] = sc; BK[j + 1][i + step] = (j, i, info)
+            if j + 1 < ncol:
+                x = split_at(j, lo, hi)
+                sc = base + hscore(j, lo, x) - wpen(j, lo, x) + hscore(j + 1, x, hi) - wpen(j + 1, x, hi) - J_SPLIT
+                if sc > D[j + 2][i + 1]:
+                    D[j + 2][i + 1] = sc; BK[j + 2][i + 1] = (j, i, ("split", lo, x, hi))
+    k = int(np.argmax(D[ncol]))
+    if D[ncol][k] == NEG:
+        return None
+    seq, j = [], ncol
+    while j > 0:
+        pj, pi, info = BK[j][k]; seq.append(info); j, k = pj, pi
+    seq.reverse()
+    cols = []
+    for info in seq:
+        cols += [(info[1], info[2]), (info[2], info[3])] if info[0] == "split" else [(info[1], info[2])]
+    ratios = [(hi - lo) / (L[j + 2] - L[j + 1]) for j, (lo, hi) in enumerate(cols) if lo > 0 and hi < W - 1]
+    a = float(np.median(ratios)) if ratios else 1.0
+    lo, hi = cols[-1]
+    if hi >= W - 1:                                       # closed only by the panel's end
+        cols[-1] = (lo, min(float(W - 1), lo + a * (L[-1] - L[-2])))
+    lo, hi = cols[0]
+    if lo <= 0:
+        cols[0] = (max(0.0, hi - a * (L[2] - L[1])), hi)
+    out = [L[0], cols[0][0]] + [c[1] for c in cols]
+    if any(out[i] - out[i - 1] < 12 for i in range(2, len(out))):
+        return None
+    return out
+
+
+def colfit_section(form, ed, w, sec, v, vm, mode):
+    """the column fit a pilot asked for: 1 = rule lattice (fit_columns), 2 = joint lattice + headings (lattice_fit)"""
+    if "lines" not in v or "rows" not in v or not v["rows"]:
+        return v
+    if mode == 1:
+        return fit_columns(w, v, vm)
+    if not hasattr(form, "_heads"):
+        form._heads = {}
+    if (ed, sec) not in form._heads:
+        ref = (form.refs[form.ref_d_index][0] if ed == "d" and getattr(form, "ref_d_index", None) is not None
+               else form.refs[1][0] if ed == "c" and len(form.refs) > 1 else form.ref)
+        tv = form.specs[ed].get(sec)
+        form._heads[(ed, sec)] = head_templates(ref, tv) if tv and tv.get("rows") else None
+    heads = form._heads[(ed, sec)]
+    if not heads or len(heads) != len(v["lines"]) - 2:
+        return v
+    out = lattice_fit(w, v, heads, vm)
+    return dict(v, lines=out) if out else v
 
 def snap_lines(w, v, r):
     """FORM STAGE 1 pilot (12-21): the panel is warped to the reference ONCE, then every box is cut at the template's
@@ -977,6 +1157,7 @@ def number_cells(w, spec, cut=None, fit=None, own=None):
     return res
 
 
+ABMODE = 2      # the column fit the A/B cards draw as B (--abmode; 2 = joint lattice + headings)
 ABCUT = 0       # 1 = A/B cut cards (12-25, Joe: 'Do I need to A/B test some different cuts?'): per section where the adopted
                 # cutter (A) and the lattice column fit (B, --colfit) put some column edge >= 6 px apart, the section's
                 # image + both edge sets + its rows are saved into ab/ - Joe judges which grid sits on the printed lines
@@ -1144,7 +1325,7 @@ NAME_INK = 0.004
 
 
 def main() -> int:
-    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
+    global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT, ABMODE   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", required=True); ap.add_argument("--models", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
@@ -1157,7 +1338,8 @@ def main() -> int:
     ap.add_argument("--dmargin", type=float, default=D_MARGIN, help="edition d only when it fits this much better than a / b / c")
     ap.add_argument("--sections", type=float, default=SECTIONS_FIT, help="place sections by their TOTALS words + rules on panels fitting below this cc (0 = off)")
     ap.add_argument("--inkfit", type=int, default=INKFIT, help="1 = widen a number box to hold whole every stroke overlapping it; 2 = only a box whose own number runs past its edge (S3T)")
-    ap.add_argument("--colfit", type=int, default=COLFIT, help="1 = lattice column fit: the template's column pattern aligned as a whole to the printed rules (N26)")
+    ap.add_argument("--colfit", type=int, default=COLFIT, help="column fit (N26): 1 = the printed rules matched in order to the template's edges; 2 = joint lattice + printed headings")
+    ap.add_argument("--abmode", type=int, default=ABMODE, help="the column fit drawn as B on the A/B cards (1 rule lattice, 2 joint)")
     ap.add_argument("--abcut", type=int, default=ABCUT, help="1 = save A/B cut cards (adopted cutter vs lattice column fit) into ab/")
     ap.add_argument("--rowstrips", type=int, default=ROWSTRIPS, help="1 = save every row's full-width strip into rows/ (N24 row reader)")
     ap.add_argument("--splitrows", type=int, default=SPLITROWS, help="1 = measure split rows: non-sack boxes with a hand-drawn diagonal read by halves into column sp (N22)")
@@ -1172,7 +1354,7 @@ def main() -> int:
     OWN = a.own
     SPLITROWS = a.splitrows
     ROWSTRIPS = a.rowstrips
-    ABCUT = a.abcut
+    ABCUT = a.abcut; ABMODE = a.abmode
     COLFIT = a.colfit
     torch.set_num_threads(a.threads)
     md, out = Path(a.models), Path(a.out)
@@ -1232,7 +1414,7 @@ def main() -> int:
                             if "lines" not in v_ or "rows" not in v_ or not v_["rows"]:
                                 continue
                             LA = snap_lines(w, v_, SNAP) if SNAP else list(v_["lines"])
-                            fv = fit_columns(w, v_, vm_)
+                            fv = colfit_section(form, ed, w, s_, v_, vm_, ABMODE)
                             LB = snap_lines(w, fv, SNAP) if SNAP else list(fv["lines"])
                             if len(LA) != len(LB) or max(abs(a_ - b_) for a_, b_ in zip(LA, LB)) < 6:
                                 continue
@@ -1245,7 +1427,7 @@ def main() -> int:
                                                jpg=jpg_.tobytes()))
                     if COLFIT:               # N26: the column pattern fitted to the printed rules (numbers, names, strips)
                         vm_ = vrule_mask(w)
-                        spec = {s_: fit_columns(w, v_, vm_) for s_, v_ in spec.items()}
+                        spec = {s_: colfit_section(form, ed, w, s_, v_, vm_, COLFIT) for s_, v_ in spec.items()}
                     for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
                                                           hand_components(w) if INKFIT else None,
                                                           hand_labels(w) if OWN else None):

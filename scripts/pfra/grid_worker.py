@@ -1166,7 +1166,7 @@ def section_entries(v, L, hi, tkd=None):
 
     def printed(i, h):
         x, y, ww, hh, a = st[i]
-        if ww <= 7 and hh >= 0.5 * h and min(abs(x + ww / 2 - e) for e in L[1:]) <= 6:
+        if ww <= 7 and hh >= 0.85 * h and min(abs(x + ww / 2 - e) for e in L[1:]) <= 6:   # a "1" near a rule is shorter
             return True
         if hh <= 6 and ww >= 25:
             return True

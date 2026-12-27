@@ -9,8 +9,10 @@ Some pages have no archive text at all, often the photo-heavy sports page (Chica
 Chicago games). With --ocr those are read here, in tiles, because whole pages with photos defeat tesseract.
 
   python newspaper_sections.py --plan shard_00.json.gz --out out [--ocr] [--minutes 100] [--threads 3]
-plan: [{"id": issue, "games": [[game id, "CHI-GNB", points, points], ...]}, ...]   (points in team order)"""
-import argparse, bisect, concurrent.futures as cf, gzip, http.client, io, json, os, re, shutil, subprocess, sys, time
+plan: [{"id": issue, "games": [[game id, "CHI-GNB", points, points], ...]}, ...]   (points in team order)
+An id "locday:1921-10-24" = every football page of that day in all Library of Congress newspapers (one search, then
+the text of each page it returns). Run those from ONE machine: their limits are per address."""
+import argparse, bisect, concurrent.futures as cf, gzip, http.client, io, json, os, re, shutil, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -74,6 +76,41 @@ def get(url, timeout=45, tries=3):
     raise OSError(f"no answer after {tries} tries: {url[:90]}")
 
 
+PACE, _next, _lock = {"www": 4.0, "tile": 0.5}, {}, threading.Lock()  # seconds; published limits 20 and 150 requests a minute
+
+
+def loc(url, timeout=60):
+    host = "tile" if "//tile." in url else "www"
+    with _lock:
+        at = _next[host] = max(time.time(), _next.get(host, 0) + PACE[host])
+    time.sleep(max(0, at - time.time()))
+    return json.loads(get(url, timeout))
+
+
+def fetch_loc_day(day):
+    """[(issue, page, title, text)] of every page of one day that prints football and touchdown."""
+    out, sp = [], 1
+    while True:
+        j = loc("https://www.loc.gov/newspapers/?" + urllib.parse.urlencode({"q": "football touchdown", "dates": day, "dl": "page", "fo": "json", "c": 100, "sp": sp, "at": "results,pagination"}), 90)
+        for r in j["results"]:
+            m = re.search(r"/resource/(\w+)/(\d{4}-\d\d-\d\d)/ed-(\d+)/\?sp=(\d+)", r["id"])
+            u = re.search(r"segment=[^&]+", str(r.get("word_coordinates_url")))
+            if m and u and m[2] == day:
+                t = loc(f"https://tile.loc.gov/text-services/word-coordinates-service?{u[0]}&format=alto_xml&full_text=1")
+                title = (r.get("partof_title") or [""])[0]
+                out.append((f"loc:{m[1]}:{day}" + (f":{m[3]}" if m[3] != "1" else ""), int(m[4]) - 1, title,
+                            next((v.get("full_text", "") for v in t.values() if isinstance(v, dict)), "")))
+        if not (j.get("pagination") or {}).get("next") or sp >= 5:
+            return out
+        sp += 1
+
+
+def ia_files(iid):
+    """(image zip, base name of the text files) of an Internet Archive item."""
+    names = [f["name"] for f in json.loads(get(f"https://archive.org/metadata/{iid}/files")).get("result", [])]
+    return next((n for n in names if n.endswith(("_jp2.zip", "_tif.zip"))), ""), next((n[: -len("_hocr_searchtext.txt.gz")] for n in names if n.endswith("_hocr_searchtext.txt.gz")), "")
+
+
 def fetch_ia(iid):
     """(issue, image zip, file base, [page text], note) of one Internet Archive issue."""
     for pat, rep in SLUG_BASE:
@@ -82,9 +119,7 @@ def fetch_ia(iid):
             z = f"{base}_jp2.zip"
             break
     else:
-        names = [f["name"] for f in json.loads(get(f"https://archive.org/metadata/{iid}/files")).get("result", [])]
-        z = next((n for n in names if n.endswith(("_jp2.zip", "_tif.zip"))), "")
-        base = next((n[: -len("_hocr_searchtext.txt.gz")] for n in names if n.endswith("_hocr_searchtext.txt.gz")), "")
+        z, base = ia_files(iid)
         if not base:
             return iid, z, "", None, "no text layer"
     u = f"https://archive.org/download/{iid}/{urllib.parse.quote(base)}_hocr_"
@@ -204,10 +239,20 @@ def main():
     def one(p):
         if time.time() - t0 > a.minutes * 60:
             return None
+        if p["id"].startswith("locday:"):
+            try:
+                pages = fetch_loc_day(p["id"][7:])
+            except (OSError, ValueError, KeyError) as e:
+                return [(p["id"], None, None, None, repr(e)[:150], "", "", [])]
+            by = {}
+            for iid, n, title, text in pages:
+                by.setdefault(iid, [title, []])[1].append((n, text))
+            return [(p["id"], len(pages), "", "loc", None, "", "", [])] + [
+                (iid, len(L), "", "loc", title, "", "", [(n, *r[1:]) for n, text in L for r in find([text], p["games"])]) for iid, (title, L) in by.items()]
         try:
             _, z, base, pages, note = fetch_ia(p["id"])
         except (OSError, ValueError, KeyError) as e:
-            return p["id"], None, None, None, repr(e)[:150], "", "", []
+            return [(p["id"], None, None, None, repr(e)[:150], "", "", [])]
         pages, mine = pages or [], []
         rows = find(pages, p["games"])
         # most blank pages are advertising: read them only when the issue shows no game story (pilot: 36 pages, 1 find)
@@ -218,19 +263,19 @@ def main():
             except OSError as e:
                 print(f"  page {n} of {p['id']}: {e!r}"[:200], flush=True)
         left = [n for n in blanks(pages) if n not in mine]
-        return p["id"], z, base, len(pages), note, " ".join(map(str, left)), " ".join(map(str, mine)), find(pages, p["games"]) if mine else rows
+        return [(p["id"], len(pages), z, base, note, " ".join(map(str, left)), " ".join(map(str, mine)), find(pages, p["games"]) if mine else rows)]
 
     with cf.ThreadPoolExecutor(a.threads) as ex, gzip.open(out / "issues.jsonl.gz", "wt", encoding="utf-8") as fi, \
             gzip.open(out / "sections.jsonl.gz", "wt", encoding="utf-8") as fs:
         for f in cf.as_completed([ex.submit(one, p) for p in plan]):
-            r = f.result()
-            if r is None:
+            got = f.result()
+            if got is None:
                 continue
-            iid, z, base, n, note, left, mine, rows = r
-            ok, bad = ok + (n is not None), bad + (n is None)
-            fi.write(json.dumps([iid, n, z, base, note, FINDER, left, mine]) + "\n")
-            for x in rows:
-                fs.write(json.dumps([iid, *x]) + "\n")
+            ok, bad = ok + (got[0][1] is not None), bad + (got[0][1] is None)
+            for iid, n, z, base, note, left, mine, rows in got:
+                fi.write(json.dumps([iid, n, z, base, note, FINDER, left, mine]) + "\n")
+                for x in rows:
+                    fs.write(json.dumps([iid, *x]) + "\n")
             if (ok + bad) % 25 == 0:
                 print(f"{ok} read, {bad} failed, {time.time() - t0:.0f}s", flush=True)
     print(f"done: {ok} read, {bad} failed, {len(plan) - ok - bad} left for the next run, {time.time() - t0:.0f}s")

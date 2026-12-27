@@ -11,6 +11,9 @@ clean-ups turn     as scanned; a page that reads as nonsense is read again the o
           raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
 Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error, turned
     python scripts/pfra/pbp_read_worker.py --pages shard_000.tar --spec v5en:clean --out out
+Bulk: a plan (json: job -> [{tag, shard, keys}]) names pages inside bundles that are already releases; the worker fetches each bundle, reads its
+pages and writes words_<n>.parquet / pages_<n>.parquet per bundle, so a job that stops keeps what it read:
+    python scripts/pfra/pbp_read_worker.py --plan plan.json --job 7 --repo owner/name --procs 2 --spec doctr:raw --out out
 """
 from __future__ import annotations
 
@@ -174,10 +177,75 @@ def read_turned(rd, im, enough: float = .30) -> tuple[list, int]:
     return best, deg
 
 
+WC, PC = ["key", "spec", "line", "word", "x0", "y0", "x1", "y1", "text", "conf"], ["key", "spec", "sec", "error", "turned"]
+_RD = None
+
+
+def _start(engine: str, threads: int) -> None:
+    global _RD
+    cv2.setNumThreads(threads)
+    if engine.startswith("doctr"):
+        import torch
+        torch.set_num_threads(threads)
+    _RD = reader(engine)
+
+
+def _one(a: tuple) -> tuple[list, tuple]:
+    k, pdf, rot, spec = a; t, err, deg, W = time.time(), "", 0, []; prep = spec.split(":")[1]
+    try:
+        im = CLEAN[prep](render(pdf, rot)); L, deg = read_turned(_RD, im) if prep == "turn" else (_RD(im), 0)
+        for li, ln in enumerate(L):
+            W += [(k, spec, li, wi, *map(float, r[:4]), str(r[4]), float(r[5])) for wi, r in enumerate(ln)]
+    except Exception as e:  # noqa: BLE001 - one bad page never sinks the job
+        err = repr(e)[:300]
+    return W, (k, spec, round(time.time() - t, 1), err, deg)
+
+
+def fetch(repo: str, tag: str, name: str, to: Path) -> Path:
+    import urllib.request
+    for i in range(8):
+        try:
+            with urllib.request.urlopen(f"https://github.com/{repo}/releases/download/{tag}/{name}", timeout=120) as r, open(to, "wb") as f:
+                while b := r.read(1 << 20):
+                    f.write(b)
+            return to
+        except Exception as e:  # noqa: BLE001
+            print("fetch", tag, name, repr(e)[:120], flush=True); time.sleep(15 * (i + 1))
+    raise SystemExit(f"cannot fetch {tag}/{name}")
+
+
+def bulk(a, out: Path) -> int:
+    import hashlib
+    import multiprocessing as mp
+    import os
+    todo = json.load(open(a.plan))[str(a.job)]; n = bad = 0; t0 = time.time(); tmp = out.parent / "bundles"; tmp.mkdir(exist_ok=True); sums: dict = {}
+    threads = max(1, (os.cpu_count() or 2) // a.procs)
+    with mp.get_context("spawn").Pool(a.procs, _start, (a.spec.split(":")[0], threads)) as pool:
+        for i, u in enumerate(todo):
+            name = f"shard_{u['shard']:03d}.tar"; tar = fetch(a.repo, u["tag"], name, tmp / name)
+            if u["tag"] not in sums:
+                sums[u["tag"]] = json.load(open(fetch(a.repo, u["tag"], "bundle.json", tmp / "bundle.json")))["shards"]
+            assert hashlib.sha256(tar.read_bytes()).hexdigest() == sums[u["tag"]][name]["sha256"], name
+            with tarfile.open(tar) as tf:
+                meta = json.load(tf.extractfile("pages.json")); ks = [k for k in u["keys"] if k in meta][: a.limit or None]
+                J = [(k, tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0), a.spec) for k in ks]
+            W, P = [], []
+            for w, p in pool.imap_unordered(_one, J):
+                W += w; P.append(p)
+            pd.DataFrame(W, columns=WC).to_parquet(out / f"words_{i:03d}.parquet", index=False); pd.DataFrame(P, columns=PC).to_parquet(out / f"pages_{i:03d}.parquet", index=False)
+            tar.unlink(); n += len(P); bad += sum(bool(p[3]) for p in P)
+            print(f"{i + 1}/{len(todo)} bundles, {n} pages, {(time.time() - t0) / max(1, n):.1f} s a page, {bad} errors, not in bundle {len(u['keys']) - len(ks) if not a.limit else '-'}", flush=True)
+    return 1 if bad * 10 > n else 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(); ap.add_argument("--pages", required=True); ap.add_argument("--spec", required=True)
+    ap = argparse.ArgumentParser(); ap.add_argument("--pages"); ap.add_argument("--spec", required=True)
+    ap.add_argument("--plan"); ap.add_argument("--job"); ap.add_argument("--repo"); ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--out", required=True); ap.add_argument("--limit", type=int, default=0); a = ap.parse_args()
-    out = Path(a.out); out.mkdir(parents=True, exist_ok=True); engine, prep = a.spec.split(":")
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    if a.plan:
+        return bulk(a, out)
+    engine, prep = a.spec.split(":")
     rd, W, P = reader(engine), [], []
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))

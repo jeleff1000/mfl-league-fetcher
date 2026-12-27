@@ -24,6 +24,16 @@ on:
         required: false
         type: string
         default: "0"
+      plan:
+        description: "bulk: pages_tag holds plan.json, shards are its job numbers"
+        required: false
+        type: boolean
+        default: false
+      procs:
+        description: Readers side by side on one machine (bulk)
+        required: false
+        type: string
+        default: "2"
 
 permissions:
   contents: read
@@ -45,6 +55,8 @@ jobs:
       SPEC: ${{ matrix.spec }}
       TAG: ${{ inputs.pages_tag }}
       LIMIT: ${{ inputs.limit }}
+      PLAN: ${{ inputs.plan }}
+      PROCS: ${{ inputs.procs }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,12 +81,18 @@ jobs:
         run: |
           S=$(printf "shard_%03d.tar" ${{ matrix.shard }}); echo "SHARD=$S" >> "$GITHUB_ENV"
           base="https://github.com/${{ github.repository }}/releases/download/$TAG"; mkdir -p in
+          echo "ART=$(echo "$SPEC" | tr ':' '-')" >> "$GITHUB_ENV"
+          if [ "$PLAN" = "true" ]; then curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/plan.json "$base/plan.json"; exit 0; fi
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$S" "$base/$S"
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/bundle.json "$base/bundle.json"
           python -c "import hashlib,json,sys; s=sys.argv[1]; assert hashlib.sha256(open('in/'+s,'rb').read()).hexdigest()==json.load(open('in/bundle.json'))['shards'][s]['sha256'], s" "$S"
-          echo "ART=$(echo "$SPEC" | tr ':' '-')" >> "$GITHUB_ENV"
       - name: Read
-        run: python scripts/pfra/pbp_read_worker.py --pages "in/$SHARD" --spec "$SPEC" --out out --limit "$LIMIT"
+        run: |
+          if [ "$PLAN" = "true" ]; then
+            python scripts/pfra/pbp_read_worker.py --plan in/plan.json --job ${{ matrix.shard }} --repo ${{ github.repository }} --procs "$PROCS" --spec "$SPEC" --out out --limit "$LIMIT"
+          else
+            python scripts/pfra/pbp_read_worker.py --pages "in/$SHARD" --spec "$SPEC" --out out --limit "$LIMIT"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

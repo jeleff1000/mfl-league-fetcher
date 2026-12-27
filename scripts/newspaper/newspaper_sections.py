@@ -42,6 +42,19 @@ CLUB = {  # team code: nicknames, towns (1920s papers mostly print the town)
     "SIS": ("stapletons?|stapes?", "staten island"), "STL": ("cardinals?|cards|gunners", "st\\.? louis"), "TAM": ("buccaneers?|bucs", "tampa"),
     "TOL": ("maroons", "toledo"), "TON": ("kardex|lumbermen", "tonawanda"), "TOR": ("tornado(?:es|s)?", "orange|newark"), "WAS": ("redskins?|senators", "washington"),
 }
+CLUB |= {  # clubs outside the league that league clubs played in 1920
+    "St. Paul Ideals": ("ideals", "st\\.? paul"), "Wheeling Stogies": ("stogies", "wheeling"), "West Buffalo": ("west buffalos?", "buffalo"),
+    "Pitcairn Quakers": ("quakers", "pitcairn"), "Moline Tractors": ("tractors|athletics", "moline"), "All Buffalo": ("all[- ]buffalos?", "buffalo"),
+    "Kewanee Walworths": ("walworths?", "kewanee"), "Cleveland Panthers": ("panthers", "cleveland"), "Fort Porter": ("f(?:or)?t\\.? porter", "porter"),
+    "Utica K. of C.": ("knights of columbus|k\\.? of c", "utica"), "McKeesport Olympics": ("olympics", "mckeesport"), "Fort Wayne Friars": ("friars", "fort wayne|ft\\.? wayne"),
+    "Syracuse Stars": ("stars", "syracuse"), "Logan Squares": ("logan squares?", "chicago"), "Rockford A.C.": ("rockfords?", "rockford"),
+    "Tonawanda Lumberjacks": ("lumberjacks?|lumbermen|kardex", "tonawandas?"), "Pullman Thorns": ("thorns?", "pullman"), "Zanesville Mark Grays": ("mark gr[ae]ys?|gr[ae]ys", "zanesville"),
+    "Champaign Legion": ("legion", "champaign"), "Thorn Tornadoes": ("thorns?|tornado(?:es|s)?", "chicago"), "Gary Elks": ("elks", "gary"),
+    "Lansing Oldsmobiles": ("oldsmobiles?|olds", "lansing"), "Rochester Scalpers": ("scalpers", "rochester"), "Chicago Boosters": ("boosters", "chicago"),
+    "Elyria Athletics": ("athletics", "elyria"), "W. & J. All Stars": ("all[- ]stars", "washington (?:and|&) jefferson|w\\.? (?:and|&) j"), "Wagner Pirates": ("wagners?|pirates", "columbus"),
+    "Detroit Maroons": ("maroons", "detroit"), "Washington Glee Club": ("glee club", "new haven|washington"), "Union A.A.": ("unions?", "ph(?:o)?enixville|philadelphia"),
+    "Richmond A.C.": ("richmonds?", "richmond"), "Chicago Stayms": ("stayms?", "chicago"),
+}
 FOOTBALL = re.compile(r"touchdowns?|yard line|yards?\b|scrimmage|first downs?|punt|kick(?:ed|off)|pass(?:ed|es)?\b|fumble|plunge|intercept|field goal|line-?up|quarter|period|half\b|tackle|gridiron")
 WORTH = ("football", "touchdown", "gridiron", "quarterback", "halfback", "fullback", "punt")  # a page without any of these is skipped
 STORY, REACH, NEAR = 12, 1200, 600  # football words that make a story (with both clubs named 3 times: fewer is often a score line beside another game's story); characters each side of a spot; the two teams this close make a spot

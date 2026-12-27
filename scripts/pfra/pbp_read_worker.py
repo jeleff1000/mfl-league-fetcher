@@ -4,7 +4,8 @@ player totals of the same game) happens with the consumer. A 'spec' is <engine>:
 
 engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobile, picture shrunk to 2,000 px (stock)
           v4big    PP-OCRv4 mobile at full 300 dpi size     v5en    PP-OCRv5 English recogniser, full size
-          v5srv    PP-OCRv5 server recogniser, full size    doctr   docTR db_resnet50 + parseq    trocr  v5 lines + TrOCR printed
+          v5srv    PP-OCRv5 server recogniser, full size    v6      PP-OCRv6 medium recogniser, full size
+          doctr   docTR db_resnet50 + parseq    trocr  v5 lines + TrOCR printed
 clean-ups raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
 Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error
     python scripts/pfra/pbp_read_worker.py --pages shard_000.tar --spec v5en:clean --out out
@@ -96,12 +97,13 @@ def reader(engine: str):
         from rapidocr_onnxruntime import RapidOCR
         E = RapidOCR(text_score=.05, **({"max_side_len": 4000} if engine == "v4big" else {}))
         return lambda im: group([box(*r) for r in (E(bgr(im), use_cls=False)[0] or [])])
-    if engine in ("v5en", "v5srv", "trocr"):
+    if engine in ("v5en", "v5srv", "v6", "trocr"):
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
-        srv = engine == "v5srv"
-        E = RapidOCR(params={"Global.text_score": .05, "Global.max_side_len": 4000, "Global.use_cls": False, "Det.ocr_version": OCRVersion.PPOCRV5,
-                             "Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.lang_type": LangRec.CH if srv else LangRec.EN,
-                             "Rec.model_type": ModelType.SERVER if srv else ModelType.MOBILE})
+        srv, v6 = engine == "v5srv", engine == "v6"
+        E = RapidOCR(params={"Global.text_score": .05, "Global.max_side_len": 4000, "Global.use_cls": False,
+                             "Det.ocr_version": OCRVersion.PPOCRV6 if v6 else OCRVersion.PPOCRV5, "Det.model_type": ModelType.SMALL if v6 else ModelType.MOBILE,
+                             "Rec.ocr_version": OCRVersion.PPOCRV6 if v6 else OCRVersion.PPOCRV5, "Rec.lang_type": LangRec.CH if srv or v6 else LangRec.EN,
+                             "Rec.model_type": ModelType.SERVER if srv else ModelType.MEDIUM if v6 else ModelType.MOBILE})
 
         def v5(im):
             r = E(bgr(im))

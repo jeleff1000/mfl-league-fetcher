@@ -59,7 +59,7 @@ jobs:
           case "$SPEC" in
             tess:*)   P="$P pytesseract" ;;
             v4*)      P="$P rapidocr-onnxruntime==1.4.4" ;;
-            v5*)      P="$P rapidocr>=3.3 onnxruntime" ;;
+            v5*|v6*)  P="$P rapidocr>=3.3 onnxruntime" ;;
             trocr:*)  P="$P rapidocr>=3.3 onnxruntime transformers==4.57.6 sentencepiece"; python -m pip install -q --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu ;;
             doctr:*)  P="$P python-doctr"; python -m pip install -q --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu ;;
           esac

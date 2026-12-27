@@ -182,6 +182,47 @@ def _s4b_read(img, W, net):
     return r0
 
 
+def name_crops(img, G):
+    """every inked player-name cell of the placed sections -> ([48 x 192 crop], [(panel, section, row, ink)])"""
+    import grid_worker as GW
+    crops, meta = [], []
+    for s in G:
+        x0, x1 = int(s["name_col"][0]), int(s["name_col"][1])
+        for k, (y0, y1) in enumerate(s["rows"]):
+            crop = img[y0 + 3:y1 - 2, x0 + 4:x1 + 4]
+            inner = img[y0 + 8:y1 - 6, x0 + 8:x1 - 4]
+            ink = float((inner < 130).mean()) if inner.size else 0.0
+            if ink >= GW.NAME_INK and crop.size:
+                crops.append(cv2.resize(GW.norm_name(crop), (192, 48), interpolation=cv2.INTER_AREA))
+                meta.append((s["panel"], s["section"], str(k), ink))
+    return crops, meta
+
+
+def score_season(found, rosters, nets, out):
+    """--namescore (names round 3 on the label rows, 12-27): the pages' name crops scored against every game's list AND the
+    teams' season rosters by the grid worker's score_crops (one scorer for both readers) -> crop_names_<tag>.parquet.
+    found: {key: (crops, meta, game)}; rosters: names_crops_bundle.py's rosters.json"""
+    import io
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import grid_worker as GW
+    tmp = Path(out) / "_name_crops.tar"
+    with tarfile.open(tmp, "w") as tf:
+        def add(n, d):
+            ti = tarfile.TarInfo(n); ti.size = len(d); tf.addfile(ti, io.BytesIO(d))
+        meta = {}
+        for key, (X, rows, game) in sorted(found.items()):
+            b = io.BytesIO(); np.savez_compressed(b, imgs=np.stack(X)); add(f"{key}.npz", b.getvalue())
+            meta[key] = dict(game=game, rows=[list(r) for r in rows])
+        add("pages.json", json.dumps(meta).encode())
+    try:
+        return GW.score_crops(SimpleNamespace(models=str(Path(rosters).parent), pages=str(tmp), limit=0), nets, Path(out))
+    finally:
+        tmp.unlink()
+
+
 def name_scores(img, G, m, nets):
     """IDENTITY for the label rows (12-15: the grid reader's name match covered 11 of 52 candidate cells - the doubtful
     pages are doubtful largely because their names were not matched): every inked player-name cell of the label
@@ -193,16 +234,7 @@ def name_scores(img, G, m, nets):
     import grid_worker as GW
     ros = m.get("rosters") or {}
     cand = {t: [(nid, pl, f) for nid, pl in rs for f in GW.forms(pl)] for t, rs in ros.items()}
-    crops, meta = [], []
-    for s in G:
-        x0, x1 = int(s["name_col"][0]), int(s["name_col"][1])
-        for k, (y0, y1) in enumerate(s["rows"]):
-            crop = img[y0 + 3:y1 - 2, x0 + 4:x1 + 4]
-            inner = img[y0 + 8:y1 - 6, x0 + 8:x1 - 4]
-            ink = float((inner < 130).mean()) if inner.size else 0.0
-            if ink >= GW.NAME_INK and crop.size:
-                crops.append(cv2.resize(GW.norm_name(crop), (192, 48), interpolation=cv2.INTER_AREA))
-                meta.append((s["panel"], s["section"], str(k), ink))
+    crops, meta = name_crops(img, G)
     out = {}
     if not crops or not cand:
         return out
@@ -263,6 +295,8 @@ def main():
                                                   "-> fis_rowread.parquet (never changes a box read)")
     ap.add_argument("--rowonly", action="store_true", help="with --rowread: only the row reads of the placed sections "
                                                              "(no box reads, no names) -> fis_rowread.parquet + fis_status")
+    ap.add_argument("--namescore", default="", help="with --rowonly: rosters.json (game + season rosters) beside the --names "
+                                                      "models - every name cell scored by them -> crop_names_<tag>.parquet")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
     ap.add_argument("--pilot", default="", help="FIS checklist pilots to switch on (comma list, e.g. F4,F11): the artifact "
@@ -280,7 +314,7 @@ def main():
         import row_train as RT
         import torch
         rnet = RT.RowCRNN(); rnet.load_state_dict(torch.load(a.rowread, map_location="cpu")); rnet.eval()
-    rreads = []
+    rreads, found = [], {}
     nets = {}
     if a.names:
         import torch
@@ -301,8 +335,12 @@ def main():
                 try:
                     st, _c, _k, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net,
                                                   m, geom_only=True)
-                    if st == "OK":
+                    if st == "OK" and rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
+                    if st == "OK" and a.namescore and m.get("game"):
+                        X, rw = name_crops(img, G)
+                        if X:
+                            found[key] = (X, rw, m["game"])
                 except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
                     st = f"ERROR {e!r}"[:200]
                 status[key] = st
@@ -347,8 +385,13 @@ def main():
             if i % 10 == 0:
                 print(i, len(meta), key, st, flush=True)
     if a.rowonly:
-        pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
-                     ).to_parquet(out / "fis_rowread.parquet", index=False)
+        if rnet is not None:
+            pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
+                         ).to_parquet(out / "fis_rowread.parquet", index=False)
+        if a.namescore:
+            print("name cells", sum(len(v[0]) for v in found.values()), "on", len(found), "pages", flush=True)
+            if found:
+                score_season(found, a.namescore, nets, out)
         pd.DataFrame({"key": list(status), "status": list(status.values()), "ver": VER}).to_parquet(out / "fis_status.parquet", index=False)
         print("row reads", len(rreads), "cells on", len(status), "pages", flush=True)
         return 0

@@ -1507,6 +1507,8 @@ def main() -> int:
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
+    ap.add_argument("--namesonly", type=int, default=0, help="1 = cut and score the NAME cells only (a new name reader over pages whose "
+                    "numbers stand): same panel registration, no number box is read; models/fold may be absent")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
     a = ap.parse_args()
     SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT = a.snap, a.snap_rows, a.dropout, a.redraw, a.slant, a.clean, a.inkfit, a.padx, a.sections, a.dmargin, a.panelfix, a.anchorfit, a.tkdsplit
@@ -1537,7 +1539,7 @@ def main() -> int:
     folds = {}
     for p in sorted((md / "fold").glob("*.pt")):
         n = CRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); folds[p.stem] = n
-    assert len(folds) == 10, sorted(folds)
+    assert a.namesonly or len(folds) == 10, sorted(folds)
     names = {}
     for p in sorted((md / "names").glob("*.pt")):
         n = NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); names[p.stem] = n
@@ -1592,7 +1594,7 @@ def main() -> int:
                     if COLFIT:               # N26: the column pattern fitted to the printed rules (numbers, names, strips)
                         vm_ = vrule_mask(w)
                         spec = {s_: colfit_section(form, ed, w, s_, v_, vm_, COLFIT) for s_, v_ in spec.items()}
-                    for s, k, c, img, ink in number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
+                    for s, k, c, img, ink in () if a.namesonly else number_cells(w, spec, drop_rules(w, DROPOUT) if DROPOUT else None,
                                                           hand_components(w) if INKFIT else None,
                                                           hand_labels(w) if OWN else None):
                         if CLEAN:              # the box as the --clean reader trained on it; its ink from the clean box
@@ -1605,69 +1607,70 @@ def main() -> int:
                             srows.append(dict(side=side, sec=s_, row=k_, cc=cc, edition=ed, bounds=json.dumps(b_))); simgs.append(im_)
                     for s, k, img, ink in name_cells(w, spec):
                         nrows.append(dict(occ16=occ16, page=page, side=side, cc=cc, edition=ed, sec=s, row=str(k), ink=ink)); nimgs.append(img)
-                if not rows:
+                if not (nrows if a.namesonly else rows):
                     pd.DataFrame([dict(occ16=occ16, page=page, side="", cc=-9.0, sec="NOPANELS", row="", col=-1, ink=0.0, p="", pconf=0.0)]).to_parquet(out / "pred" / f"{key}.parquet")
                     tally["nopanels"] = tally.get("nopanels", 0) + 1
                     continue
-                bid = str(m.get("game") or "")
-                net_ = team_nets.get(bid[9:12], main_net) if len(bid) >= 12 else main_net
-                d = pd.DataFrame(rows); d["p"], d["pconf"] = read(net_, imgs)
-                if SPLITROWS:                 # N22 measurement: a split row's boxes read by halves into 'sp' (p unchanged)
-                    d["sp"] = ""
-                    for i_ in range(len(d)):
-                        if (d.at[i_, "sec"] == "PASSING" and d.at[i_, "col"] == 3) or not has_diagonal(imgs[i_]):
-                            continue
-                        hs_ = tkd_halves(imgs[i_])
-                        if hs_[0] is None or hs_[1] is None:
-                            continue
-                        (ta, tb), _ = read(net_, hs_)
-                        if re.fullmatch(r"-?\d+(\.\d)?", ta or "") and re.fullmatch(r"-?\d+(\.\d)?", tb or ""):
-                            d.at[i_, "sp"] = f"{ta}/{tb}"
-                if TKDSPLIT:                  # F44: TKD/YDS by halves -> 'a/b' (only when both halves read a number)
-                    for i_ in np.flatnonzero(((d.sec == "PASSING") & (d.col == 3)).values):
-                        hs_ = tkd_halves(imgs[i_])
-                        if hs_[0] is None or hs_[1] is None:
-                            continue
-                        (ta, tb), (ca, cb) = read(net_, hs_)
-                        if re.fullmatch(r"\d+", ta or "") and re.fullmatch(r"-?\d+", tb or ""):
-                            d.at[i_, "p"] = f"{ta}/{tb}"; d.at[i_, "pconf"] = min(ca, cb)
-                if avg_net is not None:
-                    av = np.flatnonzero(((d.sec == "RUSHING") | (d.sec == "PUNTING")).values & (d.col == 2).values)
-                    if len(av):
-                        pa_, ca_ = read(avg_net, [imgs[i] for i in av])
-                        d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
-                if rnet is not None:            # N24: each row strip read whole; a read with one value per column -> row_p
-                    d["row_p"] = None
-                    if simgs:
-                        bl_ = [json.loads(r_["bounds"]) for r_ in srows]
-                        xs_ = [row_strip_640(im_, b_) for im_, b_ in zip(simgs, bl_)]
-                        rd_ = []
-                        with torch.no_grad():
-                            for j_ in range(0, len(xs_), 128):
-                                rd_ += RT.decode(rnet(RT.to_tensor(xs_[j_:j_ + 128])).log_softmax(-1))
-                        ix_of = {(sd_, sc_, str(rw_), int(cl_)): i_ for i_, (sd_, sc_, rw_, cl_) in enumerate(zip(d.side, d.sec, d.row, d.col))}
-                        for r_, x_ in zip(srows, rd_):
-                            cs_ = RT.cells_of(x_)
-                            idx_ = [ix_of.get((r_["side"], r_["sec"], str(r_["row"]), c_)) for c_ in range(len(cs_ or []))]
-                            ncol_ = int(d.col[(d.side == r_["side"]) & (d.sec == r_["sec"])].max() + 1) if cs_ else 0
-                            if cs_ is None or len(cs_) != ncol_ or any(i_ is None for i_ in idx_):
-                                tally["row_unaligned"] = tally.get("row_unaligned", 0) + 1; continue
-                            tally["row_aligned"] = tally.get("row_aligned", 0) + 1
-                            for i_, v_ in zip(idx_, cs_):
-                                d.at[i_, "row_p"] = v_
-                d.to_parquet(out / "pred" / f"{key}.parquet")
-                np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
-                if ABCUT and abrows:
-                    (out / "ab").mkdir(exist_ok=True)
-                    pd.DataFrame(abrows).to_parquet(out / "ab" / f"{key}.parquet", index=False)
-                if ROWSTRIPS and simgs:
-                    (out / "rows").mkdir(exist_ok=True)
-                    pd.DataFrame(srows).to_parquet(out / "rows" / f"{key}.parquet", index=False)
-                    np.savez_compressed(out / "rows" / f"{key}.npz", imgs=np.stack(simgs))
-                game = m.get("game") or f"page:{key}"
-                ma, mb = f"a{fold_of('a', game)}", f"b{fold_of('b', game)}"
-                pa, _ = read(folds[ma], imgs); pb, _ = read(folds[mb], imgs)
-                pd.DataFrame({"idx": np.arange(len(imgs)), "pa": pa, "pb": pb, "model_a": ma, "model_b": mb}).to_parquet(out / "fold_reads" / f"{key}.parquet", index=False)
+                if not a.namesonly:
+                    bid = str(m.get("game") or "")
+                    net_ = team_nets.get(bid[9:12], main_net) if len(bid) >= 12 else main_net
+                    d = pd.DataFrame(rows); d["p"], d["pconf"] = read(net_, imgs)
+                    if SPLITROWS:                 # N22 measurement: a split row's boxes read by halves into 'sp' (p unchanged)
+                        d["sp"] = ""
+                        for i_ in range(len(d)):
+                            if (d.at[i_, "sec"] == "PASSING" and d.at[i_, "col"] == 3) or not has_diagonal(imgs[i_]):
+                                continue
+                            hs_ = tkd_halves(imgs[i_])
+                            if hs_[0] is None or hs_[1] is None:
+                                continue
+                            (ta, tb), _ = read(net_, hs_)
+                            if re.fullmatch(r"-?\d+(\.\d)?", ta or "") and re.fullmatch(r"-?\d+(\.\d)?", tb or ""):
+                                d.at[i_, "sp"] = f"{ta}/{tb}"
+                    if TKDSPLIT:                  # F44: TKD/YDS by halves -> 'a/b' (only when both halves read a number)
+                        for i_ in np.flatnonzero(((d.sec == "PASSING") & (d.col == 3)).values):
+                            hs_ = tkd_halves(imgs[i_])
+                            if hs_[0] is None or hs_[1] is None:
+                                continue
+                            (ta, tb), (ca, cb) = read(net_, hs_)
+                            if re.fullmatch(r"\d+", ta or "") and re.fullmatch(r"-?\d+", tb or ""):
+                                d.at[i_, "p"] = f"{ta}/{tb}"; d.at[i_, "pconf"] = min(ca, cb)
+                    if avg_net is not None:
+                        av = np.flatnonzero(((d.sec == "RUSHING") | (d.sec == "PUNTING")).values & (d.col == 2).values)
+                        if len(av):
+                            pa_, ca_ = read(avg_net, [imgs[i] for i in av])
+                            d.loc[av, "p"] = pa_; d.loc[av, "pconf"] = ca_
+                    if rnet is not None:            # N24: each row strip read whole; a read with one value per column -> row_p
+                        d["row_p"] = None
+                        if simgs:
+                            bl_ = [json.loads(r_["bounds"]) for r_ in srows]
+                            xs_ = [row_strip_640(im_, b_) for im_, b_ in zip(simgs, bl_)]
+                            rd_ = []
+                            with torch.no_grad():
+                                for j_ in range(0, len(xs_), 128):
+                                    rd_ += RT.decode(rnet(RT.to_tensor(xs_[j_:j_ + 128])).log_softmax(-1))
+                            ix_of = {(sd_, sc_, str(rw_), int(cl_)): i_ for i_, (sd_, sc_, rw_, cl_) in enumerate(zip(d.side, d.sec, d.row, d.col))}
+                            for r_, x_ in zip(srows, rd_):
+                                cs_ = RT.cells_of(x_)
+                                idx_ = [ix_of.get((r_["side"], r_["sec"], str(r_["row"]), c_)) for c_ in range(len(cs_ or []))]
+                                ncol_ = int(d.col[(d.side == r_["side"]) & (d.sec == r_["sec"])].max() + 1) if cs_ else 0
+                                if cs_ is None or len(cs_) != ncol_ or any(i_ is None for i_ in idx_):
+                                    tally["row_unaligned"] = tally.get("row_unaligned", 0) + 1; continue
+                                tally["row_aligned"] = tally.get("row_aligned", 0) + 1
+                                for i_, v_ in zip(idx_, cs_):
+                                    d.at[i_, "row_p"] = v_
+                    d.to_parquet(out / "pred" / f"{key}.parquet")
+                    np.savez_compressed(out / "cells" / f"{key}.npz", imgs=np.stack(imgs))
+                    if ABCUT and abrows:
+                        (out / "ab").mkdir(exist_ok=True)
+                        pd.DataFrame(abrows).to_parquet(out / "ab" / f"{key}.parquet", index=False)
+                    if ROWSTRIPS and simgs:
+                        (out / "rows").mkdir(exist_ok=True)
+                        pd.DataFrame(srows).to_parquet(out / "rows" / f"{key}.parquet", index=False)
+                        np.savez_compressed(out / "rows" / f"{key}.npz", imgs=np.stack(simgs))
+                    game = m.get("game") or f"page:{key}"
+                    ma, mb = f"a{fold_of('a', game)}", f"b{fold_of('b', game)}"
+                    pa, _ = read(folds[ma], imgs); pb, _ = read(folds[mb], imgs)
+                    pd.DataFrame({"idx": np.arange(len(imgs)), "pa": pa, "pb": pb, "model_a": ma, "model_b": mb}).to_parquet(out / "fold_reads" / f"{key}.parquet", index=False)
                 nd = pd.DataFrame(nrows)
                 nd.to_parquet(out / "names" / f"{key}.parquet")
                 np.savez_compressed(out / "names" / f"{key}.npz", imgs=np.stack(nimgs))

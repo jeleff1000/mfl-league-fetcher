@@ -21,20 +21,20 @@ import fis_labels as FL
 import scoresheet_form as SS
 
 TITLES = {"RUSHING": ("RUSHING", "BALLCARRYING"), "PASSING": ("PASSING", "FORWARDPASSING", "FORWARDPASSES"),
-          "PASS RECEIVING": ("PASSRECEIVING", "RECEIVING", "PASSCATCHING", "PASSRECEPTIONS"),
-          "PUNTING": ("PUNTING",), "PUNT RETURNS": ("PUNTRETURNS",), "KICKOFF RETURNS": ("KICKOFFRETURNS",),
-          "INTERCEPTIONS": ("INTERCEPTIONS", "PASSINTERCEPTIONS", "INTERCEPTIONRETURNS", "PASSINTERC", "INTERCEPTIONSRETURNS"),
+          "PASS RECEIVING": ("PASSRECEIVING", "RECEIVING", "PASSCATCHING", "PASSRECEPTIONS", "PASSREC"),
+          "PUNTING": ("PUNTING",), "PUNT RETURNS": ("PUNTRETURNS",), "KICKOFF RETURNS": ("KICKOFFRETURNS", "KICKRETURNS", "KICKOFFRET"),
+          "INTERCEPTIONS": ("INTERCEPTIONS", "PASSINTERCEPTIONS", "INTERCEPTIONRETURNS", "PASSINTERC", "INTERCEPTIONSRETURNS", "INTERCEPTS", "INTERCEPTION"),
           "FUMBLES": ("FUMBLES",),
           # sections we do not read, kept as boundaries
           "-": ("KICKOFFS", "SCORING", "FIELDGOALS", "DEFENSE", "TACKLES", "TEAMSTATISTICS", "FIRSTDOWNS", "BLOCKEDKICKS",
                 "CHARTOFFUMBLES", "PENALTIES", "LINEUPS")}
 # a heading word -> what it can be; the section decides (codes_for)
-WORD = {"N": ("NO", "ND", "ATT", "ATTS", "TCB", "PLAYS", "PUNTS", "RETD", "INTS", "CGHT", "CAUGHT", "NUMBER", "PA", "ATTEMPTS", "TIMES"),
-        "YDS": ("YDS", "YARDS", "YOS", "YDSG", "YDSRET", "YARDAGE", "TOTYDS", "TOTOYDS", "YDSGAINED"),
+WORD = {"N": ("NO", "ND", "ATT", "ATTS", "TCB", "PLAYS", "PUNTS", "RETD", "INTS", "CGHT", "CAUGHT", "NUMBER", "PA", "ATTEMPTS", "TIMES", "TRIES", "TRIED"),
+        "YDS": ("YDS", "YARDS", "YOS", "YDSG", "YDSRET", "YARDAGE", "TOTYDS", "TOTOYDS", "YDSGAINED", "YRDS", "YD"),
         "GAIN": ("YG", "GAIN", "GAINED"), "LOST": ("YL", "LOST", "LOSS"), "NET": ("NET", "NETYDS", "NETYARDS"),
         "AVG": ("AVG", "AVE", "AVER", "AVERAGE"), "LG": ("LG", "LONG", "LNG", "LP", "LR", "LONGEST", "LONGGAIN", "LONGPASS", "LONGCATCH"),
-        "TD": ("TD", "TDS"), "COMP": ("COMP", "COMPL", "PC", "CMP", "COMPLETED"),
-        "INT": ("INT", "INTC", "INTERC", "PI", "HAD", "HADINT", "HADINTERC", "INTER"), "PCT": ("PCT",), "TKD": ("YLAP",),
+        "TD": ("TD", "TDS"), "COMP": ("COMP", "COMPL", "PC", "CMP", "COMPLETED", "CP"),
+        "INT": ("INT", "INTC", "INTERC", "PI", "HAD", "HADINT", "HADINTERC", "INTER"), "PCT": ("PCT",), "TKD": ("YLAP", "TKDYDS", "TKYDS", "TKDYD", "SKYDS", "SKYD"), "TB": ("TB",), "IN20": ("IN2O", "I2O", "INSIDE2O"), "I1": ("I", "IN"), "OB": ("OB", "OUTBDS", "BDS"),
         "BLK": ("BLKD", "BLK"), "FC": ("FC",), "FUM": ("FUM",), "OWN": ("OWN", "OWNREC"), "OPP": ("OPP", "OPPREC"),
         "REC": ("REC",), "ADV": ("ADV",), "RET": ("RET",), "HI": ("HI",), "PASSW": ("PASS", "CATCH")}
 LOOK = {v: k for k, vs in WORD.items() for v in vs}
@@ -52,9 +52,17 @@ ORDERS = {"RUSHING": ["ATT YDS", "ATT YDS LG", "ATT YDS AVG", "ATT YDS AVG LG", 
                               "NO YDS AVG LG TD", "NO YDS LG TD"],
           "INTERCEPTIONS": ["NO YDS", "NO YDS LG", "NO YDS TD", "NO YDS AVG TD LG", "NO YDS TD LG", "NO YDS AVG LG"],
           "FUMBLES": ["FUM OWNREC OWNYDS OPPREC OPPYDS"]}
+# rarer printings: taken where every heading was read, never offered as a guess for garbled ones (they tie with the common ones)
+EXACT = {"RUSHING": ["ATT YGAIN YLOST YDS AVG TD LG", "ATT YGAIN YLOST YDS AVG LG TD", "ATT YGAIN YLOST YDS TD", "ATT YGAIN YLOST YDS LG TD"],
+         "PASSING": ["ATT COMP YDS TD LG", "ATT COMP YDS LG TD INT", "ATT COMP YDS TD LG INT", "ATT COMP INT YDS LG TD", "ATT COMP PCT YDS TD LG INT",
+                     "ATT COMP YDS TKD LG TD INT", "ATT COMP YDS TD LG INT TKD", "ATT COMP YDS TKD TD LG INT"],
+         "PUNTING": ["NO YDS AVG LG BLK", "NO YDS AVG TB IN20 LG"], "PUNT RETURNS": ["NO FC YDS LG TD", "NO FC YDS AVG LG TD", "NO FC YDS LG", "NO FC YDS", "NO FC YDS AVG LG"],
+         "INTERCEPTIONS": ["NO YDS LG TD", "NO YDS AVG LG TD", "NO YDS AVG"],
+         "FUMBLES": ["FUM OWNREC OWNYDS OWNTD OPPREC OPPYDS OPPTD", "FUM OWNREC OWNYDS OWNTD OPPREC OPPYDS OPPTD OUTBDS",
+                     "FUM OWNREC OWNYDS OWNLG OWNTD OPPREC OPPYDS OPPLG OPPTD"]}
 COMPAT = {"N": {"ATT", "NO"}, "YDS": {"YDS", "YGAIN", "YLOST", "OWNYDS", "OPPYDS"}, "GAIN": {"YGAIN", "YDS", "LG"}, "LOST": {"YLOST", "TKD"},
           "NET": {"YDS"}, "AVG": {"AVG"}, "LG": {"LG"}, "TD": {"TD"}, "COMP": {"COMP"}, "INT": {"INT", "NO"}, "PCT": {"PCT"},
-          "TKD": {"TKD"}, "BLK": {"BLK"}, "FC": {"FC"}, "FUM": {"FUM"}, "OWN": {"OWNREC"}, "OPP": {"OPPREC"},
+          "TKD": {"TKD"}, "BLK": {"BLK"}, "FC": {"FC"}, "TB": {"TB"}, "IN20": {"IN20"}, "I1": {"INT"}, "OB": {"OUTBDS"}, "FUM": {"FUM"}, "OWN": {"OWNREC"}, "OPP": {"OPPREC"},
           "REC": {"NO", "OWNREC", "OPPREC"}, "ADV": {"OWNYDS"}, "RET": {"OPPYDS", "NO", "YDS"}, "HI": {"HI"}, "PASSW": {"LG", "TKD"}}
 
 
@@ -95,7 +103,7 @@ def resolve(section, xs, ks):
 
 
 NAMEW = ("NAME", "PLAYER", "PLAYERS", "NAMES")
-STRONG = {"N", "YDS", "AVG", "LG", "TD", "COMP", "INT", "NET", "GAIN", "LOST", "PCT", "FUM", "OWN", "OPP", "BLK", "FC", "TKD"}
+STRONG = {"N", "YDS", "AVG", "LG", "TD", "COMP", "INT", "NET", "GAIN", "LOST", "PCT", "FUM", "OWN", "OPP", "BLK", "FC", "TKD", "TB", "IN20"}
 
 
 def _norm(t):
@@ -105,6 +113,8 @@ def _norm(t):
 def cls(tok):
     """a printed word's heading class, or None: exact, OCR digit-for-letter, one letter off in a word of 4+"""
     t = _norm(tok)
+    if t == "120":                                        # 'I20' (inside the 20) read as a number
+        return "IN20"
     if not t or t.isdigit():
         return None
     t = t.translate(str.maketrans("015", "OIS"))
@@ -214,7 +224,7 @@ def codes_for(section, ks):
     if section == "FUMBLES":
         side = None
         for k in ks:
-            if "FUM" in k:
+            if "FUM" in k or ("N" in k and side is None and "FUM" not in out):
                 out.append("FUM")
             elif "OWN" in k:
                 side = "OWN"; out.append("OWNREC")
@@ -222,16 +232,24 @@ def codes_for(section, ks):
                 side = "OPP"; out.append("OPPREC")
             elif "TD" in k:
                 out.append((side or "F") + "TD")
+            elif "LG" in k:
+                out.append(side + "LG" if side else None)
+            elif "OB" in k:
+                out.append("OUTBDS")
             elif k & {"YDS", "ADV", "RET"}:
                 out.append(side + "YDS" if side else None)
             else:
                 out.append(None)
         return out
     for k in ks:
-        if "TKD" in k:
+        if "TKD" in k or (section == "PASSING" and k == {"YDS"} and out and out[-1] == "YDS"):    # TKD over YDS, the TKD lost
             c = "TKD"
+        elif "TB" in k or "IN20" in k:
+            c = "TB" if "TB" in k else "IN20"
         elif "PCT" in k:
             c = "PCT"
+        elif "COMP" in k and section == "PUNT RETURNS":       # FC (fair catches) read 'PC'
+            c = "FC"
         elif "COMP" in k:
             c = "COMP"
         elif "LG" in k:                       # LONG over GAIN / PASS / CATCH
@@ -252,6 +270,8 @@ def codes_for(section, ks):
             c = "YGAIN" if net else "YDS"
         elif "INT" in k:
             c = "INT" if section == "PASSING" else "NO"
+        elif "I1" in k:
+            c = "INT" if section == "PASSING" else None
         elif "YDS" in k:
             c = "YGAIN" if net and section == "RUSHING" else "YDS"
         elif "N" in k or "REC" in k:
@@ -396,12 +416,50 @@ def name_rows(ts):
 
 def known(t):
     """the table's columns are, in order, a printing's own (ORDERS)"""
-    return None not in t["codes"] and " ".join(t["codes"]) in ORDERS.get(t["section"], ())
+    s = " ".join(c or "?" for c in t["codes"])
+    return s in ORDERS.get(t["section"], ()) or s in EXACT.get(t["section"], ())
+
+
+def known_head(t):
+    """known once the unread columns at its right end are left off (the 1970s typed punting table ends in O/B and DN)"""
+    c = list(t["codes"])
+    while c and c[-1] is None:
+        c.pop()
+    return len(c) >= 3 and known(dict(t, codes=c))
+
+
+def trim(t):
+    """a jersey-number heading before the name ('NO', the NAME unread) or the next team's at the right end is no column of
+    this table -> (xs, codes) without it, when what is left is a printing's own order (unread headings may be among it)"""
+    if known(t) or known_head(t):
+        return None
+    n = len(t["codes"])
+    for lo, hi in ((1, n), (2, n), (0, n - 1), (1, n - 1), (2, n - 1)):
+        c = t["codes"][lo:hi]
+        if len(c) < 3 or any(x not in ("NO", None) for x in t["codes"][:lo] + t["codes"][hi:]) or "NO" not in t["codes"][:lo] + t["codes"][hi:]:
+            continue
+        u = dict(t, codes=c, xs=t["xs"][lo:hi])
+        if known(u) or known_head(u) or fill(u):
+            return u["xs"], fill(u) or c
+    return None
+
+
+def fill(t):
+    """a heading or two unread, the rest read, and ONE printing of that length agrees with all that were -> its codes"""
+    c = t["codes"]
+    if known(t) or len([x for x in c if x]) < 3 or c.count(None) > 2:
+        return None
+    m = {o for d in (ORDERS, EXACT) for o in d.get(t["section"], ()) if len(o.split()) == len(c) and
+         all(a is None or a == b for a, b in zip(c, o.split()))}
+    return m.pop().split() if len(m) == 1 else None
 
 
 def complete(ts, W):
     """headings OCR missed in one team's run come from the other's: the two runs on a line are one printing, shifted"""
     for t in ts:
+        if t["section"] == "RUSHING":                         # after NET no yards column follows: a TD misread 'YD'
+            net = next((i for i, (_x, k) in enumerate(t["cols"]) if "NET" in k), 99)
+            t["cols"] = [(x, {"?"} if i > net and k == {"YDS"} else k) for i, (x, k) in enumerate(t["cols"])]
         ks = [k for _x, k in t["cols"]]
         t["codes"] = codes_for(t["section"], ks)
         t["xs"] = [x for x, _k in t["cols"]]
@@ -448,6 +506,10 @@ def complete(ts, W):
             a["xs"], a["codes"] = new["xs"], new["codes"]
         if not known(a) and known(b) and len(both) >= 2:            # the other team's run whole, moved over
             a["xs"], a["codes"] = [x + d for x in b["xs"]], list(b["codes"])
+    for t in ts:
+        n = len(t["codes"]) - next((i for i, c in enumerate(reversed(t["codes"])) if c), 0)       # unread ones at the right end
+        t["codes"] = fill(t) or (fill(dict(t, codes=t["codes"][:n])) or t["codes"][:n]) + t["codes"][n:]
+        t["xs"], t["codes"] = trim(t) or (t["xs"], t["codes"])
 
 
 def _clean(img):
@@ -531,7 +593,7 @@ def groups(img, words, why):
     for t in sorted([t for t in ts if t["section"] != "-"], key=lambda t: (round(t["yc"] / 20), t["xs"][0])):
         xs, codes, s = t["xs"], t["codes"], t["section"]
         good = [i for i, c in enumerate(codes) if c]
-        if len(good) < 2 or not known(t):
+        if len(good) < 2 or not (known(t) or known_head(t)):
             why.append(("-", s, f"headings not told apart: {codes}")); continue
         sp = float(np.median(np.diff(xs)))
         b = [xs[0] - min(sp, xs[1] - xs[0]) * 0.55] + [(p + q) / 2 for p, q in zip(xs, xs[1:])] + [xs[-1] + 0.75 * min(sp, 0.08 * W) + 0.005 * W]
@@ -596,6 +658,16 @@ def groups(img, words, why):
         heads = ["/".join(sorted(k)) for k in ([dict(t["cols"]).get(xs[i], {codes[i]}) for i in good])]
         out.append((side, s, rows, tot, heads, [codes[i] for i in good], wr))
     return out, None
+
+
+def pick_words(img, passes):
+    """one page, several OCR passes (12-27: a pass that loses one heading loses the table): the pass whose headings give the
+    most cells; the first where they tie"""
+    def cells(words):
+        i2, w2 = SS.deskew(img, words)
+        g, _st = groups(i2, w2, [])
+        return sum(len(t[5]) * len(t[2]) for t in g) if g else 0
+    return passes[0] if len(passes) < 2 else max(passes, key=cells)
 
 
 def read(img, words, net, why=None):

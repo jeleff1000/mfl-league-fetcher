@@ -81,7 +81,8 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geo
         return st, None, None, img, []
     G = FL.geometry(img, W)
     if len(G) < MIN_SECTIONS and "CLUB" in FL.PILOT:
-        got = _club_read(img, W, net, net2, net3)
+        alt = [pd.DataFrame(w, columns=["text", "x0", "y0", "x1", "y1"]) for w in (m or {}).get("words2") or [] if len(w)]
+        got = _club_read(img, CL.pick_words(img, [W] + alt), net, net2, net3)      # the page's other OCR passes
         if got is not None:
             return got
     if 2 <= len(G) < 16 and GEO:

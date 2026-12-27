@@ -1482,6 +1482,52 @@ def ctc_scores(lp, cands):
 NAME_INK = 0.004
 
 
+def score_crops(a, names: dict, out: Path) -> int:
+    """--crops 1: the shard holds NAME CROPS (<key>.npz: imgs 48 x 192 of the inked rows; pages.json: game + rows), the models tar
+    rosters.json with every game's candidates and their tier (0 = the game's list, 1 = the team's season)."""
+    R = json.load(open(Path(a.models) / "rosters.json"))["games"]; t0 = time.time(); n = 0; cols = ["occ16", "page", "side", "sec",
+         "row", "ink", "boxscore_id", "nfl_team", "NFL_player_id", "player", "ll", "form", "tier"]
+    recs = {t: [] for t in names}
+    with tarfile.open(a.pages) as tf:
+        meta = json.load(tf.extractfile("pages.json")); keys = sorted(meta)[: a.limit or None]
+        for q, key in enumerate(keys, 1):
+            m = meta[key]; X = np.load(io.BytesIO(tf.extractfile(f"{key}.npz").read()))["imgs"]
+            cand = [(t, i, pl, k, f) for t, rs in (R.get(m["game"]) or {}).items() for i, pl, k in rs for f in forms(pl)]
+            if not cand:
+                continue
+            # first pass: one form a player (the surname, the shortest); second: every form of the 15 best of each team
+            short = {}
+            for ci, c in enumerate(cand):
+                if (c[0], c[1]) not in short or len(c[4]) < len(cand[short[(c[0], c[1])]][4]):
+                    short[(c[0], c[1])] = ci
+            s_ix = list(short.values()); s_f = [cand[ci][4] for ci in s_ix]
+            by_pl = {}
+            for ci, c in enumerate(cand):
+                by_pl.setdefault((c[0], c[1]), []).append(ci)
+            for tag, net in names.items():
+                with torch.no_grad():
+                    LP = net(to_tensor(list(X))).log_softmax(-1)
+                for j, (side, sec, row, ink) in enumerate(m["rows"]):
+                    best, first = {}, {}
+                    for ci, v in zip(s_ix, ctc_scores(LP[j], s_f)):
+                        first.setdefault(cand[ci][0], []).append((float(v), ci))
+                    ix = [x for vs in first.values() for _, ci in sorted(vs, reverse=True)[:15] for x in by_pl[(cand[ci][0], cand[ci][1])]]
+                    for (t, i, pl, k, f), v in zip([cand[x] for x in ix], ctc_scores(LP[j], [cand[x][4] for x in ix])):
+                        if (t, i) not in best or v > best[(t, i)][0]:
+                            best[(t, i)] = (float(v), pl, f, k)
+                    # the 12 best of each team decide every margin; the rest only cost space
+                    for t in {c[0] for c in best}:
+                        for (tt, i), (v, pl, f, k) in sorted(((c, b) for c, b in best.items() if c[0] == t), key=lambda z: -z[1][0])[:12]:
+                            recs[tag].append((key[:16], int(key[17:]), side, sec, row, ink, m["game"], t, i, pl, v, f, k))
+            n += 1
+            if q % 50 == 0 or q == len(keys):
+                print(q, len(keys), f"{time.time() - t0:.0f}s", flush=True)
+    for tag, r in recs.items():
+        pd.DataFrame(r, columns=cols).to_parquet(out / f"crop_names_{tag}.parquet", index=False)
+    json.dump(dict(pages=n, sec=round(time.time() - t0)), open(out / "report.json", "w"))
+    return 0
+
+
 def main() -> int:
     global SNAP, SNAP_ROWS, DROPOUT, REDRAW, SLANT, CLEAN, INKFIT, PADX, SECTIONS_FIT, D_MARGIN, PANELFIX, ANCHOR_FIT, TKDSPLIT, OWN, SPLITROWS, ROWSTRIPS, COLFIT, ABCUT, ABMODE, ROWREAD   # declared before any use in this function (12-22: a default= read before it was a SyntaxError)
     ap = argparse.ArgumentParser()
@@ -1507,6 +1553,7 @@ def main() -> int:
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
+    ap.add_argument("--crops", type=int, default=0, help="1 = the shard holds name crops, not pages: score them (score_crops)")
     ap.add_argument("--namesonly", type=int, default=0, help="1 = cut and score the NAME cells only (a new name reader over pages whose "
                     "numbers stand): same panel registration, no number box is read; models/fold may be absent")
     ap.add_argument("--pilot", default="", help="a pilot read: out/pilot.txt names it; the fold keeps it apart from production")
@@ -1528,6 +1575,11 @@ def main() -> int:
         (out / d).mkdir(parents=True, exist_ok=True)
     if a.pilot:
         (out / "pilot.txt").write_text(a.pilot)
+    if a.crops:
+        nets = {}
+        for p in sorted((md / "names").glob("*.pt")):
+            n = NCRNN(); n.load_state_dict(torch.load(p, map_location="cpu")); n.eval(); nets[p.stem] = n
+        return score_crops(a, nets, out)
     form = Form(md)
     main_net = CRNN(); main_net.load_state_dict(torch.load(md / "crnn_ed0.pt", map_location="cpu")); main_net.eval()
     avg_net = None                    # 12-24: AVG columns keep the reader that reads decimals (Joe's exam: production

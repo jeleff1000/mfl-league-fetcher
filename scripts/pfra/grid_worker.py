@@ -352,6 +352,54 @@ def anchor_align(R, RS, pimg, tot_tpl, ref_tot):
     return M, float(cc)
 
 
+SISTER = 0.0     # >0 (--sister): a panel fitting below this cc, beside one that fits at CC_SKIP or better, is placed FROM the good one
+SISTER_MIN = 0.25  # the correlation a placement must reach itself
+SISTER_CC = 0.305  # what a panel placed so reports at least: into the low band, where a value lands only on its printed total
+
+
+def sister_align(RS, Mg, pad, s_page):
+    """12-27: 307 FIS pages had one half registered and the other lost (cc < 0.30: broken or faint rules, a cut edge - the
+    whole-image ECC locks onto a wrong optimum), 25,397 inked boxes. The two halves of the form are printed at ONE scale and
+    height, so the good half's transform Mg gives the bad half's scale, shear and height; only the sideways position is open
+    (and a small drop from page skew). Both come from the rule profiles near that start, then a short ECC that may not
+    leave it. RS = the reference's small line mask, pad = the bad panel's small line mask, s_page = small-scale px the
+    start may move sideways. -> (M, correlation) in align's convention"""
+    H, W = RS.shape
+    a = (RS - RS.mean()) / (RS.std() + 1e-9)
+
+    def warp(M):
+        return cv2.warpAffine(pad, M.astype(np.float32), (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+    def corr(M):
+        x = warp(M)
+        return float((a * (x - x.mean()) / (x.std() + 1e-9)).mean())
+    best = None
+    for dy in range(-16, 17, 2):                       # +-64 page px: skew over the panel distance
+        for dx in range(-s_page, s_page + 1, 3):
+            M = Mg.copy(); M[0, 2] += dx; M[1, 2] += dy
+            c = corr(M)
+            if best is None or c > best[1]:
+                best = (M, c)
+    M0, c0 = best
+    for step in (2, 1):
+        for dy in (-step, 0, step):
+            for dx in (-step, 0, step):
+                M = M0.copy(); M[0, 2] += dx; M[1, 2] += dy
+                c = corr(M)
+                if c > best[1]:
+                    best = (M, c)
+        M0 = best[0]
+    try:
+        _, M = cv2.findTransformECC(RS, pad, best[0].astype(np.float32), cv2.MOTION_AFFINE,
+                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), None, 5)
+        pts = np.array([[0, 0, 1], [W, 0, 1], [0, H, 1], [W, H, 1]], float)
+        if np.abs(pts @ M.T - pts @ best[0].T).max() <= 8 and corr(M) > best[1]:      # 32 page px at any corner
+            best = (M, corr(M))
+    except cv2.error:
+        pass
+    return best
+
+
 def warp_full(img, M, shape):
     Fm = M.copy().astype(np.float64); Fm[:, 2] *= DS
     return cv2.warpAffine(img, Fm, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
@@ -535,9 +583,10 @@ class Form:
         return max(sc, key=sc.get), sc
 
     def warped_panels(self, g, finder=None):
-        P = (finder or panels)(g); out = []
+        P = (finder or panels)(g); out = []; self.placed = {}
         if len(P) != 2:
             return out
+        reg = []
         for side, (a, b) in zip("VH", P):
             a2 = max(0, a - 30); b2 = min(g.shape[1], b + 30); pimg = g[:, a2:b2]
             ps = small(linemask(pimg)); best = None
@@ -562,6 +611,23 @@ class Form:
                 if got is not None and got[1] > best[1]:
                     best = (got[0], got[1], best[2])
             out.append((side, float(best[1]), warp_full(pimg, best[0], best[2])))
+            reg.append((a2, best[0], float(best[1]), next(i for i, f in enumerate(self.refs) if f[0].shape == best[2])))
+        if SISTER:
+            gi = int(reg[1][2] > reg[0][2]); bi = 1 - gi
+            if reg[gi][2] >= CC_SKIP and reg[bi][2] < min(SISTER, reg[gi][2] - 0.05):
+                ga, Mg, _, ri = reg[gi]; R, RS = self.refs[ri]
+                # the panels' own runs give the distance between the halves; a cut or faint half moves its run, so the crop is
+                # wide (padded past the page edge) and the sideways search wider
+                pw = P[gi][1] - P[gi][0]; mid = 120
+                a3 = P[bi][0] - (30 if abs((P[bi][1] - P[bi][0]) - pw) < 40 else 30 + abs((P[bi][1] - P[bi][0]) - pw)) - mid
+                b3 = a3 + pw + 60 + 2 * mid + (0 if abs((P[bi][1] - P[bi][0]) - pw) < 40 else 2 * abs((P[bi][1] - P[bi][0]) - pw))
+                l_, r_ = max(0, -a3), max(0, b3 - g.shape[1])
+                pimg = cv2.copyMakeBorder(g[:, max(0, a3):min(g.shape[1], b3)], 0, 0, l_, r_, cv2.BORDER_CONSTANT, value=255)
+                Ms = Mg.copy(); Ms[0, 2] = Mg[0, 2] + mid / DS
+                M, c = sister_align(RS, Ms, small(linemask(pimg)), (mid + 40) // DS + abs((P[bi][1] - P[bi][0]) - pw) // DS)
+                self.placed["VH"[bi]] = (reg[bi][2], c)
+                if c >= max(SISTER_MIN, reg[bi][2] + 0.03):      # a placement that matches the rules no better is no placement
+                    out[bi] = ("VH"[bi], max(c, SISTER_CC), warp_full(pimg, M, R.shape))
         return out
 
 
@@ -1553,6 +1619,7 @@ def main() -> int:
     ap.add_argument("--clean", type=int, default=CLEAN, help="1 = printed rules out of every number box (crop_clean.py) before the read")
     ap.add_argument("--slant", type=int, default=SLANT, help="px of slant a painted-out rule may have (with --dropout)")
     ap.add_argument("--redraw", type=int, default=REDRAW, help="1 (with --dropout) = a clean rule drawn back at each box edge")
+    ap.add_argument("--sister", type=float, default=SISTER, help="a panel fitting below this cc is placed from the page's other, good panel (0 = off)")
     ap.add_argument("--crops", type=int, default=0, help="1 = the shard holds name crops, not pages: score them (score_crops)")
     ap.add_argument("--namesonly", type=int, default=0, help="1 = cut and score the NAME cells only (a new name reader over pages whose "
                     "numbers stand): same panel registration, no number box is read; models/fold may be absent")

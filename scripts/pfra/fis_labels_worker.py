@@ -82,7 +82,7 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geo
     G = FL.geometry(img, W)
     if len(G) < MIN_SECTIONS and "CLUB" in FL.PILOT:
         alt = [pd.DataFrame(w, columns=["text", "x0", "y0", "x1", "y1"]) for w in (m or {}).get("words2") or [] if len(w)]
-        got = _club_read(img, CL.pick_words(img, [W] + alt), net, net2, net3)      # the page's other OCR passes
+        got = _best_club(img, [W] + alt, net, net2, net3)                          # the page's other OCR passes
         if got is not None:
             return got
     if 2 <= len(G) < 16 and GEO:
@@ -171,6 +171,21 @@ def _three(D, G, C, net2, net3):
         C3 = FL.read_cells(D, G, net3)
         C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
     return C, K
+
+
+def _best_club(img, passes, net, net2, net3):
+    """the page read once per OCR pass; kept: the read with the most columns its printed totals prove, then the most sections, then
+    the most cells. 12-27: choosing the pass by its number of cells alone lost 478 proven columns on 80 pages and won 206 on 77"""
+    best, at = None, None
+    for W in passes:
+        got = _club_read(img, W, net, net2, net3)
+        if got is None:
+            continue
+        _st, C, K, _D, G = got
+        n = (int(K["check"].isin(["PROVEN", "SOLVED"]).sum()) if len(K) else 0, len(G), len(C))
+        if best is None or n > at:
+            best, at = got, n
+    return best
 
 
 def _club_read(img, W, net, net2, net3):

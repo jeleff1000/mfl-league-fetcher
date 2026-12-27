@@ -488,7 +488,7 @@ HEAD_VOCAB = {"ATT": ("ATT",), "COMP": ("COMP", "CMP"), "YDS": ("YARD", "YDS", "
               "LG": ("LG", "LONG", "GAIN"), "TD": ("TD",), "INT": ("INT", "HAD"), "TKD": ("TKD", "YDS"), "NO": ("NO",),
               "FC": ("FC", "FAIR"), "TB": ("TB",), "IN20": ("IN", "20"), "FUM": ("FUM",), "OWNREC": ("OWN", "REC"),
               "OWNYDS": ("YDS", "YARD"), "OWNTD": ("TD",), "OPPREC": ("OPP", "REC"), "OPPYDS": ("YDS", "YARD"),
-              "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS"),
+              "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS"), "OWNLG": ("LG", "LONG"), "OPPLG": ("LG", "LONG"),
               "YLOST": ("LOST",), "BLK": ("BLKD", "BLK"), "FTD": ("TD",), "YGAIN": ("GAIN", "YDS", "YG"), "PCT": ("PCT",)}      # f7: the 1960s printing's own columns
 
 # f7 (12-20): the 1960s NFL printing (form types 7 / 62, 1962-68 - the team sheet's lower half and the second page):

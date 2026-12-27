@@ -660,16 +660,6 @@ def groups(img, words, why):
     return out, None
 
 
-def pick_words(img, passes):
-    """one page, several OCR passes (12-27: a pass that loses one heading loses the table): the pass whose headings give the
-    most cells; the first where they tie"""
-    def cells(words):
-        i2, w2 = SS.deskew(img, words)
-        g, _st = groups(i2, w2, [])
-        return sum(len(t[5]) * len(t[2]) for t in g) if g else 0
-    return passes[0] if len(passes) < 2 else max(passes, key=cells)
-
-
 def read(img, words, net, why=None):
     """-> (status, C, D the composed image, G its sections) or (status, None, None, [])"""
     why = why if why is not None else []

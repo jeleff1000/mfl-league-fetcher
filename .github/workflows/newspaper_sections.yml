@@ -1,0 +1,76 @@
+name: Newspaper sections (which paper carries which game)
+
+# Reads the Internet Archive's own page text for a list of 1920-1978 newspaper issues and reports which page carries a
+# story, lineup, scoring summary or statistics for which pro football game. Pages the archive has no text for are read
+# here with tesseract. scripts/newspaper/newspaper_sections.py is a verbatim copy; it keeps the findings (page number,
+# kind, a short quotation) and throws the newspaper text away. Nothing here decides a value.
+# CACHE RULE: never reads or writes the Actions cache. Inputs = public release assets (sha256-verified); outputs =
+# workflow artifacts. Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      plan_tag:
+        description: Release tag holding shard_NN.json.gz + plan.json (sha256)
+        required: true
+        type: string
+      shards:
+        description: JSON list of shard numbers
+        required: false
+        type: string
+        default: "[0]"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newspaper-sections-${{ inputs.plan_tag }}-${{ inputs.shards }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  sections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/newspaper
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the text-recognition program
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr
+          python -m pip install --no-cache-dir pillow==11.0.0
+          tesseract --version | head -1
+      - name: Download the plan (read-only)
+        env:
+          TAG: ${{ inputs.plan_tag }}
+          SHARD_NO: ${{ matrix.shard }}
+        run: |
+          S=$(printf "shard_%02d.json.gz" "$SHARD_NO"); export S; echo "SHARD=$S" >> "$GITHUB_ENV"
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          mkdir -p in
+          for f in "$S" plan.json; do curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$f" "$base/$f"; done
+          python - <<'PY'
+          import hashlib, json, os
+          s = os.environ["S"]
+          assert hashlib.sha256(open(f"in/{s}", "rb").read()).hexdigest() == json.load(open("in/plan.json"))[s], f"{s} sha256"
+          print("plan verified", s)
+          PY
+      - name: Find the sections
+        run: python scripts/newspaper/newspaper_sections.py --plan "in/$SHARD" --out out --ocr --minutes 120 --threads 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: newspaper-sections-${{ inputs.plan_tag }}-s${{ matrix.shard }}
+          path: out/
+          retention-days: 14

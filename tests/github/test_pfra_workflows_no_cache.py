@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 WF = Path(__file__).resolve().parents[2] / ".github" / "workflows"
-PFRA = sorted(p for p in WF.glob("pfra_*.yml"))
+PFRA = sorted([*WF.glob("pfra_*.yml"), *WF.glob("newspaper_*.yml")])
 
 FORBIDDEN = [
     (r"actions/cache", "actions/cache step"),

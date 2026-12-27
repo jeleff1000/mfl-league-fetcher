@@ -14,7 +14,7 @@ import argparse, bisect, concurrent.futures as cf, gzip, http.client, io, json, 
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
-FINDER = 2  # raise on any change to find(): the ledger then re-reads what an older finder read
+FINDER = 3  # raise on any change to find(): the ledger then re-reads what an older finder read
 UA = {"User-Agent": "Mozilla/5.0 (compatible; research-script/1.0)"}
 SLUG_BASE = [(re.compile(r"^per_(gl9scsg3k)-gc_pittsburgh-post-gazette_(.+)$"), r"google-gL9scSG3K_gC-\2")]
 
@@ -42,7 +42,7 @@ CLUB = {  # team code: nicknames, towns (1920s papers mostly print the town)
 }
 FOOTBALL = re.compile(r"touchdowns?|yard line|yards?\b|scrimmage|first downs?|punt|kick(?:ed|off)|pass(?:ed|es)?\b|fumble|plunge|intercept|field goal|line-?up|quarter|period|half\b|tackle|gridiron")
 WORTH = ("football", "touchdown", "gridiron", "quarterback", "halfback", "fullback", "punt")  # a page without any of these is skipped
-STORY, REACH, NEAR = 12, 1200, 600  # football words that make a story; characters each side of a spot; the two teams this close make a spot
+STORY, REACH, NEAR = 12, 1200, 600  # football words that make a story (with both clubs named 3 times: fewer is often a score line beside another game's story); characters each side of a spot; the two teams this close make a spot
 
 KINDS = [  # kind, pattern (lower case text), different labels needed inside 700 characters, how far from the game's spot it may stand
     ("lineup", re.compile(r"(?<![a-z])(?:[lr][ .,]{0,2}(?:[etg]|h(?:[ .,]{0,2}b)?)|[qf][ .,]{0,2}b)(?![a-z])|\b(?:ends?|tackles?|guards?|centers?|(?:quarter|half|full)?backs?) ?[:—–\-]"), 5, 600),
@@ -167,7 +167,7 @@ def find(pages, games):
             for x in spots:
                 lo, hi = max(0, x - REACH), x + REACH
                 words, said = inside(ball, lo, hi), min(inside(s, lo, hi) for s in (a, b))
-                best = max(best or (0,), (words >= STORY and said >= 2, words, said, -x))
+                best = max(best or (0,), (words >= STORY and said >= 3, words, said, -x))
             nicks = sum(any(p.search(low, max(0, x - NEAR), x + NEAR) for x in spots) for p, _ in names)
             rx = _score(names, pa, pb)
             seen = next((m for x in spots for m in [rx.search(low, max(0, x - NEAR), x + NEAR)] if m), None)

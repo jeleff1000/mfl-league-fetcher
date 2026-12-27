@@ -7,8 +7,9 @@ engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobi
           v5srv    PP-OCRv5 server recogniser, full size    v6      PP-OCRv6 medium recogniser, full size
           doctr   docTR db_resnet50 + parseq   doctrbig the same, words found on a larger picture (doctrvit / doctrcrnn: with
                   another recogniser)      trocr  v5 lines + TrOCR printed
-clean-ups raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
-Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error
+clean-ups turn     as scanned; a page that reads as nonsense is read again the other three ways up, the best is kept
+          raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
+Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error, turned
     python scripts/pfra/pbp_read_worker.py --pages shard_000.tar --spec v5en:clean --out out
 """
 from __future__ import annotations
@@ -60,7 +61,7 @@ def clean(im: np.ndarray) -> np.ndarray:
     return f
 
 
-CLEAN = {"raw": lambda x: x, "clean": clean, "soft": lambda x: cv2.GaussianBlur(clean(x), (0, 0), 1.2)}
+CLEAN = {"raw": lambda x: x, "turn": lambda x: x, "clean": clean, "soft": lambda x: cv2.GaussianBlur(clean(x), (0, 0), 1.2)}
 
 
 def group(segs: list[tuple]) -> list[list[tuple]]:
@@ -147,6 +148,32 @@ def reader(engine: str):
     raise SystemExit(f"unknown engine {engine}")
 
 
+REAL = frozenset("""the and for left right end tackle guard middle pass passes passed complete incomplete intercepted punt punts kick kicks kickoff returns
+returned gain loss yards yds down first downs rushing passing net total quarter time out score field goal good penalty offside holding fumble fumbled recovered
+recovers sacked touchdown around over through line runs run carries sweep draw ball drive plays bounds sideline scoring visitor home attempts receiving
+individual statistics team average long player off with number yardage interceptions intended deep short from""".split())
+
+
+def real_words(L) -> tuple[int, float]:
+    """(how many of the play / box words are on the page, their share of all words of three letters and more)"""
+    import re
+    t = [w for ln in L for r in ln for w in re.findall(r"[a-z]{3,}", str(r[4]).lower())]; k = sum(w in REAL for w in t)
+    return k, k / max(1, len(t))
+
+
+def read_turned(rd, im, enough: float = .30) -> tuple[list, int]:
+    """(lines, degrees turned): some stored pages are upside down or on their side and read as nonsense (12-27)"""
+    best = rd(im); k, share = real_words(best); deg = 0
+    if share < enough:
+        for d in (180, 90, 270):
+            L = rd(cv2.rotate(im, ROT[d])); n, sh = real_words(L)
+            if n > k and n >= 8 and sh > share * 1.5:
+                best, k, share, deg = L, n, sh, d
+            if share >= enough:
+                break
+    return best, deg
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--pages", required=True); ap.add_argument("--spec", required=True)
     ap.add_argument("--out", required=True); ap.add_argument("--limit", type=int, default=0); a = ap.parse_args()
@@ -155,17 +182,19 @@ def main() -> int:
     with tarfile.open(a.pages) as tf:
         meta = json.load(tf.extractfile("pages.json"))
         for n, k in enumerate(sorted(meta)[: a.limit or None], 1):
-            t, err = time.time(), ""
+            t, err, deg = time.time(), "", 0
             try:
-                for li, ln in enumerate(rd(CLEAN[prep](render(tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0))))):
+                im = CLEAN[prep](render(tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0)))
+                L, deg = read_turned(rd, im) if prep == "turn" else (rd(im), 0)
+                for li, ln in enumerate(L):
                     W += [(k, a.spec, li, wi, *map(float, r[:4]), str(r[4]), float(r[5])) for wi, r in enumerate(ln)]
             except Exception as e:  # noqa: BLE001 - one bad page never sinks the shard
                 err = repr(e)[:300]
-            P.append((k, a.spec, round(time.time() - t, 1), err))
+            P.append((k, a.spec, round(time.time() - t, 1), err, deg))
             if n % 10 == 0:
                 print(n, "pages", round(sum(p[2] for p in P) / n, 1), "s/page", flush=True)
     pd.DataFrame(W, columns=["key", "spec", "line", "word", "x0", "y0", "x1", "y1", "text", "conf"]).to_parquet(out / "words.parquet", index=False)
-    pd.DataFrame(P, columns=["key", "spec", "sec", "error"]).to_parquet(out / "pages.parquet", index=False)
+    pd.DataFrame(P, columns=["key", "spec", "sec", "error", "turned"]).to_parquet(out / "pages.parquet", index=False)
     bad = [p[3] for p in P if p[3]]
     print(dict(spec=a.spec, pages=len(P), sec_per_page=round(sum(p[2] for p in P) / max(1, len(P)), 1), errors=len(bad), first=bad[:2]))
     return 1 if len(bad) * 10 > len(P) else 0

@@ -61,7 +61,7 @@ jobs:
             v4*)      P="$P rapidocr-onnxruntime==1.4.4" ;;
             v5*|v6*)  P="$P rapidocr>=3.3 onnxruntime" ;;
             trocr:*)  P="$P rapidocr>=3.3 onnxruntime transformers==4.57.6 sentencepiece"; python -m pip install -q --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu ;;
-            doctr:*)  P="$P python-doctr"; python -m pip install -q --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu ;;
+            doctr*)  P="$P python-doctr"; python -m pip install -q --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu ;;
           esac
           python -m pip install -q --no-cache-dir $P
           python -m pip list 2>/dev/null | grep -i -E "ocr|onnx|torch|doctr|opencv|numpy" || true

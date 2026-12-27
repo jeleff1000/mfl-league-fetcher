@@ -5,7 +5,8 @@ player totals of the same game) happens with the consumer. A 'spec' is <engine>:
 engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobile, picture shrunk to 2,000 px (stock)
           v4big    PP-OCRv4 mobile at full 300 dpi size     v5en    PP-OCRv5 English recogniser, full size
           v5srv    PP-OCRv5 server recogniser, full size    v6      PP-OCRv6 medium recogniser, full size
-          doctr   docTR db_resnet50 + parseq    trocr  v5 lines + TrOCR printed
+          doctr   docTR db_resnet50 + parseq   doctrbig the same, words found on a larger picture (doctrvit / doctrcrnn: with
+                  another recogniser)      trocr  v5 lines + TrOCR printed
 clean-ups raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
 Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error
     python scripts/pfra/pbp_read_worker.py --pages shard_000.tar --spec v5en:clean --out out
@@ -130,9 +131,11 @@ def reader(engine: str):
                         T.setdefault(i, []).append(t)
             return group([(*S[i][:4], " ".join(t), S[i][5]) for i, t in T.items()])
         return tr
-    if engine == "doctr":
+    if engine.startswith("doctr"):
         from doctr.models import ocr_predictor
-        M = ocr_predictor("db_resnet50", "parseq", pretrained=True, assume_straight_pages=True)
+        M = ocr_predictor("db_resnet50", {"doctrvit": "vitstr_base", "doctrcrnn": "crnn_vgg16_bn"}.get(engine, "parseq"), pretrained=True, assume_straight_pages=True)
+        if engine != "doctr":                            # stock detection looks at a 1,024 px copy of the page: small typing
+            M.det_predictor.pre_processor.resize.size = (1536, 1536)
 
         def dt(im):
             h, w = im.shape; W = []

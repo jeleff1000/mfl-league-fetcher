@@ -1,0 +1,170 @@
+"""PFRA typed play-by-play: read the SAME scanned pages with several engines and image clean-ups (pfra_pbp_read.yml).
+The pages are legible typing; Tesseract alone garbles the pre-1990 ones. This worker only READS; scoring (typed answer key,
+player totals of the same game) happens with the consumer. A 'spec' is <engine>:<clean-up>.
+
+engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobile, picture shrunk to 2,000 px (stock)
+          v4big    PP-OCRv4 mobile at full 300 dpi size     v5en    PP-OCRv5 English recogniser, full size
+          v5srv    PP-OCRv5 server recogniser, full size    doctr   docTR db_resnet50 + parseq    trocr  v5 lines + TrOCR printed
+clean-ups raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
+Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error
+    python scripts/pfra/pbp_read_worker.py --pages shard_000.tar --spec v5en:clean --out out
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import tarfile
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+
+DPI = 300
+ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def render(pdf: bytes, rot: int) -> np.ndarray:
+    import fitz
+    pg = fitz.open(stream=pdf, filetype="pdf")[0]
+    pix = pg.get_pixmap(matrix=fitz.Matrix(DPI / 72, DPI / 72), colorspace=fitz.csGRAY)
+    a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
+    return cv2.rotate(a, ROT[rot]) if rot else a.copy()
+
+
+def deskew(im: np.ndarray) -> np.ndarray:
+    """the angle (within 3 degrees) whose row sums are the sharpest"""
+    s = cv2.resize(im, None, fx=.33, fy=.33, interpolation=cv2.INTER_AREA)
+    b = (cv2.adaptiveThreshold(s, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 12) > 0).astype(np.float32)
+    h, w = b.shape; best = (-1.0, 0.0)
+    for a in np.arange(-3, 3.01, .25):
+        r = cv2.warpAffine(b, cv2.getRotationMatrix2D((w / 2, h / 2), float(a), 1), (w, h))
+        p = r[:, int(w * .05):int(w * .95)].sum(1); v = float(((p[1:] - p[:-1]) ** 2).sum())
+        if v > best[0]:
+            best = (v, float(a))
+    h, w = im.shape
+    return im if abs(best[1]) < .2 else cv2.warpAffine(im, cv2.getRotationMatrix2D((w / 2, h / 2), best[1], 1), (w, h), borderValue=255, flags=cv2.INTER_CUBIC)
+
+
+def clean(im: np.ndarray) -> np.ndarray:
+    im = deskew(im)
+    bg = cv2.medianBlur(cv2.dilate(im, np.ones((15, 15), np.uint8)), 51)
+    f = cv2.divide(im, bg, scale=255); lo = float(np.percentile(f, 1.0))
+    f = np.clip((f.astype(np.float32) - lo) * 255 / max(1.0, 245 - lo), 0, 255).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats((f < 150).astype(np.uint8), connectivity=8)
+    small = st[:, 4] < 12; small[0] = False
+    f[cv2.dilate(small[lab].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0] = 255
+    return f
+
+
+CLEAN = {"raw": lambda x: x, "clean": clean, "soft": lambda x: cv2.GaussianBlur(clean(x), (0, 0), 1.2)}
+
+
+def group(segs: list[tuple]) -> list[list[tuple]]:
+    """(x0, y0, x1, y1, text, conf) boxes -> typed lines, top to bottom, left to right"""
+    L: list[list] = []
+    for r in sorted(segs, key=lambda r: (r[1] + r[3]) / 2):
+        cy, h = (r[1] + r[3]) / 2, r[3] - r[1]
+        for ln in L[-4:]:
+            if abs(ln[0] - cy) < h * .45:
+                ln[1].append(r); ln[0] = sum((q[1] + q[3]) / 2 for q in ln[1]) / len(ln[1]); break
+        else:
+            L.append([cy, [r]])
+    return [sorted(ln[1]) for ln in L]
+
+
+def box(b, t, s):
+    xs = [float(p[0]) for p in b]; ys = [float(p[1]) for p in b]
+    return min(xs), min(ys), max(xs), max(ys), t, float(s) * 100
+
+
+def reader(engine: str):
+    bgr = lambda im: cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)  # noqa: E731
+    if engine == "tess":
+        import pytesseract
+
+        def rd(im):
+            d = pytesseract.image_to_data(im, config="--psm 6", output_type=pytesseract.Output.DICT); L: dict = {}
+            for i, t in enumerate(d["text"]):
+                if t.strip():
+                    x, y = d["left"][i], d["top"][i]
+                    L.setdefault((d["block_num"][i], d["par_num"][i], d["line_num"][i]), []).append((x, y, x + d["width"][i], y + d["height"][i], t, float(d["conf"][i])))
+            return list(L.values())
+        return rd
+    if engine in ("v4", "v4big"):
+        from rapidocr_onnxruntime import RapidOCR
+        E = RapidOCR(text_score=.05, **({"max_side_len": 4000} if engine == "v4big" else {}))
+        return lambda im: group([box(*r) for r in (E(bgr(im), use_cls=False)[0] or [])])
+    if engine in ("v5en", "v5srv", "trocr"):
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+        srv = engine == "v5srv"
+        E = RapidOCR(params={"Global.text_score": .05, "Global.max_side_len": 4000, "Global.use_cls": False, "Det.ocr_version": OCRVersion.PPOCRV5,
+                             "Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.lang_type": LangRec.CH if srv else LangRec.EN,
+                             "Rec.model_type": ModelType.SERVER if srv else ModelType.MOBILE})
+
+        def v5(im):
+            r = E(bgr(im))
+            return [] if r.boxes is None else [box(b, t, s) for b, t, s in zip(r.boxes, r.txts, r.scores)]
+        if engine != "trocr":
+            return lambda im: group(v5(im))
+        import torch
+        from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+        P = TrOCRProcessor.from_pretrained("microsoft/trocr-base-printed"); M = VisionEncoderDecoderModel.from_pretrained("microsoft/trocr-base-printed").eval()
+
+        def tr(im):
+            S, crops, at = v5(im), [], []
+            for i, (x0, y0, x1, y1, *_) in enumerate(S):     # TrOCR squeezes a crop to a square: cut long lines into ~10:1 pieces
+                h = max(1.0, y1 - y0); n = max(1, round((x1 - x0) / (h * 10)))
+                for j in range(n):
+                    c = im[max(0, int(y0) - 2):int(y1) + 3, max(0, int(x0 + (x1 - x0) * j / n) - 2):int(x0 + (x1 - x0) * (j + 1) / n) + 3]
+                    if c.size:
+                        crops.append(cv2.cvtColor(c, cv2.COLOR_GRAY2RGB)); at.append(i)
+            T: dict = {}
+            with torch.no_grad():
+                for k in range(0, len(crops), 16):
+                    o = M.generate(P(images=crops[k:k + 16], return_tensors="pt").pixel_values, max_new_tokens=40)
+                    for i, t in zip(at[k:k + 16], P.batch_decode(o, skip_special_tokens=True)):
+                        T.setdefault(i, []).append(t)
+            return group([(*S[i][:4], " ".join(t), S[i][5]) for i, t in T.items()])
+        return tr
+    if engine == "doctr":
+        from doctr.models import ocr_predictor
+        M = ocr_predictor("db_resnet50", "parseq", pretrained=True, assume_straight_pages=True)
+
+        def dt(im):
+            h, w = im.shape; W = []
+            for b in M([cv2.cvtColor(im, cv2.COLOR_GRAY2RGB)]).pages[0].blocks:
+                for ln in b.lines:
+                    W += [(q.geometry[0][0] * w, q.geometry[0][1] * h, q.geometry[1][0] * w, q.geometry[1][1] * h, q.value, q.confidence * 100) for q in ln.words]
+            return group(W)
+        return dt
+    raise SystemExit(f"unknown engine {engine}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(); ap.add_argument("--pages", required=True); ap.add_argument("--spec", required=True)
+    ap.add_argument("--out", required=True); ap.add_argument("--limit", type=int, default=0); a = ap.parse_args()
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True); engine, prep = a.spec.split(":")
+    rd, W, P = reader(engine), [], []
+    with tarfile.open(a.pages) as tf:
+        meta = json.load(tf.extractfile("pages.json"))
+        for n, k in enumerate(sorted(meta)[: a.limit or None], 1):
+            t, err = time.time(), ""
+            try:
+                for li, ln in enumerate(rd(CLEAN[prep](render(tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0))))):
+                    W += [(k, a.spec, li, wi, *map(float, r[:4]), str(r[4]), float(r[5])) for wi, r in enumerate(ln)]
+            except Exception as e:  # noqa: BLE001 - one bad page never sinks the shard
+                err = repr(e)[:300]
+            P.append((k, a.spec, round(time.time() - t, 1), err))
+            if n % 10 == 0:
+                print(n, "pages", round(sum(p[2] for p in P) / n, 1), "s/page", flush=True)
+    pd.DataFrame(W, columns=["key", "spec", "line", "word", "x0", "y0", "x1", "y1", "text", "conf"]).to_parquet(out / "words.parquet", index=False)
+    pd.DataFrame(P, columns=["key", "spec", "sec", "error"]).to_parquet(out / "pages.parquet", index=False)
+    bad = [p[3] for p in P if p[3]]
+    print(dict(spec=a.spec, pages=len(P), sec_per_page=round(sum(p[2] for p in P) / max(1, len(P)), 1), errors=len(bad), first=bad[:2]))
+    return 1 if len(bad) * 10 > len(P) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

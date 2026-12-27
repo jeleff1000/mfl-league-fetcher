@@ -14,7 +14,7 @@ import argparse, bisect, concurrent.futures as cf, gzip, http.client, io, json, 
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
-FINDER = 1  # raise on any change to find(): the ledger then re-reads what an older finder read
+FINDER = 2  # raise on any change to find(): the ledger then re-reads what an older finder read
 UA = {"User-Agent": "Mozilla/5.0 (compatible; research-script/1.0)"}
 SLUG_BASE = [(re.compile(r"^per_(gl9scsg3k)-gc_pittsburgh-post-gazette_(.+)$"), r"google-gL9scSG3K_gC-\2")]
 
@@ -49,6 +49,8 @@ KINDS = [  # kind, pattern (lower case text), different labels needed inside 700
     ("scoring", re.compile(r"score by (?:periods|quarters)|touchdowns? ?[:—–\-]|goals? (?:from|after) (?:touchdowns?|field|placement)[^\n]{0,4}[:—–\-]|points? after touchdowns? ?[:—–\-(]|field goals? ?[:—–\-(]|referee ?[:—–\-,]"), 2, 800),
     ("team stats", re.compile(r"statistics of (?:the )?games?\b|game statistics|(?m:^[^a-z\n]{0,4}(?:the )?statistics[^a-z\n]{0,6}$)"), 1, 1200),  # the scan's text often keeps only the heading
     ("player stats", re.compile(r"individual (?:statistics|yardage|figures|rushing|gains|ground gain)|(?m:^[^a-z\n]{0,6}(?:net )?yards from scrimmage)"), 1, 1500),
+    # "The Game in a Nutshell", Rock Island Argus 1920: yards by player and every play by player
+    ("player stats", re.compile(r"nutshell|gain and how made|summary and totals|punt average|distance of punts|(?:incompleted?|intercepted|completed) forward passes|yards lost in scrim|(?:line|end) gains?,|total yards (?:gained|lost)"), 2, 5000),
     ("team stats", re.compile(r"first downs|(?:yards|yds\.?) (?:gained|lost|penalized|by|on|rushing|passing)|passes (?:attempted|completed|intercepted|had)|(?:forward )?passes ?[.:—–]|punt(?:s|ing) ?(?:average|avg|[.:—–])|fumbles? ?(?:lost|recovered|[.:—–])|penalties|yards penalized"), 3, 1200),
     ("player stats", re.compile(r"(?m)^[^a-z\n]{0,6}(?:individual\s+(?:statistics|records?|yardage|figures|rushing|gains|ground|performances?)|yards?\s+from\s+scrimmage|ball[\s-]*carr(?:ying|iers)|rushing|ground\s+gain(?:ing|ers)|yards\s+gained\s+by|pass(?:es)?[\s-]+(?:receiving|receivers|receptions|caught|catching)|receiving|receivers)[^\n]{0,25}$"
      r"(?=(?:.{0,120}?\b(?:atts?|tries|carries|times|tc|yds|yards|net|ave|avg|average|gain|gained|lost|comp|caught)\b){2})", re.S), 1, 1500),
@@ -207,14 +209,16 @@ def main():
         except (OSError, ValueError, KeyError) as e:
             return p["id"], None, None, None, repr(e)[:150], "", "", []
         pages, mine = pages or [], []
-        for n in blanks(pages) if a.ocr else ():
+        rows = find(pages, p["games"])
+        # most blank pages are advertising: read them only when the issue shows no game story (pilot: 36 pages, 1 find)
+        for n in blanks(pages) if a.ocr and not any(x[2] == "story" for x in rows) else ():
             try:
                 pages[n] = ocr(get(page_url(p["id"], z, base, n, size="2800,"), 90))
                 mine.append(n)
             except OSError as e:
                 print(f"  page {n} of {p['id']}: {e!r}"[:200], flush=True)
         left = [n for n in blanks(pages) if n not in mine]
-        return p["id"], z, base, len(pages), note, " ".join(map(str, left)), " ".join(map(str, mine)), find(pages, p["games"])
+        return p["id"], z, base, len(pages), note, " ".join(map(str, left)), " ".join(map(str, mine)), find(pages, p["games"]) if mine else rows
 
     with cf.ThreadPoolExecutor(a.threads) as ex, gzip.open(out / "issues.jsonl.gz", "wt", encoding="utf-8") as fi, \
             gzip.open(out / "sections.jsonl.gz", "wt", encoding="utf-8") as fs:

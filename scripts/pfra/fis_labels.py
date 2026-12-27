@@ -489,7 +489,7 @@ HEAD_VOCAB = {"ATT": ("ATT",), "COMP": ("COMP", "CMP"), "YDS": ("YARD", "YDS", "
               "FC": ("FC", "FAIR"), "TB": ("TB",), "IN20": ("IN", "20"), "FUM": ("FUM",), "OWNREC": ("OWN", "REC"),
               "OWNYDS": ("YDS", "YARD"), "OWNTD": ("TD",), "OPPREC": ("OPP", "REC"), "OPPYDS": ("YDS", "YARD"),
               "OPPTD": ("TD",), "OUTBDS": ("OUT", "BDS"),
-              "YLOST": ("LOST",), "BLK": ("BLKD", "BLK"), "FTD": ("TD",)}      # f7: the 1960s printing's own columns
+              "YLOST": ("LOST",), "BLK": ("BLKD", "BLK"), "FTD": ("TD",), "YGAIN": ("GAIN", "YDS", "YG"), "PCT": ("PCT",)}      # f7: the 1960s printing's own columns
 
 # f7 (12-20): the 1960s NFL printing (form types 7 / 62, 1962-68 - the team sheet's lower half and the second page):
 # each section's TITLE is printed ACROSS the page over BOTH teams' tables ('INDIVIDUAL RUSHING', 'PASS RECEIVING'),
@@ -729,7 +729,7 @@ def heading_check(section, heads, codes=None, vocab=None):
 PILOT = set()       # FIS checklist pilots switched on for this run (fis_labels_worker --pilot); empty in production
 
 ADDITIVE = {"ATT", "YDS", "TD", "COMP", "INT", "NO", "FC", "TB", "IN20", "FUM", "OWNREC", "OWNYDS", "OWNTD", "OPPREC",
-            "OPPYDS", "OPPTD", "OUTBDS", "YLOST", "BLK", "FTD"}   # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
+            "OPPYDS", "OPPTD", "OUTBDS", "YLOST", "BLK", "FTD", "YGAIN"}   # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
 
 
 def read_cells(img, G, net):

@@ -42,6 +42,7 @@ MIN_TITLED = 2
 _GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
 GEO = json.load(open(_GEO)) if _GEO.exists() else None
 import aafc_form as AF  # noqa: E402
+import club_form as CL  # noqa: E402  (P9: the clubs' own sheets, columns by their own headings)
 import scoresheet_form as SS  # noqa: E402  (F14 pilot: the OFFICIAL NFL SCORE SHEET)
 _AAFC = Path(__file__).resolve().with_name("aafc_1947_49")
 AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
@@ -79,6 +80,10 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geo
             return "OK", C, K, D, G
         return st, None, None, img, []
     G = FL.geometry(img, W)
+    if len(G) < MIN_SECTIONS and "CLUB" in FL.PILOT:
+        got = _club_read(img, W, net, net2, net3)
+        if got is not None:
+            return got
     if 2 <= len(G) < 16 and GEO:
         # f8: the standard form is one printing - the sections the rules could not place, at the reference box map
         # (only where the rules placed >= 2 standard sections: the page proved it is that printing, never the 1960s one)
@@ -113,6 +118,12 @@ def row_reads(img, G, rnet):
     import row_train as RT
     import torch
     strips, meta = [], []
+    if any(s.get("layout") == "club" for s in G):       # the model reads a value between printed rules: the club sheet's
+        img = img.copy()                                 # composed boxes get theirs drawn (this copy only)
+        for s in G:
+            ya, yb = int(s["rows"][0][0]) if s["rows"] else 0, int((s["totals"] or s["rows"][-1])[1])
+            for x in [int(c[0]) for c in s["cols"]] + [int(s["cols"][-1][1])]:
+                img[ya:yb, max(0, x - 1):x + 2] = 40
     for s in G:
         cols = list(s["cols"]); codes = FL.codes_of(s)
         rr = [(i, r, False) for i, r in enumerate(s["rows"])] + ([(len(s["rows"]), s["totals"], True)] if s["totals"] else [])
@@ -147,6 +158,35 @@ def row_reads(img, G, rnet):
             out += [(s["panel"], s["section"], i, tot, code, lit, round(float(cf), 4), int(yy[0]), int(xx[0]))
                     for code, (lit, cf), xx in zip(codes, cells[1:], s["cols"])]
     return out
+
+
+def _three(D, G, C, net2, net3):
+    """a composed image's boxes by the second and third readers, each column keeping the reading its arithmetic prefers"""
+    K = FL.checks(C)
+    if net2 is not None:
+        C2 = FL.read_cells(D, G, net2)
+        C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
+    if net3 is not None:
+        C3 = FL.read_cells(D, G, net3)
+        C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
+    return C, K
+
+
+def _club_read(img, W, net, net2, net3):
+    """P9 (12-27): a page the standard form does not register, read by its own headings (club_form). The titled 1960s
+    geometry stays where IT proves more columns; None where the page has no two heading-named tables"""
+    st, C, D, G = CL.read(img, W, net)
+    if C is None or len(G) < MIN_TITLED:
+        return None
+    C, K = _three(D, G, C, net2, net3)
+    GT = FL.geometry_titled(img, W)
+    if len(GT) >= MIN_TITLED:
+        CT = FL.read_cells(img, GT, net)
+        CT, KT = _three(img, GT, CT, net2, net3)
+        good = [int(k["check"].isin(["PROVEN", "SOLVED"]).sum()) if len(k) else 0 for k in (K, KT)]
+        if good[1] > good[0]:
+            return "OK", CT, KT, img, GT
+    return "OK", C, K, D, G
 
 
 S4B_TALLY = {"no_fallback": 0, "confirmed": 0, "reverted": 0}
@@ -358,13 +398,18 @@ def main():
                                          nx1=int(sec["name_col"][1]), ph=int(img.shape[0]))
                                     for i, (a, b) in enumerate(rr)]
                     for sec in G:          # where each column was placed, the headings read over it, its name check
-                        hc = FL.heading_check(sec["section"], sec["heads"], FL.codes_of(sec),
-                                              FL.TITLED_VOCAB if sec.get("codes") else None)
+                        # a club sheet's columns are named BY their headings (club_form): nothing left to check them against
+                        hc = "OK" if sec.get("layout") == "club" else FL.heading_check(
+                            sec["section"], sec["heads"], FL.codes_of(sec), FL.TITLED_VOCAB if sec.get("codes") else None)
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
                                          heads=h, heading=hc, layout=sec.get("layout") or ("titled" if sec.get("codes") else "standard"))
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     if rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
+                    if a.namescore and m.get("game"):
+                        X, rw = name_crops(img, G)
+                        if X:
+                            found[key] = (X, rw, m["game"])
                     ns = name_scores(img, G, m, nets) if nets else {}
                     for tag, (recs, _full) in ns.items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
@@ -415,6 +460,8 @@ def main():
         pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
                      ).to_parquet(out / "fis_rowread.parquet", index=False)
         print("row reads", len(rreads), "cells", flush=True)
+    if a.namescore and found:
+        score_season(found, a.namescore, nets, out)
     IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",
            "mem_team", "mem_nid", "mem_player", "mem_margin"]
     (pd.concat(idents, ignore_index=True).reindex(columns=IDC) if idents else pd.DataFrame({c: pd.Series(

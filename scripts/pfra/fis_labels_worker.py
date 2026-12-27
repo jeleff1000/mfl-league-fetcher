@@ -48,7 +48,11 @@ AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
 
 
-def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
+def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geom_only=False):
+    """geom_only (--rowonly): the sections as placed, no box read (cells / checks None) - the score sheet's composed image
+    needs its first box read, so it keeps one; AAFC sheets are not re-read"""
+    if geom_only and m is not None and m.get("aafc"):
+        return "SKIPPED AAFC", None, None, None, []
     img = DR.render(pdf, rot)
     if AAFC is not None and m is not None and m.get("aafc") and AF.SEASONS[0] <= (AF.season_of(m) or 0) <= AF.SEASONS[1]:
         # f10: the AAFC 1946-49 sheets (form type 39) by their registered template; a page that does not register is read
@@ -86,6 +90,8 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
             G = GT
         else:
             return f"NO_SECTIONS {len(G)}", None, None, img, G
+    if geom_only:
+        return "OK", None, None, img, G
     C = FL.read_cells(img, G, net)
     K = FL.checks(C)
     if net2 is not None:            # f11: the second reader; each column keeps the reading its arithmetic prefers
@@ -137,8 +143,9 @@ def row_reads(img, G, rnet):
                 last = k
             if cur or not cells or cells[0][0] or len(cells) - 1 != len(codes):
                 continue                                # text outside the outer rules / a missed or extra rule
-            out += [(s["panel"], s["section"], i, tot, code, lit, round(float(cf), 4))
-                    for code, (lit, cf) in zip(codes, cells[1:])]
+            yy = s["totals"] if tot else s["rows"][i]
+            out += [(s["panel"], s["section"], i, tot, code, lit, round(float(cf), 4), int(yy[0]), int(xx[0]))
+                    for code, (lit, cf), xx in zip(codes, cells[1:], s["cols"])]
     return out
 
 
@@ -254,6 +261,8 @@ def main():
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
     ap.add_argument("--rowread", default="", help="row reader model (row_crnn.pt): every row strip read whole beside the boxes "
                                                   "-> fis_rowread.parquet (never changes a box read)")
+    ap.add_argument("--rowonly", action="store_true", help="with --rowread: only the row reads of the placed sections "
+                                                             "(no box reads, no names) -> fis_rowread.parquet + fis_status")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
     ap.add_argument("--pilot", default="", help="FIS checklist pilots to switch on (comma list, e.g. F4,F11): the artifact "
@@ -288,6 +297,18 @@ def main():
             if "members" not in m and m.get("game") in mem_all:
                 m["members"] = mem_all[m["game"]]
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
+            if a.rowonly:
+                try:
+                    st, _c, _k, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net,
+                                                  m, geom_only=True)
+                    if st == "OK":
+                        rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
+                except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
+                    st = f"ERROR {e!r}"[:200]
+                status[key] = st
+                if i % 20 == 0:
+                    print(i, len(meta), key, st, flush=True)
+                continue
             try:
                 st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2, net3)
                 if C is not None:
@@ -325,6 +346,12 @@ def main():
             status[key] = st
             if i % 10 == 0:
                 print(i, len(meta), key, st, flush=True)
+    if a.rowonly:
+        pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
+                     ).to_parquet(out / "fis_rowread.parquet", index=False)
+        pd.DataFrame({"key": list(status), "status": list(status.values()), "ver": VER}).to_parquet(out / "fis_status.parquet", index=False)
+        print("row reads", len(rreads), "cells on", len(status), "pages", flush=True)
+        return 0
     # empty tables TYPED (12-15: an all-NO_SECTIONS shard's untyped empty table turned 'total' into object on concat)
     (pd.concat(cells, ignore_index=True) if cells else pd.DataFrame({
         "panel": pd.Series(dtype=str), "section": pd.Series(dtype=str), "row": pd.Series(dtype="int64"),
@@ -342,7 +369,7 @@ def main():
     pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]
                  ).to_parquet(out / "fis_rows.parquet", index=False)
     if rnet is not None:
-        pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf"]
+        pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
                      ).to_parquet(out / "fis_rowread.parquet", index=False)
         print("row reads", len(rreads), "cells", flush=True)
     IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",

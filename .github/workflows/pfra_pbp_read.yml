@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 340
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 6      # leaves machines free for league imports
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
         spec: ${{ fromJSON(inputs.specs) }}

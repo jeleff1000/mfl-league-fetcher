@@ -97,6 +97,51 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None):
     return "OK", C, K, img, G
 
 
+def row_reads(img, G, rnet):
+    """THE ROW READER over the label geometry (12-27): every row's strip, first to last column rule, read whole by the grid
+    worker's row model (row_train.RowCRNN: '|' at every printed rule, so the columns are found by the reader, not by a box
+    cut) - a second, separately built reading beside the box votes, on every printing the labels place. Cut exactly as
+    grid_worker.row_strips / row_strip_640 cut the strips the model trained on. A strip whose separators do not give one
+    value per column yields nothing. -> rows (panel, section, row, total, col, lit, conf = the weakest step of the value)"""
+    import grid_worker as GW
+    import row_train as RT
+    import torch
+    strips, meta = [], []
+    for s in G:
+        cols = list(s["cols"]); codes = FL.codes_of(s)
+        rr = [(i, r, False) for i, r in enumerate(s["rows"])] + ([(len(s["rows"]), s["totals"], True)] if s["totals"] else [])
+        for i, (y0, y1), tot in rr:
+            x0, x1 = max(0, int(cols[0][0]) - 40), min(img.shape[1], int(cols[-1][1]) + 40)
+            crop = img[max(0, int(y0) + 1):int(y1), x0:x1]
+            if crop.size == 0 or crop.shape[0] < 12:
+                continue
+            sc = GW.RH / crop.shape[0]
+            c = cv2.resize(crop, (max(1, int(crop.shape[1] * sc)), GW.RH), interpolation=cv2.INTER_AREA)
+            strips.append(GW.row_strip_640(c, [0, (cols[0][0] - x0) * sc, (cols[-1][1] - x0) * sc])); meta.append((s, codes, i, tot))
+    out = []
+    for j in range(0, len(strips), 128):
+        with torch.no_grad():
+            P = rnet(RT.to_tensor(strips[j:j + 128])).softmax(-1)
+        pv, ix = P.max(-1)
+        for (s, codes, i, tot), pp, kk in zip(meta[j:j + 128], pv.tolist(), ix.tolist()):
+            cells, cur, conf, last = [], "", 1.0, 0
+            for p, k in zip(pp, kk):
+                if k and k != last:
+                    ch = RT.RV[k - 1]
+                    if ch == "|":
+                        cells.append((cur, conf)); cur, conf = "", 1.0
+                    else:
+                        cur += ch; conf = min(conf, p)
+                elif not k and not last:
+                    conf = min(conf, p)                 # between characters: the blank's own certainty
+                last = k
+            if cur or not cells or cells[0][0] or len(cells) - 1 != len(codes):
+                continue                                # text outside the outer rules / a missed or extra rule
+            out += [(s["panel"], s["section"], i, tot, code, lit, round(float(cf), 4))
+                    for code, (lit, cf) in zip(codes, cells[1:])]
+    return out
+
+
 S4B_TALLY = {"no_fallback": 0, "confirmed": 0, "reverted": 0}
 
 
@@ -207,6 +252,8 @@ def main():
     ap.add_argument("--model3", help="T3 pilot: a third digit model - a column the pair did not prove takes its reading "
                                      "only where that reading proves (fis_labels.rescue_columns)")
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
+    ap.add_argument("--rowread", default="", help="row reader model (row_crnn.pt): every row strip read whole beside the boxes "
+                                                  "-> fis_rowread.parquet (never changes a box read)")
     ap.add_argument("--members-json", help="{boxscore_id: {'TEAM|SECTION': [ids]}} section membership sets for the shard's "
                                            "games (a re-read of an existing bundle: the sets ride separately)")
     ap.add_argument("--pilot", default="", help="FIS checklist pilots to switch on (comma list, e.g. F4,F11): the artifact "
@@ -219,6 +266,12 @@ def main():
     net = DR.load_net(a.model)
     net2 = DR.load_net(a.model2) if a.model2 else None
     net3 = DR.load_net(a.model3) if a.model3 else None
+    rnet = None
+    if a.rowread:
+        import row_train as RT
+        import torch
+        rnet = RT.RowCRNN(); rnet.load_state_dict(torch.load(a.rowread, map_location="cpu")); rnet.eval()
+    rreads = []
     nets = {}
     if a.names:
         import torch
@@ -251,6 +304,8 @@ def main():
                         colrecs += [dict(key=key, panel=sec["panel"], section=sec["section"], col=code, x0=int(a), x1=int(b),
                                          heads=h, heading=hc, layout=sec.get("layout") or ("titled" if sec.get("codes") else "standard"))
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
+                    if rnet is not None:
+                        rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
                     ns = name_scores(img, G, m, nets) if nets else {}
                     for tag, (recs, _full) in ns.items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
@@ -286,6 +341,10 @@ def main():
                  ).to_parquet(out / "fis_cols.parquet", index=False)
     pd.DataFrame(rowrecs, columns=["key", "panel", "section", "row", "y0", "y1", "total", "nx0", "nx1", "ph"]
                  ).to_parquet(out / "fis_rows.parquet", index=False)
+    if rnet is not None:
+        pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf"]
+                     ).to_parquet(out / "fis_rowread.parquet", index=False)
+        print("row reads", len(rreads), "cells", flush=True)
     IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",
            "mem_team", "mem_nid", "mem_player", "mem_margin"]
     (pd.concat(idents, ignore_index=True).reindex(columns=IDC) if idents else pd.DataFrame({c: pd.Series(

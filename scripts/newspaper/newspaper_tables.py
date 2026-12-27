@@ -8,17 +8,50 @@ the cut-outs of 7 pages, read blind, gave the same 235 of 235 numbers as whole p
   py -3.12 scripts/newspaper_tables.py plan --out DIR [--shards 6]      1932-38 games without team totals: every page we know of
   py -3.12 scripts/newspaper_tables.py cut RESULTS_DIR --out DIR        the pieces, as pictures to read
 plan: [{"key": "issue|page", "url": full-size picture}, ...]"""
-import argparse, concurrent.futures as cf, csv, gzip, hashlib, io, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures as cf, csv, difflib, functools, gzip, hashlib, io, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import newspaper_sections as S
 
-TILES, LAP = (4, 3), 90
-KEY = re.compile(
-    r"statistics\s*of|first\s*downs|(?:yards|yds)\W{0,3}\s*(?:gained|lost|rush|by|from|for|pass|penal)|passes\s*(?:attempt|complet|incomplet|interc|had)|"
-    r"fumbles\s*(?:rec|lost)|opponents.{0,3}\s*(?:fumbles|passes)|punt\w*\s*(?:average|ave|yard)|(?:average|distance|number).{0,12}(?:punt|kick)|"
-    r"kicks\s*returned|by\s*penalt|from\s*scrimmage", re.I)
+TILES, LAP = (4, 3), (.07, .03)  # overlap as parts of the page: a table on a seam must stand whole in one tile
+WORDS = "first downs yards gained rushing passing passes forward attempted completed incomplete intercepted interceptions penalties penalty penalized lateral laterals punts punting average distance kicks kickoffs returned fumbles recovered opponents statistics scrimmage lost total".split()
+STEM = {w: re.sub(r"(ing|ed|es|s|ions?|ized|y)$", "", w) for w in WORDS}
+
+
+@functools.lru_cache(200000)
+def word(t):
+    """The table word this is, allowing for misread letters ("Verward", "pematties"), or None."""
+    t = re.sub(r"[^a-z]", "", t.lower())
+    if len(t) < 4:
+        return None
+    if t in STEM:
+        return STEM[t]
+    m = difflib.get_close_matches(t, WORDS, 1, .74)
+    return STEM[m[0]] if m else None
+
+
+NUM = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|twenty)"
+PROSE = re.compile(rf"\b{NUM}\W+(?:\w+\W+)?first\W+downs|first\W+downs\W+(?:\w+\W+){{0,3}}{NUM}\b|(?:in|of)\W+first\W+downs|statistics", re.I)  # "made 19 first downs to Brooklyn's 10"
+
+
+def table_line(ws):
+    """The words of a line that make it a table line: two different table words close together, few other words between."""
+    known = [(k, word(q[4])) for k, q in enumerate(ws)]
+    known = [(k, v) for k, v in known if v]
+    runs, run = [], []
+    for k, v in known:
+        if run and k - run[-1][0] > 3:
+            runs.append(run); run = []
+        run.append((k, v))
+    runs.append(run)
+    for r in runs:
+        v = {x for _, x in r}
+        if len(v) >= 2:
+            a, b = r[0][0], r[-1][0]
+            around = " ".join(q[4] for q in ws[max(0, a - 2):b + 3])
+            if re.search(r"\d|\.\.|__|--", around) or "statistic" in v:
+                yield ws[a:b + 1], tuple(sorted(v))
 
 
 def hits(im):
@@ -29,8 +62,9 @@ def hits(im):
     (w, h), (nx, ny), out = im.size, TILES, []
     for x in range(nx):
         for y in range(ny):
-            x0, y0, buf = max(0, x * w // nx - LAP), max(0, y * h // ny - LAP), io.BytesIO()
-            im.crop((x0, y0, min(w, (x + 1) * w // nx + LAP), min(h, (y + 1) * h // ny + LAP))).save(buf, "PNG")
+            lx, ly = int(LAP[0] * w), int(LAP[1] * h)
+            x0, y0, buf = max(0, x * w // nx - lx), max(0, y * h // ny - ly), io.BytesIO()
+            im.crop((x0, y0, min(w, (x + 1) * w // nx + lx), min(h, (y + 1) * h // ny + ly))).save(buf, "PNG")
             try:
                 r = subprocess.run([S.TESSERACT, "-", "-", "--psm", "3", "-l", "eng", "tsv"], input=buf.getvalue(), capture_output=True, timeout=90, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
             except subprocess.TimeoutExpired:
@@ -40,33 +74,38 @@ def hits(im):
                 if (q.get("text") or "").strip():
                     lines.setdefault((q["block_num"], q["par_num"], q["line_num"]), []).append([int(q[k]) for k in ("left", "top", "width", "height")] + [q["text"].strip()])
             for ws in lines.values():
-                s = " ".join(q[4] for q in ws)
-                for m in KEY.finditer(s):  # two tables side by side print as one line
-                    a = len(s[:m.start()].split())
-                    p = ws[a:a + len(m[0].split())] or ws
+                if PROSE.search(" ".join(q[4] for q in ws)):
+                    out.append([round((x0 + ws[0][0]) / w, 4), round((y0 + ws[0][1]) / h, 4), round((x0 + ws[-1][0] + ws[-1][2]) / w, 4), round((y0 + ws[-1][1] + ws[-1][3]) / h, 4), " ".join(q[4] for q in ws)[:60], ("prose",)])
+                for p, v in table_line(ws):  # two tables side by side print as one line
                     out.append([round((x0 + min(q[0] for q in p)) / w, 4), round((y0 + min(q[1] for q in p)) / h, 4),
-                                round((x0 + max(q[0] + q[2] for q in p)) / w, 4), round((y0 + max(q[1] + q[3] for q in p)) / h, 4), m[0][:40]])
+                                round((x0 + max(q[0] + q[2] for q in p)) / w, 4), round((y0 + max(q[1] + q[3] for q in p)) / h, 4), " ".join(q[4] for q in p)[:40], v])
     return out
 
 
 def tables(H):
-    """Places [x0, y0, x1, y1, wordings found, sample], one a table: wordings under each other in one column."""
-    G = []
+    """Places [x0, y0, x1, y1, table lines found, sample], one a table; then places where a sentence gives team totals (0 table lines)."""
+    G, prose = [], sorted((b for b in H if b[5][0] == "prose"), key=lambda b: b[1])
+    H = [b for b in H if b[5][0] != "prose"]
     for b in sorted(H, key=lambda b: b[1]):
         x = (b[0] + b[2]) / 2
-        g = next((g for g in G if abs(x - sum(g[1]) / len(g[1])) < .05 and b[1] - g[0][3] < .03), None)
+        g = next((g for g in G if abs(x - sum(g[1]) / len(g[1])) < .05 and b[1] - g[0][3] < .02), None)
         if g:
             g[0][:] = [min(g[0][0], b[0]), g[0][1], max(g[0][2], b[2]), max(g[0][3], b[3])]
-            g[1].append(x); g[2].append(b[4])
+            g[1].append(x); g[2].append(b)
         else:
-            G.append([list(b[:4]), [x], [b[4]]])
+            G.append([list(b[:4]), [x], [b]])
     out = []
     for (x0, y0, x1, y1), _, t in G:
-        kinds = {re.sub(r"[^a-z]", "", k.lower())[:9] for k in t}
-        if len(kinds) >= 3:  # three different wordings: prose rarely has them in 3% of a page
-            c, hw = (x0 + x1) / 2, max((x1 - x0) / 2 + .035, .09)
-            out.append([round(v, 4) for v in (max(0, c - hw), max(0, y0 - .03), min(1, c + hw), min(1, y1 + .045))] + [len(t), "; ".join(t[:4])[:80]])
-    return sorted(out, key=lambda t: -t[4])
+        kinds, vocab = {tuple(k[5]) for k in t}, {v for k in t for v in k[5]}
+        if len(kinds) >= 4 and len(vocab) >= 5:  # four different table lines close under each other: prose rarely has them
+            c, hw = (x0 + x1) / 2, max((x1 - x0) / 2 + .035, .105)
+            out.append([round(v, 4) for v in (max(0, c - hw), max(0, y0 - .03), min(1, c + hw), min(1, y1 + .045))] + [len(kinds), "; ".join(k[4] for k in t[:4])[:80]])
+    out.sort(key=lambda t: -t[4])
+    for b in prose:
+        x, y = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        if "downs" in b[4].lower() and not any(t[0] <= x <= t[2] and t[1] <= y <= t[3] for t in out):  # the paragraph around it, one column wide
+            out.append([round(v, 4) for v in (max(0, x - .09), max(0, y - .035), min(1, x + .09), min(1, y + .05))] + [0, b[4]])
+    return out
 
 
 def cmd_find(a):

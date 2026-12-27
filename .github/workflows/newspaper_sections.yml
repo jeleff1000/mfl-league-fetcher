@@ -4,6 +4,7 @@ name: Newspaper sections (which paper carries which game)
 # story, lineup, scoring summary or statistics for which pro football game. Pages the archive has no text for are read
 # here with tesseract. scripts/newspaper/newspaper_sections.py is a verbatim copy; it keeps the findings (page number,
 # kind, a short quotation) and throws the newspaper text away. Nothing here decides a value.
+# With tool = tables it only finds where statistics tables stand on listed pages (newspaper_tables.py, also a verbatim copy).
 # CACHE RULE: never reads or writes the Actions cache. Inputs = public release assets (sha256-verified); outputs =
 # workflow artifacts. Guarded by tests/github/test_pfra_workflows_no_cache.py.
 
@@ -19,6 +20,12 @@ on:
         required: false
         type: string
         default: "[0]"
+      tool:
+        description: sections (which game is on which page) or tables (where a statistics table stands)
+        required: false
+        type: choice
+        options: [sections, tables]
+        default: sections
 
 permissions:
   contents: read
@@ -36,7 +43,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 10
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
     steps:
@@ -67,7 +74,14 @@ jobs:
           print("plan verified", s)
           PY
       - name: Find the sections
-        run: python scripts/newspaper/newspaper_sections.py --plan "in/$SHARD" --out out --ocr --minutes 120 --threads 4
+        env:
+          TOOL: ${{ inputs.tool }}
+        run: |
+          if [ "$TOOL" = tables ]; then
+            python scripts/newspaper/newspaper_tables.py find --plan "in/$SHARD" --out out --minutes 120 --threads 4
+          else
+            python scripts/newspaper/newspaper_sections.py --plan "in/$SHARD" --out out --ocr --minutes 120 --threads 4
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

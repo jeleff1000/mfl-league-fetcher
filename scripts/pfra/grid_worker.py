@@ -1546,6 +1546,20 @@ def ctc_scores(lp, cands):
 
 
 NAME_INK = 0.004
+FAINT = 90          # a page whose darkest ink is lighter than this is measured at its own level
+
+
+def own_level(crops) -> tuple:
+    """(share of each crop's inner pixels that are ink, darkest ink, paper) - the cut is halfway between the page's darkest ink and its
+    paper. A fixed cut (grey 130) calls every box of a faint scan empty: 768 FIS pages had no name read at all (12-27)."""
+    q = np.stack(crops); h, w = q.shape[1:3]; y, x = max(2, h // 8), max(2, w // 24); q = q[:, y:h - y - 2, x:w - x]
+    paper, dark = float(np.median(q)), float(np.percentile(q, .5))
+    return (q < dark + .5 * (paper - dark)).mean((1, 2)), dark, paper
+
+
+def full_contrast(crop, dark, paper):
+    """a faint page's crop with its ink at black and its paper at white (992 name rows: 95.0 -> 96.0% top-1)"""
+    return np.clip((crop.astype(np.float32) - dark) * 255 / max(paper - dark, 1), 0, 255).astype(np.uint8)
 
 
 def score_crops(a, names: dict, out: Path) -> int:
@@ -1790,6 +1804,10 @@ def main() -> int:
                     ma, mb = f"a{fold_of('a', game)}", f"b{fold_of('b', game)}"
                     pa, _ = read(folds[ma], imgs); pb, _ = read(folds[mb], imgs)
                     pd.DataFrame({"idx": np.arange(len(imgs)), "pa": pa, "pb": pb, "model_a": ma, "model_b": mb}).to_parquet(out / "fold_reads" / f"{key}.parquet", index=False)
+                share, dark, paper = own_level(nimgs); faint = dark >= FAINT
+                if faint:
+                    for r, v in zip(nrows, share):
+                        r["ink"] = float(v)
                 nd = pd.DataFrame(nrows)
                 nd.to_parquet(out / "names" / f"{key}.parquet")
                 np.savez_compressed(out / "names" / f"{key}.npz", imgs=np.stack(nimgs))
@@ -1798,6 +1816,8 @@ def main() -> int:
                 inked = [i for i, r in enumerate(nrows) if r["ink"] >= NAME_INK]
                 if inked and cand:
                     X = [cv2.resize(nimgs[i], (192, 48), interpolation=cv2.INTER_AREA) for i in inked]
+                    if faint:
+                        X = [full_contrast(x, dark, paper) for x in X]
                     for tag, net in names.items():
                         with torch.no_grad():
                             LP = torch.cat([net(to_tensor(X[i:i + 256])).log_softmax(-1) for i in range(0, len(X), 256)])

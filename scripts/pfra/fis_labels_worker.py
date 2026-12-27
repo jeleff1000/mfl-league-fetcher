@@ -247,11 +247,17 @@ def name_crops(img, G):
         for k, (y0, y1) in enumerate(s["rows"]):
             crop = img[y0 + 3:y1 - 2, x0 + 4:x1 + 4]
             inner = img[y0 + 8:y1 - 6, x0 + 8:x1 - 4]
-            ink = float((inner < 130).mean()) if inner.size else 0.0
-            if ink >= GW.NAME_INK and crop.size:
-                crops.append(cv2.resize(GW.norm_name(crop), (192, 48), interpolation=cv2.INTER_AREA))
-                meta.append((s["panel"], s["section"], str(k), ink))
-    return crops, meta
+            if crop.size:
+                crops.append(GW.norm_name(crop))
+                meta.append((s["panel"], s["section"], str(k), float((inner < 130).mean()) if inner.size else 0.0))
+    if not crops:
+        return crops, meta
+    share, dark, paper = GW.own_level(crops)
+    if dark >= GW.FAINT:                                    # a faint scan: ink and contrast at the page's own level (12-27)
+        crops = [GW.full_contrast(c, dark, paper) for c in crops]
+        meta = [(*m[:3], float(v)) for m, v in zip(meta, share)]
+    keep = [i for i, m in enumerate(meta) if m[3] >= GW.NAME_INK]
+    return [cv2.resize(crops[i], (192, 48), interpolation=cv2.INTER_AREA) for i in keep], [meta[i] for i in keep]
 
 
 def score_season(found, rosters, nets, out):

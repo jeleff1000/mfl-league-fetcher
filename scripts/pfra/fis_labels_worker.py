@@ -354,7 +354,7 @@ def main():
         import row_train as RT
         import torch
         rnet = RT.RowCRNN(); rnet.load_state_dict(torch.load(a.rowread, map_location="cpu")); rnet.eval()
-    rreads, found = [], {}
+    rreads, wreads, found = [], [], {}
     nets = {}
     if a.names:
         import torch
@@ -406,6 +406,10 @@ def main():
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     if rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
+                    for sec in G:                # a club sheet: the OCR words standing in each cell, a third read (12-27)
+                        n_ = len(sec["rows"])
+                        wreads += [(key, sec["panel"], sec["section"], i_, i_ >= n_, c_, t_) for i_, w_ in enumerate(sec.get("wreads") or [])
+                                   if i_ < n_ + bool(sec["totals"]) for c_, t_ in zip(sec["codes"], w_) if t_]
                     if a.namescore and m.get("game"):
                         X, rw = name_crops(img, G)
                         if X:
@@ -460,6 +464,8 @@ def main():
         pd.DataFrame(rreads, columns=["key", "panel", "section", "row", "total", "col", "lit", "conf", "y0", "x0"]
                      ).to_parquet(out / "fis_rowread.parquet", index=False)
         print("row reads", len(rreads), "cells", flush=True)
+    if wreads:
+        pd.DataFrame(wreads, columns=["key", "panel", "section", "row", "total", "col", "text"]).to_parquet(out / "fis_wordread.parquet", index=False)
     if a.namescore and found:
         score_season(found, a.namescore, nets, out)
     IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",

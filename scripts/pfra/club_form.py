@@ -508,6 +508,14 @@ def row_lines(ink, rl, xa, xb, y0, y1):
     return out, [int(np.mean(d)) for d in drawn]
 
 
+def _words_at(words, H, W, top, bot, cuts, good):
+    """what the page's OCR words say in each cell of one row: a third read of a typed number, never the recorded one"""
+    yc, xc = (words.y0 + words.y1) / 2 * H, (words.x0 + words.x1) / 2 * W
+    r = words[(yc >= top) & (yc <= bot)]
+    x = xc[r.index]
+    return ["".join(t for _x, t in sorted(zip(x[(x >= cuts[i]) & (x < cuts[i + 1])], r.text[(x >= cuts[i]) & (x < cuts[i + 1])].astype(str)))) for i in good]
+
+
 def groups(img, words, why):
     H, W = img.shape
     ts, T = tables(words, H, W, why)
@@ -557,7 +565,7 @@ def groups(img, words, why):
               and y0 <= (ya + yb) / 2 * H <= y1 + 0.02 * H]
         if cuts[0] - nx0 < 0.05 * W:
             why.append(("-", s, "no name column")); continue
-        rows, tot = [], None
+        rows, tot, wr = [], None, []
         for j, (p, q, _n) in enumerate(lines):
             c = (p + q) / 2
             half = max((q - p) / 2 + 9, 0.72 * hmed)
@@ -567,6 +575,7 @@ def groups(img, words, why):
             if bot - top < 14:
                 continue
             crop = [clean[top:bot, nx0:cuts[0]]] + [clean[top:bot, cuts[i]:cuts[i + 1]] for i in good]
+            wr.append(_words_at(words, H, W, top, bot, cuts, good))
             nink = int(ink[top + 2:bot - 2, nx0 + 6:max(nx0 + 7, cuts[0] - 4)].sum())
             is_tot = any(abs(c - y) <= 0.75 * max(hmed, 26) for y in tw)
             if not is_tot and rows and nink < 60 and _n >= 2:
@@ -585,7 +594,7 @@ def groups(img, words, why):
             why.append((side, s, "a third table of one section")); continue
         seen.add((side, s))
         heads = ["/".join(sorted(k)) for k in ([dict(t["cols"]).get(xs[i], {codes[i]}) for i in good])]
-        out.append((side, s, rows, tot, heads, [codes[i] for i in good]))
+        out.append((side, s, rows, tot, heads, [codes[i] for i in good], wr))
     return out, None
 
 
@@ -596,7 +605,8 @@ def read(img, words, net, why=None):
     g, st = groups(img, words, why)
     if not g:
         return st or "CLUB NO_SECTIONS", None, None, []
-    st, C, D, G = SS.compose_and_read(g, net, aspect=True)
-    for s in G:
+    st, C, D, G = SS.compose_and_read([t[:6] for t in g], net, aspect=True)
+    for s, t in zip(G, g):
         s["layout"] = "club"
+        s["wreads"] = t[6]                                    # per row (the totals row last), the OCR words standing in each cell
     return st, C, D, G

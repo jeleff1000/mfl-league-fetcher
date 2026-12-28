@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: "0"
+      start_tag:
+        description: Release tag holding parseq_pfra.pt of an earlier round to go on from (empty = docTR's own weights)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -67,13 +72,19 @@ jobs:
           base="https://github.com/${{ github.repository }}/releases/download/$TAG"
           for f in rec_words.parquet rec_words.json; do curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "$f" "$base/$f"; done
           python -c "import hashlib,json; assert hashlib.sha256(open('rec_words.parquet','rb').read()).hexdigest()==json.load(open('rec_words.json'))['sha256']"
+      - name: Weights of the earlier round (read-only)
+        if: inputs.start_tag != ''
+        env:
+          START: ${{ inputs.start_tag }}
+        run: curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o start.pt "https://github.com/${{ github.repository }}/releases/download/$START/parseq_pfra.pt"
       - name: Learn
         env:
+          START: ${{ inputs.start_tag }}
           LR: ${{ matrix.lr }}
           EPOCHS: ${{ inputs.epochs }}
           MINUTES: ${{ inputs.minutes }}
           LIMIT: ${{ inputs.limit }}
-        run: python scripts/pfra/pbp_rec_train.py --bundle rec_words.parquet --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --out out
+        run: python scripts/pfra/pbp_rec_train.py --bundle rec_words.parquet --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --exam 2500 ${START:+--start start.pt} --out out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

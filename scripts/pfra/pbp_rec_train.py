@@ -57,18 +57,23 @@ def exam(P, pics: list, rows: pd.DataFrame) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--bundle", required=True); ap.add_argument("--out", required=True); ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--epochs", type=int, default=3); ap.add_argument("--minutes", type=float, default=240); ap.add_argument("--bs", type=int, default=64); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--start", default="", help="weights of an earlier round (parseq_pfra.pt) to go on from"); ap.add_argument("--exam", type=int, default=0, help="words in the exam (0 = all)")
     a = ap.parse_args(); out = Path(a.out); out.mkdir(parents=True, exist_ok=True); rng = random.Random(7); torch.manual_seed(7); t0 = time.time()
     from doctr.models import recognition_predictor
     P = recognition_predictor("parseq", pretrained=True); M = P.model; vocab = set(M.vocab)
+    if a.start:
+        w = torch.load(a.start, map_location="cpu", weights_only=True); M.load_state_dict({q: v.float() if v.is_floating_point() else v for q, v in w.items()}); print("goes on from", a.start, flush=True)
     d = pd.read_parquet(a.bundle); d = d[d.text.map(lambda t: 0 < len(t) <= 30 and set(t) <= vocab)].reset_index(drop=True); pics = [picture(b) for b in d.png]
     fit = np.array([p.shape[1] / p.shape[0] < 8 for p in pics]); tr = np.flatnonzero(~d.held.values & fit); ho = np.flatnonzero(d.held.values & fit)
+    if a.exam and len(ho) > a.exam:
+        ho = np.sort(np.random.default_rng(5).choice(ho, a.exam, replace=False))
     if a.limit:
         tr, ho = tr[: a.limit], ho[: a.limit]
     print(len(tr), "to learn from,", len(ho), "held out", d.why[tr].value_counts().to_dict(), "threads", torch.get_num_threads(), flush=True)
     hp, hr = [pics[i] for i in ho], d.loc[ho, ["key", "game", "season", "why", "read", "text"]]
     score = lambda r: float(np.mean([g.ok.mean() for _, g in r.groupby("why") if len(g) >= 20] or [0]))  # noqa: E731
     r0 = exam(P, hp, hr); best, log = score(r0), [dict(step=0, score=score(r0))]; hr["before"] = r0.got
-    hard = d.why.isin(["word", "name", "gain", "opening"]).values; order0 = [i for i in tr for _ in range(2 if hard[i] else 1)]
+    hard = d.why.isin(["word", "name", "gain", "opening"]).values & (not a.start); order0 = [i for i in tr for _ in range(2 if hard[i] else 1)]
     steps = a.epochs * (len(order0) // a.bs); opt = torch.optim.AdamW(M.parameters(), lr=a.lr, weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=max(2, steps), pct_start=.1); n, run, stop = 0, [], False
     for ep in range(a.epochs):

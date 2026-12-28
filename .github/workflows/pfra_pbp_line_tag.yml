@@ -1,0 +1,78 @@
+name: PFRA typed play-by-play line tagging
+
+# Runs the trained line reader (pfra_pbp_line_train.yml) over stored page lines (scripts/pfra/pbp_line_tag.py).
+# CACHE RULE: never reads or writes the Actions cache. Inputs = public release assets; output = artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lines_tag:
+        description: Release tag holding lines.parquet (doc, page, line, text)
+        required: true
+        type: string
+      model_run:
+        description: Run id of the training that made the model
+        required: true
+        type: string
+      models:
+        description: JSON list of model names (artifact pbpline-<name>)
+        required: true
+        type: string
+      parts:
+        description: 'JSON list of parts, e.g. ["0/2","1/2"]'
+        required: false
+        type: string
+        default: '["0/2","1/2"]'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        model: ${{ fromJSON(inputs.models) }}
+        part: ${{ fromJSON(inputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install -q --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q --no-cache-dir numpy pandas pyarrow transformers
+      - name: Fetch lines and model (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINES: ${{ inputs.lines_tag }}
+          RUN: ${{ inputs.model_run }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o lines.parquet "https://github.com/${{ github.repository }}/releases/download/$LINES/lines.parquet"
+          gh run download "$RUN" --repo "${{ github.repository }}" -n "pbpline-$MODEL" -D model
+      - name: Tag
+        env:
+          PART: ${{ matrix.part }}
+        run: python scripts/pfra/pbp_line_tag.py --lines lines.parquet --model model/model --part "${PART%/*}" --of "${PART#*/}" --out out
+      - name: Name the output
+        id: name
+        env:
+          PART: ${{ matrix.part }}
+        run: echo "part=${PART%/*}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbptags-${{ matrix.model }}-${{ steps.name.outputs.part }}
+          path: out/
+          retention-days: 14

@@ -1415,7 +1415,7 @@ def test_query_rw_retries_pool_reopen_file_handle_conflict(client, monkeypatch):
 
     resp = client.post(
         "/query-rw",
-        json={"sql": "INSERT INTO public.matchup VALUES (2024, 4, 'Frank')"},
+        json={"sql": "INSERT INTO public.matchup VALUES (2024, 4, 'Frank'); CHECKPOINT"},
         headers={"Authorization": "Bearer test-admin"},
     )
 
@@ -1443,7 +1443,7 @@ def test_query_rw_uses_lightweight_pool_reopen_without_full_schema_init(client, 
 
     resp = client.post(
         "/query-rw",
-        json={"sql": "INSERT INTO public.matchup VALUES (2024, 5, 'Lightweight')"},
+        json={"sql": "INSERT INTO public.matchup VALUES (2024, 5, 'Lightweight'); CHECKPOINT"},
         headers={"Authorization": "Bearer test-admin"},
     )
 

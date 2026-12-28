@@ -154,23 +154,83 @@ def test_import_receipt_commits_while_site_reads_keep_running(client, monkeypatc
 def test_online_receipt_survives_a_later_close_and_reopen(client):  # noqa: F811
     _seed_receipt(client)
     assert _write(client, "___leagues", _RECEIPT).status_code == 200
-    # Any other admin write still closes and reopens the league file.
-    assert _write(client, "___leagues", "CREATE TABLE public.reopen_canary (i INTEGER)").status_code == 200
+    # An explicit checkpoint still closes and reopens the league file.
+    assert _write(client, "___leagues", "CHECKPOINT").status_code == 200
     saved = _read(client, "SELECT result_json FROM merge_admin.league_delta_merge_state WHERE bundle_id = 'b1'")
     assert saved.json() == [{"result_json": '{"note":"a;b DROP"}'}]
 
 
-@pytest.mark.parametrize("database,sql", [
-    ("___ops", _RECEIPT),
-    ("___leagues", _RECEIPT + "; DELETE FROM public.matchup"),
-    ("___leagues", _RECEIPT + "; CHECKPOINT"),
-    ("___leagues", "UPDATE merge_admin.league_publish_generations SET generation = 1"),
-    ("___leagues", "UPDATE public.matchup SET manager = 'merge_admin.league_delta_merge_state SET'"),
-    ("___leagues", "DELETE FROM merge_admin.league_delta_merge_state"),
-    ("___leagues", "ALTER TABLE merge_admin.league_delta_merge_state ADD COLUMN x INTEGER"),
-])
-def test_only_a_single_receipt_update_skips_the_drain(database, sql):
+# What the site sends when an owner saves league settings (settings-tables.ts,
+# league-rules, keeper-config/apply and manager-settings routes).
+_SETTINGS_SAVES = [
+    "CREATE TABLE IF NOT EXISTS ___leagues.public.league_rules (db_name VARCHAR, sacko_mode VARCHAR, "
+    "faab_budget DOUBLE, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);\n"
+    "CREATE TABLE IF NOT EXISTS ___leagues.public.league_context (db_name VARCHAR, league_name VARCHAR);\n"
+    "ALTER TABLE ___leagues.public.league_context ADD COLUMN IF NOT EXISTS is_private BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE ___leagues.public.league_rules ALTER COLUMN faab_budget SET DATA TYPE DOUBLE",
+    "BEGIN TRANSACTION;\nDELETE FROM ___leagues.public.league_rules WHERE db_name = 'a';\n"
+    "INSERT INTO ___leagues.public.league_rules (db_name, sacko_mode, updated_at) "
+    "VALUES ('a', 'last; CHECKPOINT', CAST(CURRENT_TIMESTAMP AS TIMESTAMP));\nCOMMIT",
+    "BEGIN TRANSACTION;\n-- rename a manager\nUPDATE ___leagues.public.matchup SET manager = 'Bobby' "
+    "WHERE manager = 'Bob';\nUPDATE ___leagues.public.matchup SET manager = 'Bob' WHERE manager = 'Bobby';\nCOMMIT",
+]
+
+
+def test_settings_saves_never_interrupt_site_reads(client, monkeypatch):  # noqa: F811
     import main
 
-    assert main._is_import_receipt_update(_RECEIPT, "___leagues") is True
-    assert main._is_import_receipt_update(sql, database) is False
+    closes, answers, failures = [], [], []
+    stop, real_close = threading.Event(), main.db.close_all
+    monkeypatch.setattr(main.db, "close_all", lambda: (closes.append(1), real_close()))
+
+    def browse():
+        while not stop.is_set():
+            response = _read(client, "SELECT COUNT(*) AS n, COUNT(DISTINCT manager) AS m FROM public.matchup")
+            (answers if response.status_code == 200 else failures).append(response.json())
+
+    browsers = [threading.Thread(target=browse) for _ in range(2)]  # The test pool has two connections.
+    for thread in browsers:
+        thread.start()
+    try:
+        for _ in range(4):
+            for sql in _SETTINGS_SAVES:
+                saved = _write(client, "___leagues", sql)
+                assert saved.status_code == 200, saved.text
+    finally:
+        stop.set()
+        for thread in browsers:
+            thread.join(30)
+    assert closes == [] and failures == []
+    assert len(answers) > 10
+    # A rename and its undo commit together, so no page ever sees half of one.
+    assert {(row["n"], row["m"]) for rows in answers for row in rows} == {(2, 2)}
+    rules = _read(client, "SELECT db_name, sacko_mode FROM public.league_rules")
+    assert rules.json() == [{"db_name": "a", "sacko_mode": "last; CHECKPOINT"}]
+
+
+def test_a_failed_settings_save_changes_nothing(client):  # noqa: F811
+    with pytest.raises(Exception, match="no_such_table"):
+        _write(client, "___leagues", "BEGIN TRANSACTION; DELETE FROM public.matchup; "
+                                     "INSERT INTO public.no_such_table VALUES (1); COMMIT")
+    assert _read(client, "SELECT COUNT(*) AS n FROM public.matchup").json() == [{"n": 2}]
+    assert client.get("/ready").json()["ready"] is True
+    assert _write(client, "___leagues", "INSERT INTO public.matchup VALUES (2024, 3, 'Eve')").status_code == 200
+
+
+@pytest.mark.parametrize("database,sql,online", [
+    ("___leagues", _RECEIPT, True),
+    *[("___leagues", sql, True) for sql in _SETTINGS_SAVES],
+    ("___leagues", _RECEIPT + "; CHECKPOINT", False),
+    ("___leagues", "FORCE CHECKPOINT", False),
+    ("___leagues", "VACUUM", False),
+    ("___leagues", "SET memory_limit = '1GB'", False),
+    ("___leagues", "ATTACH 'x.duckdb' AS x; INSERT INTO public.matchup SELECT * FROM x.t", False),
+    ("___leagues", "/* note */ PRAGMA database_size", False),
+    ("___leagues", " ; ", False),
+    ("___ops", _RECEIPT, False),
+    ("___ops_nfl", "UPDATE t SET a = 1", False),
+])
+def test_only_file_and_connection_statements_still_drain_reads(database, sql, online):
+    import main
+
+    assert main._league_write_stays_online(sql, database) is online

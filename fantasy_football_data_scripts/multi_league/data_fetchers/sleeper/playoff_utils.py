@@ -215,6 +215,24 @@ def resolve_playoff_structure(
     }
 
 
+def sleeper_final_week(league: dict[str, Any]) -> int | None:
+    """Return the last week this Sleeper league plays (its ``end_week``).
+
+    ``last_scored_leg`` is the current week until Sleeper marks the league
+    complete. Mid-playoffs it made the season look finished, so the bracket
+    step named the current round the championship and flagged its games as
+    title games (all six live Sleeper playoff leagues, 2026 wk14-15).
+    """
+    settings = league.get("settings") or {}
+    complete = str(league.get("status") or "").strip().lower() == "complete"
+    structure = resolve_playoff_structure(settings, season_complete=complete)
+    last_scored = int(structure["last_scored_leg"] or 0)
+    bracket_end = int(structure["playoff_week_end"] or 0)
+    if complete:
+        return last_scored or bracket_end or None
+    return max(last_scored, bracket_end) or None
+
+
 def normalize_bracket_placement(raw_placement: Any) -> int | None:
     """Return an integer bracket placement value when Sleeper provides one."""
     try:

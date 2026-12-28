@@ -1017,6 +1017,15 @@ def main(argv: list[str] | None = None) -> int:
             _write_receipt(receipt, args.json_out)
             return 0
         receipt["league_id"] = str(active_league["league_id"])
+        from multi_league.core.league_refresh import clip_weeks_to_league_season
+        from multi_league.core.league_update_plan import clip_plan_to_league_season
+        from multi_league.data_fetchers.sleeper.playoff_utils import sleeper_final_week
+
+        final_week = sleeper_final_week(active_league)
+        refresh_weeks = clip_weeks_to_league_season(refresh_weeks, final_week=final_week)
+        persisted_plan = clip_plan_to_league_season(persisted_plan, final_week=final_week)
+        receipt["refresh_weeks"] = refresh_weeks
+        receipt["league_final_week"] = final_week
         source_frames, base_generation = _capture_update_source_frames(
             reader,
             db_name=args.db,

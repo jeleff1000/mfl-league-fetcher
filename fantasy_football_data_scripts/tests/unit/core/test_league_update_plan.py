@@ -603,3 +603,27 @@ def test_ui_run_rejects_a_blank_legacy_manifest():
             active_season=2026,
             expected_observed_digest="claimed-by-ui",
         )
+
+
+def test_plan_keeps_only_the_weeks_the_league_itself_plays():
+    """ball_staters ends in week 16; the probe's look-ahead put week 17 in its plan and failed the Update."""
+    from multi_league.core.league_update_plan import PersistedRefreshPlan, clip_plan_to_league_season
+
+    before = manifest(nfl=(resource("nfl", "game", "2026:16:BUF@MIA", "a"),))
+    after = manifest(nfl=(
+        resource("nfl", "game", "2026:16:BUF@MIA", "a"),
+        resource("nfl", "game", "2026:17:BUF@MIA", "b"),
+        resource("nfl", "game", "2025:18:BUF@MIA", "corrected"),
+    ))
+    plan = build_refresh_plan(after, before, [(2025, 18), (2026, 15), (2026, 16)])
+    persisted = PersistedRefreshPlan(plan, after, before, manifest_digest(after), manifest_digest(before))
+    assert 17 in persisted.weeks
+
+    clipped = clip_plan_to_league_season(persisted, final_week=16)
+    weeks = dict(clipped.weeks_by_season)
+    assert all(week <= 16 for week in clipped.weeks)
+    assert all(week <= 16 for week in weeks[2026])
+    assert weeks[2025] == dict(plan.weeks_by_season)[2025]  # other seasons keep their own weeks
+    assert clip_plan_to_league_season(persisted, final_week=18) == persisted
+    assert clip_plan_to_league_season(persisted, final_week=None) is persisted
+    assert clip_plan_to_league_season(None, final_week=16) is None

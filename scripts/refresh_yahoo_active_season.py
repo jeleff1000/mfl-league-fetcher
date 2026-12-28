@@ -2875,6 +2875,14 @@ def main(argv: list[str] | None = None) -> int:
             receipt["phase_seconds"] = timer.finish()
             write_refresh_receipt(receipt, args.json_out)
             return 0
+        from multi_league.core.league_refresh import clip_weeks_to_league_season
+        from multi_league.core.league_update_plan import clip_plan_to_league_season
+
+        final_week = (active_raw_settings.get("metadata") or {}).get("end_week")
+        refresh_weeks = clip_weeks_to_league_season(refresh_weeks, final_week=final_week)
+        persisted_plan = clip_plan_to_league_season(persisted_plan, final_week=final_week)
+        receipt["refresh_weeks"] = refresh_weeks
+        receipt["league_final_week"] = final_week
         from multi_league.core.homepage_refresh import _load_homepage_source_frames
 
         homepage_source_future = start_background_refresh_call(

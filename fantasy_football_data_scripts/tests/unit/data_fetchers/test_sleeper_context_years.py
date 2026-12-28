@@ -210,6 +210,35 @@ def test_latest_quick_discovery_skips_an_abandoned_past_renewal():
     assert discover_league_history(Client("2025"), "2025", latest_only=True) == {"2025": "2025"}
 
 
+@pytest.mark.parametrize(("nfl_state", "status", "renewal", "expected"), [
+    ({"season": "2026", "season_type": "post"}, "pre_draft", True, "2026"),  # January renewal
+    ({"season": "2027", "season_type": "off"}, "pre_draft", True, "2026"),   # spring, Sleeper's year has flipped
+    ({"season": "2027", "season_type": "pre"}, "pre_draft", True, "2027"),   # August: this is the season now
+    ({"season": "2027", "season_type": "off"}, "in_season", True, "2027"),   # dynasty rookie draft is done
+    ({"season": "2026", "season_type": "post"}, "pre_draft", False, "2027"), # brand-new league, nothing behind it
+])
+def test_latest_quick_discovery_uses_the_played_season_behind_an_undrafted_renewal(
+    nfl_state, status, renewal, expected,
+):
+    class Client:
+        def get_league(self, league_id):
+            head = league_id == "2027"
+            return {"league_id": league_id, "season": league_id, "sport": "nfl",
+                    "status": status if head else "complete",
+                    "previous_league_id": "2026" if head and renewal else "0"}
+
+        def get_nfl_state(self):
+            return nfl_state
+
+        def get_league_drafts(self, league_id):
+            return [{"status": "pre_draft" if league_id == "2027" else "complete"}]
+
+        def get_league_matchups(self, league_id, week):
+            return [] if league_id == "2027" else [{"roster_id": 1}]
+
+    assert discover_league_history(Client(), "2027", latest_only=True) == {expected: expected}
+
+
 def test_latest_quick_discovery_still_rejects_missing_requested_head():
     class Client:
         def get_league(self, league_id):

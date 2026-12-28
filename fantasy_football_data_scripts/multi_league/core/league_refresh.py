@@ -801,6 +801,22 @@ def refresh_weeks_for_run(
     return weeks
 
 
+def clip_weeks_to_league_season(weeks: Iterable[int | str], *, final_week: int | None) -> list[int]:
+    """Keep only weeks the league itself plays; a post-season Update keeps its last week.
+
+    NFL week 18 (and week 17 for a league that ends in 16) is not a league week.
+    Sleeper still lists rosters with points there and ESPN has no matchup period,
+    so one such week either failed the Update or would have stored a week the
+    league never played. Draft, trade or name changes after the championship
+    are still real work, anchored on the final week.
+    """
+    requested = sorted({week for value in weeks if (week := _positive_int(value)) is not None})
+    last = _positive_int(final_week)
+    if last is None or not requested:
+        return requested
+    return [week for week in requested if week <= last] or [last]
+
+
 def _positive_int(value: object) -> int | None:
     try:
         parsed = int(value)

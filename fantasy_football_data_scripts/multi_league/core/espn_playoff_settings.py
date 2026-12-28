@@ -65,6 +65,37 @@ def espn_matchup_periods_for_weeks(matchup_periods: Any, weeks: list[int]) -> di
     return resolved
 
 
+def espn_final_scoring_week(matchup_periods: Any) -> int | None:
+    """Return the last NFL week in ESPN's native matchup map (the league's final week)."""
+    weeks = [week for period in normalize_espn_matchup_periods(matchup_periods).values() for week in period]
+    return max(weeks) if weeks else None
+
+
+def espn_live_matchup_boundary(
+    current_matchup_period: Any,
+    *,
+    matchup_periods: Any = None,
+    latest_scoring_period: Any = None,
+) -> int | None:
+    """Return the first matchup period ESPN has not finished yet.
+
+    During the season that is ``currentMatchupPeriod``. ESPN never advances it
+    past the championship: finished 2025 leagues still report their last period
+    as current while ``latestScoringPeriod`` has moved on to 19. Read alone, the
+    championship week would look live forever and an Update would never publish
+    it, so once scoring is past the league's final week the boundary moves to
+    one after the last period.
+    """
+    current = _to_int_or_none(current_matchup_period)
+    if current is None or current < 1:
+        return None
+    final_week = espn_final_scoring_week(matchup_periods)
+    latest = _to_int_or_none(latest_scoring_period)
+    if final_week is not None and latest is not None and latest > final_week:
+        return max(current, max(normalize_espn_matchup_periods(matchup_periods)) + 1)
+    return current
+
+
 def _playoff_round_type(round_lengths: list[int]) -> int:
     """Canonical round type: 0 single-week, 1 all multi-week, 2 championship-only."""
     if not round_lengths or max(round_lengths) <= 1:

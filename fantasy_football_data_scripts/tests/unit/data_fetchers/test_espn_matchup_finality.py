@@ -245,3 +245,33 @@ def test_refresh_playoff_start_keeps_week_15_regular_season(provider, archive, m
 
     assert frame["is_playoffs"].astype(int).tolist() == [0, 0]
     assert frame["is_consolation"].astype(int).tolist() == [0, 0]
+
+
+@pytest.mark.parametrize(("current", "latest", "periods", "expected"), [
+    (16, 16, {str(w): [w] for w in range(1, 17)}, 16),                         # championship being played
+    (16, 17, {str(w): [w] for w in range(1, 17)}, 17),                         # week 16 final is over
+    (17, 19, {str(w): [w] for w in range(1, 18)}, 18),                         # finished 2025 league
+    (15, 17, {**{str(w): [w] for w in range(1, 15)}, "15": [15, 16]}, 16),     # two-week final is over
+    (15, 16, {**{str(w): [w] for w in range(1, 15)}, "15": [15, 16]}, 15),     # second leg being played
+    (9, 9, {str(w): [w] for w in range(1, 18)}, 9),
+    (9, 12, None, 9),                                                          # no map: ESPN's own value
+    (0, 19, {"1": [1]}, None),
+])
+def test_season_boundary_moves_past_the_championship_once_it_is_scored(current, latest, periods, expected):
+    """ESPN never advances currentMatchupPeriod past the last round, so the title game looked live forever."""
+    from multi_league.core.espn_playoff_settings import espn_live_matchup_boundary
+
+    assert espn_live_matchup_boundary(
+        current, matchup_periods=periods, latest_scoring_period=latest,
+    ) == expected
+
+
+def test_championship_week_is_complete_only_after_espn_scores_past_it():
+    periods = {str(week): [week] for week in range(1, 17)}
+    league = SimpleNamespace(
+        currentMatchupPeriod=16, nfl_week=16, settings=SimpleNamespace(matchup_periods=periods),
+    )
+    assert espn_matchups._espn_week_period_complete(league, 15) is True
+    assert espn_matchups._espn_week_period_complete(league, 16) is False
+    league.nfl_week = 17
+    assert espn_matchups._espn_week_period_complete(league, 16) is True

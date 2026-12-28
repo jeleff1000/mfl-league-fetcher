@@ -50,6 +50,29 @@ class PersistedRefreshPlan:
         return getattr(self.plan, name)
 
 
+def clip_plan_to_league_season(
+    plan: PersistedRefreshPlan | None, *, final_week: int | None,
+) -> PersistedRefreshPlan | None:
+    """Drop planned active-season weeks after the league's own final week.
+
+    The NFL plays 18 weeks and the freshness probe looks one week ahead, but
+    most leagues end in week 16 or 17. A week after the championship holds no
+    league data: it can be neither fetched nor missing.
+    """
+    if plan is None or not final_week or int(final_week) < 1:
+        return plan
+    last = int(final_week)
+    season = plan.plan.active_season
+    return replace(plan, plan=replace(
+        plan.plan,
+        weeks=tuple(week for week in plan.plan.weeks if week <= last),
+        weeks_by_season=tuple(
+            (year, tuple(week for week in weeks if year != season or week <= last))
+            for year, weeks in plan.plan.weeks_by_season
+        ),
+    ))
+
+
 class PersistedManifestError(RuntimeError):
     """Persisted source manifests cannot prove the dispatched snapshot."""
 

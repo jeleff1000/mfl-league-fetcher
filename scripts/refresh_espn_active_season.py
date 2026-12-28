@@ -37,7 +37,10 @@ def _sql_literal(value: object) -> str:
 
 
 def _espn_current_matchup_period(league: Any) -> int | None:
-    """Return ESPN's provider-owned live matchup boundary, if usable."""
+    """Return ESPN's live matchup boundary, moved past the last period once the season ends."""
+    from multi_league.core.espn_playoff_settings import espn_live_matchup_boundary
+
+    mapping = getattr(getattr(league, "settings", None), "matchup_periods", None)
     for attribute in ("currentMatchupPeriod", "current_week"):
         raw_value = getattr(league, attribute, None)
         try:
@@ -46,9 +49,10 @@ def _espn_current_matchup_period(league: Any) -> int | None:
             continue
         if value > 0:
             if attribute == "current_week":
-                mapping = getattr(getattr(league, "settings", None), "matchup_periods", None)
-                return _espn_matchup_periods_for_weeks(mapping, [value])[value]
-            return value
+                value = _espn_matchup_periods_for_weeks(mapping, [value])[value]
+            return espn_live_matchup_boundary(
+                value, matchup_periods=mapping, latest_scoring_period=getattr(league, "nfl_week", None),
+            )
     return None
 
 
@@ -1170,6 +1174,17 @@ def main(argv: list[str] | None = None) -> int:
             # otherwise correctly restored historical source rows appear new.
             preservation_before = preservation_witnesses
             ctx, context_path, client, league = context_future.result()
+            from multi_league.core.espn_playoff_settings import espn_final_scoring_week
+            from multi_league.core.league_refresh import clip_weeks_to_league_season
+            from multi_league.core.league_update_plan import clip_plan_to_league_season
+
+            final_week = espn_final_scoring_week(
+                getattr(getattr(league, "settings", None), "matchup_periods", None)
+            )
+            refresh_weeks = clip_weeks_to_league_season(refresh_weeks, final_week=final_week)
+            persisted_plan = clip_plan_to_league_season(persisted_plan, final_week=final_week)
+            receipt["refresh_weeks"] = refresh_weeks
+            receipt["league_final_week"] = final_week
             timer.mark("local_hydration")
             from multi_league.transformations.draft.sql_draft_enrichments import (
                 prefetch_global_draft_score_baseline_for,

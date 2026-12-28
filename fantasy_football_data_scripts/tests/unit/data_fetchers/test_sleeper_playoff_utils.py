@@ -1045,3 +1045,13 @@ def test_live_playoffs_end_week_is_the_brackets_last_week_not_the_current_week()
     league["settings"] = {**league["settings"], "last_scored_leg": 17}
     done = fetch_sleeper_settings(_FakeSleeperClient(league), "done", year=2026)
     assert done["end_week"] == 17  # a finished season still ends on its last scored week
+
+
+def test_final_week_of_a_league_that_ends_before_the_nfl_does():
+    """Live 2026-12-28: finished leagues stop counting at their last round (leg may read 17)."""
+    from multi_league.data_fetchers.sleeper.playoff_utils import sleeper_final_week
+
+    settings = {"playoff_teams": 4, "playoff_week_start": 15, "playoff_round_type": 0}
+    assert sleeper_final_week({"status": "post_season", "settings": {**settings, "last_scored_leg": 15}}) == 16
+    assert sleeper_final_week({"status": "complete", "settings": {**settings, "last_scored_leg": 16, "leg": 17}}) == 16
+    assert sleeper_final_week({"status": "pre_draft", "settings": {}}) == 17

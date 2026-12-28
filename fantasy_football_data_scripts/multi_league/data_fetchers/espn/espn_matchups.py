@@ -228,12 +228,19 @@ def _fetch_raw_scoring_week_schedule(client, league, year: int, week: int):
 
 def _espn_week_period_complete(league, week: int) -> bool:
     """Whether ESPN's current matchup period is already past this week's native period."""
-    from multi_league.core.espn_playoff_settings import espn_matchup_periods_for_weeks
+    from multi_league.core.espn_playoff_settings import (
+        espn_live_matchup_boundary,
+        espn_matchup_periods_for_weeks,
+    )
     from multi_league.core.league_refresh import RefreshScopeError
 
     try:
-        current = int(getattr(league, "currentMatchupPeriod", None) or 0)
         mapping = getattr(getattr(league, "settings", None), "matchup_periods", None)
+        current = espn_live_matchup_boundary(
+            getattr(league, "currentMatchupPeriod", None),
+            matchup_periods=mapping,
+            latest_scoring_period=getattr(league, "nfl_week", None),
+        ) or 0
         native = int(espn_matchup_periods_for_weeks(mapping, [int(week)])[int(week)])
     except (TypeError, ValueError, KeyError, RefreshScopeError):
         return False

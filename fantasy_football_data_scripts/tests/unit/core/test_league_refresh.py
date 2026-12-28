@@ -3665,3 +3665,16 @@ def test_full_active_season_qa_lane_adds_every_finalized_week_to_the_plan():
     assert refresh_weeks_for_run(**kwargs) == [10, 11]
     assert refresh_weeks_for_run(**kwargs, full_active_season=True) == [1, 2, 3, 10, 11, 12]
     assert refresh_weeks_for_run(**kwargs, through_week=10, full_active_season=True) == [1, 2, 3, 10]
+
+
+@pytest.mark.parametrize(("weeks", "final_week", "expected"), [
+    ([15, 16, 17], 16, [15, 16]),       # week 17 look-ahead of a league that ends in 16
+    ([16, 17, 18], 17, [16, 17]),       # NFL week 18 is nobody's league week
+    ([18], 17, [17]),                   # after the final: name / draft changes anchor on the last week
+    ([17], None, [17]),                 # unknown end: change nothing
+    ([], 17, []),
+])
+def test_refresh_weeks_stop_at_the_leagues_own_final_week(weeks, final_week, expected):
+    from multi_league.core.league_refresh import clip_weeks_to_league_season
+
+    assert clip_weeks_to_league_season(weeks, final_week=final_week) == expected

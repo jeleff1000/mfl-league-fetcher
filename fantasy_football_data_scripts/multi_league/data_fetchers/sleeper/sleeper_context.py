@@ -719,6 +719,26 @@ def _abandoned_past_season(client: "SleeperAPIClient", league: dict, league_id: 
         return False
 
 
+def _undrafted_next_season(client: "SleeperAPIClient", league: dict) -> bool:
+    """A renewal for a season the NFL has not started, before anyone drafted.
+
+    Sleeper opens next year's leagues in January. Such a renewal has no draft,
+    rosters or games, so a quick import of it alone built an empty site while
+    the season just played sat one link behind it. Any doubt keeps the league.
+    """
+    if str(league.get("status") or "").strip().lower() != "pre_draft":
+        return False
+    if str(league.get("previous_league_id") or "").strip() in {"", "0"}:
+        return False
+    try:
+        state = client.get_nfl_state() or {}
+        season, nfl_season = int(league["season"]), int(str(state.get("season") or ""))
+    except Exception:
+        return False
+    offseason = str(state.get("season_type") or "").strip().lower() == "off"
+    return season > nfl_season or (season == nfl_season and offseason)
+
+
 def discover_league_history(
     client: "SleeperAPIClient", league_id: str, skip_empty_seasons: bool = True,
     *, latest_only: bool = False,
@@ -781,6 +801,9 @@ def discover_league_history(
             # e.g. xbox: a 2025 renewal nobody drafted. The league's latest
             # real season is the one before it.
             print(f"  [HISTORY] Skipping abandoned season {season} (league_id={current_id}) - never drafted, no matchups")
+            league_ids.pop(str(season), None)
+        elif latest_only and _undrafted_next_season(client, league):
+            print(f"  [HISTORY] Season {season} has not drafted yet (league_id={current_id}) - using the season before it")
             league_ids.pop(str(season), None)
         elif latest_only:
             break

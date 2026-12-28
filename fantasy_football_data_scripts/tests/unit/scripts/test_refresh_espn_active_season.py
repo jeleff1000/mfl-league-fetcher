@@ -74,6 +74,19 @@ def test_current_espn_period_comes_from_provider_not_requested_week_ceiling():
     assert _espn_current_matchup_period(league) == 3
 
 
+def test_finished_espn_season_moves_the_live_period_past_the_championship():
+    """Finished leagues keep reporting their last period as current; its final must still publish."""
+    from refresh_espn_active_season import _espn_current_matchup_period
+
+    league = SimpleNamespace(
+        currentMatchupPeriod=16, nfl_week=16,
+        settings=SimpleNamespace(matchup_periods={str(week): [week] for week in range(1, 17)}),
+    )
+    assert _espn_current_matchup_period(league) == 16
+    league.nfl_week = 17
+    assert _espn_current_matchup_period(league) == 17
+
+
 def test_espn_scoring_week_fallback_is_mapped_to_native_live_period():
     from refresh_espn_active_season import _espn_current_matchup_period
 

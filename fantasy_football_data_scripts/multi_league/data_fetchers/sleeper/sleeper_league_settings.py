@@ -30,7 +30,7 @@ _verbose = "--verbose" in sys.argv
 
 from .sleeper_api_client import SleeperAPIClient
 from .sleeper_context import SleeperContext
-from .playoff_utils import resolve_playoff_structure
+from .playoff_utils import resolve_playoff_structure, sleeper_final_week
 
 logger = logging.getLogger(__name__)
 
@@ -121,15 +121,7 @@ def fetch_sleeper_settings(client: SleeperAPIClient, league_id: str, year: int |
     else:
         bye_teams = 0
 
-    # Calculate end_week from playoff bracket structure
-    # (playoff_rounds already calculated above for validation)
-    end_week = last_scored_leg if last_scored_leg else playoff_structure["playoff_week_end"]
-    # last_scored_leg is the current week until Sleeper marks the league
-    # complete. Mid-playoffs it made the season look finished, so the bracket
-    # step named the current round the championship and flagged its games as
-    # title games (all six live Sleeper playoff leagues, 2026 wk14-15).
-    if not league_is_complete and playoff_structure["playoff_week_end"]:
-        end_week = max(int(last_scored_leg or 0), int(playoff_structure["playoff_week_end"]))
+    end_week = sleeper_final_week(league)
 
     # Regular season weeks = playoff_start_week - start_week
     regular_season_weeks = playoff_week_start - start_week

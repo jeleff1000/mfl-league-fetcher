@@ -12,7 +12,7 @@ import logging
 from typing import Any
 
 import pandas as pd
-from multi_league.core.espn_playoff_settings import espn_matchup_periods_for_weeks
+from multi_league.core.espn_playoff_settings import espn_live_matchup_boundary, espn_matchup_periods_for_weeks
 
 logger = logging.getLogger(__name__)
 
@@ -191,11 +191,16 @@ def fetch_espn_schedule(ctx: "ESPNContext", year: int) -> pd.DataFrame | None:
         raw = client.get_raw_league(year, ["mSettings", "mTeam", "mScoreboard", "mMatchupScore"])
         schedule_settings = (raw.get("settings") or {}).get("scheduleSettings") or {}
         regular_season_end = int(schedule_settings.get("matchupPeriodCount") or regular_season_end)
+        status = raw.get("status") or {}
         return full_espn_schedule_frame(
             ctx=ctx, raw_schedule=raw.get("schedule") or [], year=year,
             regular_season_weeks=regular_season_end,
             expected_team_ids=tuple(str(team["id"]) for team in raw.get("teams") or []),
-            current_matchup_period=(raw.get("status") or {}).get("currentMatchupPeriod"),
+            current_matchup_period=espn_live_matchup_boundary(
+                status.get("currentMatchupPeriod"),
+                matchup_periods=schedule_settings.get("matchupPeriods"),
+                latest_scoring_period=status.get("latestScoringPeriod"),
+            ),
             matchup_periods=schedule_settings.get("matchupPeriods"),
         )
 

@@ -326,7 +326,7 @@ def vote(net, crops):
     votes = {}
     rest = {}
     for k, c in crops.items():
-        if lone_stroke(c):
+        if lone_stroke(c) and not getattr(net, "strokes", False):      # a reader that knows strokes reads them itself (white_paper.Learned)
             votes[k] = ["1", "1", "1"]
         elif k[1] >= 0 and lone_dash(c):
             votes[k] = ["-", "-", "-"]

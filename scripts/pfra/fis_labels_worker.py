@@ -21,6 +21,7 @@ panel, section, col, check, cells), fis_status.json (key -> OK | NO_SECTIONS n |
 """
 import argparse
 import json
+import shutil
 import sys
 import tarfile
 from pathlib import Path
@@ -36,7 +37,7 @@ try:
 except ImportError:          # the fleet: def_worker.py is the verbatim copy of fis_grid/def_read.py
     import def_worker as DR  # noqa: E402
 
-VER = "f17"    # f17 (12-26, WO 4a S4B ADOPTED): score sheets read without and with the TOTALS fallback (the last ruled band of a team's last sub-table when OCR misses TOTAL), the fallback kept only where every table it gave a totals row has a column adding up - pilot S4B vs baseline B4A on the 720 score-sheet pages: proven + solved columns 8,948 -> 9,660, proven share of checkable columns 73.0 -> 73.9% (pre-1960 63.9 -> 64.8%), baseline-proven columns lost 1; `--pilot NOS4B` restores the old read; f16 (12-26, F51): the 1964-67 titled printing - each section's own divider and intervals sided by their midpoints (the page divider stops at every title, so W / 2 cut the right table's PLAYER interval: '3 value intervals for 5'), and unnamed header runs above / below the named ones take the printing's order (page 2's PASS RECEIVING title sits on the top line). Pilot F51 vs a same-code baseline B15 on 587 1960s pages: sections 4,552 -> 5,438, values 37,422 -> 48,773, proven + solved columns 2,726 -> 2,788 (baseline-proven lost 0, their values changed 0); new sections' values = another document's landed copy 86.7% (646 pairs; the baseline's sections 60.4%). Only pages where the titled geometry runs are re-read; f15 (12-21): the LATER printing of the score sheet in production (scoresheet_form.route: a score sheet with a centred RUSHING title -> sections by titles, columns by their own headings, rows around the written lines); pilots: 492 catalog score sheets no cover held (433 read, 59,812 values, 35,844 in verified sections, proven-column values 94.7% = a landed copy), the 73 the titled geometry read (verified-section values 2,046 -> 6,460) and the 43 the 1940s path read (110 -> 2,842); the 1940s path unchanged elsewhere (smokes identical); f14 (12-21): digit models F9 (r2 fine-tuned with supertable-labelled hard cells, run 50771576668) + r3, the column arithmetic picks, and r2 RESCUES a column the pair did not prove where its own reading proves (T3 pilot vs F9A: proven 14,842 -> 15,037, failing 1,762 -> 1,707, f12-proven columns lost 200 -> 5; Joe's yardsticks equal) (models release pfra-fis-models-r2r3f9-202612210735; workflow defaults). Exams r2 / r3 / F9: Joe's 130 keyed cards 45 / 56 / 62 right; the 50 failing columns' values 62 / 68 / 70 right. Yardstick pilot, 421 pages, F9A vs f12: proven columns 14,699 -> 14,842 (value changes +139 / -76 columns), failing 1,856 -> 1,762, Joe's truth columns 10 -> 14 right (1 wrong), keyed cards 67 -> 74 right, 65 -> 60 wrong; f13 (12-21): the OFFICIAL NFL SCORE SHEET read by scoresheet_form (sections by header words, sub-tables stacked into FIS sections) on pages whose own words say score sheet; pilot on 198 pages: 163 read, 882 columns proven / solved, 140 pages with a verified column (88 pre-1960), 390 sections with a proven column holding 8,086 player values; f12 (12-21): F15 section geometry (fis_labels: the panel window kept at the half page unless the full-height rules span >= 40% of it - a 1986 visitor panel collapsed to 54 px; registered sections placed by the panel's label y-fit when their own label was not read; a column-heading shift search). Yardstick pilot, 421 pages, F15 vs f11: sections 4,905 -> 5,020, player values 63,510 -> 64,933, proven columns 14,241 -> 14,699 (+480 / -22), Joe's truth columns 9 -> 10 right (1 wrong), keyed cards 65 -> 67 right; also pick_columns on a page with no checks (f11 ERROR on 367 near-blank pages); f11 (12-20): TWO digit readers, the column arithmetic picks (fis_labels.pick_columns: r2 where its column proves, else r3 where it proves / solves; yardstick pilot 421 pages: proven columns 13,440 -> 14,251, Joe's truth columns 0 -> 9 right of 26, keyed cards 47 -> 65 right); f10 (12-20): the AAFC 1946-49 sheets (pages the bundle marks 'aafc': form type 39) read by their REGISTERED TEMPLATE (aafc_form.py: one table a page by the whole table, two tables a page - the 1946 printing, same column map - by the header band; form dropout, row lattice, TEAM TOTALS by label / last arithmetic band past band 10) and emitted as FIS sections (f9 never shipped); f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
+VER = "f18"    # f18 (12-28, P15): score sheets (and club sheets) read by their own digit and name readers, trained on the expected values of OTHER games (expected_train.py), the general readers only where they prove a column those do not; pages of the other forms read as before; f17 (12-26, WO 4a S4B ADOPTED): score sheets read without and with the TOTALS fallback (the last ruled band of a team's last sub-table when OCR misses TOTAL), the fallback kept only where every table it gave a totals row has a column adding up - pilot S4B vs baseline B4A on the 720 score-sheet pages: proven + solved columns 8,948 -> 9,660, proven share of checkable columns 73.0 -> 73.9% (pre-1960 63.9 -> 64.8%), baseline-proven columns lost 1; `--pilot NOS4B` restores the old read; f16 (12-26, F51): the 1964-67 titled printing - each section's own divider and intervals sided by their midpoints (the page divider stops at every title, so W / 2 cut the right table's PLAYER interval: '3 value intervals for 5'), and unnamed header runs above / below the named ones take the printing's order (page 2's PASS RECEIVING title sits on the top line). Pilot F51 vs a same-code baseline B15 on 587 1960s pages: sections 4,552 -> 5,438, values 37,422 -> 48,773, proven + solved columns 2,726 -> 2,788 (baseline-proven lost 0, their values changed 0); new sections' values = another document's landed copy 86.7% (646 pairs; the baseline's sections 60.4%). Only pages where the titled geometry runs are re-read; f15 (12-21): the LATER printing of the score sheet in production (scoresheet_form.route: a score sheet with a centred RUSHING title -> sections by titles, columns by their own headings, rows around the written lines); pilots: 492 catalog score sheets no cover held (433 read, 59,812 values, 35,844 in verified sections, proven-column values 94.7% = a landed copy), the 73 the titled geometry read (verified-section values 2,046 -> 6,460) and the 43 the 1940s path read (110 -> 2,842); the 1940s path unchanged elsewhere (smokes identical); f14 (12-21): digit models F9 (r2 fine-tuned with supertable-labelled hard cells, run 50771576668) + r3, the column arithmetic picks, and r2 RESCUES a column the pair did not prove where its own reading proves (T3 pilot vs F9A: proven 14,842 -> 15,037, failing 1,762 -> 1,707, f12-proven columns lost 200 -> 5; Joe's yardsticks equal) (models release pfra-fis-models-r2r3f9-202612210735; workflow defaults). Exams r2 / r3 / F9: Joe's 130 keyed cards 45 / 56 / 62 right; the 50 failing columns' values 62 / 68 / 70 right. Yardstick pilot, 421 pages, F9A vs f12: proven columns 14,699 -> 14,842 (value changes +139 / -76 columns), failing 1,856 -> 1,762, Joe's truth columns 10 -> 14 right (1 wrong), keyed cards 67 -> 74 right, 65 -> 60 wrong; f13 (12-21): the OFFICIAL NFL SCORE SHEET read by scoresheet_form (sections by header words, sub-tables stacked into FIS sections) on pages whose own words say score sheet; pilot on 198 pages: 163 read, 882 columns proven / solved, 140 pages with a verified column (88 pre-1960), 390 sections with a proven column holding 8,086 player values; f12 (12-21): F15 section geometry (fis_labels: the panel window kept at the half page unless the full-height rules span >= 40% of it - a 1986 visitor panel collapsed to 54 px; registered sections placed by the panel's label y-fit when their own label was not read; a column-heading shift search). Yardstick pilot, 421 pages, F15 vs f11: sections 4,905 -> 5,020, player values 63,510 -> 64,933, proven columns 14,241 -> 14,699 (+480 / -22), Joe's truth columns 9 -> 10 right (1 wrong), keyed cards 65 -> 67 right; also pick_columns on a page with no checks (f11 ERROR on 367 near-blank pages); f11 (12-20): TWO digit readers, the column arithmetic picks (fis_labels.pick_columns: r2 where its column proves, else r3 where it proves / solves; yardstick pilot 421 pages: proven columns 13,440 -> 14,251, Joe's truth columns 0 -> 9 right of 26, keyed cards 47 -> 65 right); f10 (12-20): the AAFC 1946-49 sheets (pages the bundle marks 'aafc': form type 39) read by their REGISTERED TEMPLATE (aafc_form.py: one table a page by the whole table, two tables a page - the 1946 printing, same column map - by the header band; form dropout, row lattice, TEAM TOTALS by label / last arithmetic band past band 10) and emitted as FIS sections (f9 never shipped); f8 (12-20): sections the rule geometry cannot build (faint / partial rules) REGISTERED to a reference page's proven box map by the printed labels, x by the column headings, kept only under >= 2 own headings (fis_labels.geometry_registered, fis_ref_geom.json; 80 failing pages: 125 of 172 columns proven); f7 (12-20): the 1960s printing (titles across the page, PLAYER-headed tables; form types 7 / 62) read by geometry_titled where the standard geometry builds < MIN_SECTIONS; f6 (12-19): name column left rule past the panel edge + dotted column rules (fallback); f5 (12-19): heading words over the final value intervals + OCR digit-for-letter heading match; f4 (12-19): digit model r2 + name-column cut; f3 (12-19): identity on the fleet (vote + section membership, full scores) -> fis_ident; training crops; f2 (12-15) geometry fixes, fis_cols
 MIN_SECTIONS = 4
 MIN_TITLED = 2
 _GEO = Path(__file__).resolve().with_name("fis_ref_geom.json")
@@ -49,9 +50,10 @@ AAFC = AF.Template(_AAFC) if (_AAFC / "table.png").exists() else None
 TOP_PER_TEAM = 3
 
 
-def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geom_only=False):
+def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geom_only=False, own=None):
     """geom_only (--rowonly): the sections as placed, no box read (cells / checks None) - the score sheet's composed image
-    needs its first box read, so it keeps one; AAFC sheets are not re-read"""
+    needs its first box read, so it keeps one; AAFC sheets are not re-read.
+    own (P15): {family: digit reader} trained on that family's sheets of other games than this page's"""
     if geom_only and m is not None and m.get("aafc"):
         return "SKIPPED AAFC", None, None, None, []
     img = DR.render(pdf, rot)
@@ -65,24 +67,23 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geo
     W = pd.DataFrame(words, columns=["text", "x0", "y0", "x1", "y1"])
     if len(W) and SS.is_scoresheet(W):
         # f13 (F14, 12-21): the OFFICIAL NFL SCORE SHEET (the era's FIS) - its sub-tables stacked into FIS sections
+        if own and "score" in own:       # P15: the family's own reader first, the general ones only where they prove a column it does not
+            net, net2, net3 = own["score"], (net, net2, net3), None
         if "NOS4B" not in FL.PILOT:      # f17: S4B adopted (production default)
             st, C, D, G = _s4b_read(img, W, net)
         else:
             st, C, D, G = SS.read(img, W, net)
         if C is not None:
-            K = FL.checks(C)
-            if net2 is not None:
-                C2 = FL.read_cells(D, G, net2)
-                C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
-            if net3 is not None:
-                C3 = FL.read_cells(D, G, net3)
-                C, K = FL.rescue_columns(C, K, C3, FL.checks(C3))
+            C, K = _three(D, G, C, net2, net3)
             return "OK", C, K, D, G
         return st, None, None, img, []
     G = FL.geometry(img, W)
     if len(G) < MIN_SECTIONS and "CLUB" in FL.PILOT:
         alt = [pd.DataFrame(w, columns=["text", "x0", "y0", "x1", "y1"]) for w in (m or {}).get("words2") or [] if len(w)]
-        got = _best_club(img, [W] + alt, net, net2, net3)                          # the page's other OCR passes
+        if own and "club" in own:
+            got = _best_club(img, [W] + alt, own["club"], (net, net2, net3), None)
+        else:
+            got = _best_club(img, [W] + alt, net, net2, net3)                          # the page's other OCR passes
         if got is not None:
             return got
     if 2 <= len(G) < 16 and GEO:
@@ -164,6 +165,13 @@ def row_reads(img, G, rnet):
 def _three(D, G, C, net2, net3):
     """a composed image's boxes by the second and third readers, each column keeping the reading its arithmetic prefers"""
     K = FL.checks(C)
+    if isinstance(net2, tuple):         # P15: (f9, r3, r2) behind a family's own reader, which keeps every column no total proves
+        K = K.assign(model="own", other=None)
+        for tag, n in zip(("f9", "r3", "r2"), net2):
+            if n is not None:
+                C3 = FL.read_cells(D, G, n)
+                C, K = FL.rescue_columns(C, K, C3, FL.checks(C3), tag=tag)
+        return C, K
     if net2 is not None:
         C2 = FL.read_cells(D, G, net2)
         C, K = FL.pick_columns(C, K, C2, FL.checks(C2))
@@ -285,6 +293,29 @@ def score_season(found, rosters, nets, out):
         tmp.unlink()
 
 
+def _lead(nets):
+    """the name reader whose place a family's own one takes (label_identity gives it the section-membership match)"""
+    return "s0synth" if "s0synth" in nets else sorted(nets)[0]
+
+
+def score_by_family(found, rosters, nets, own, out):
+    """score_season with the pages' own name readers (P15): found's rows carry (family, fold) or None; the parts' tables are one at the end"""
+    parts, names = {}, set()
+    for key, v in found.items():
+        parts.setdefault(v[3] if len(v) > 3 else None, {})[key] = v[:3]
+    if set(parts) == {None}:
+        return score_season(parts[None], rosters, nets, out)
+    got = []
+    for i, (who, pages) in enumerate(sorted(parts.items(), key=str)):
+        d = Path(out) / f"_part{i}"; d.mkdir(); got.append(d)
+        score_season(pages, rosters, {**nets, _lead(nets): own[who[0]][who[1]][1]} if who else nets, d)
+        names |= {f.name for f in d.glob("*.parquet")}
+    for n in sorted(names):
+        pd.concat([pd.read_parquet(d / n) for d in got if (d / n).exists()], ignore_index=True).to_parquet(Path(out) / n, index=False)
+    for d in got:
+        shutil.rmtree(d)
+
+
 def name_scores(img, G, m, nets):
     """IDENTITY for the label rows (12-15: the grid reader's name match covered 11 of 52 candidate cells - the doubtful
     pages are doubtful largely because their names were not matched): every inked player-name cell of the label
@@ -352,6 +383,8 @@ def main():
                                      "reading its own arithmetic prefers (fis_labels.pick_columns)")
     ap.add_argument("--model3", help="T3 pilot: a third digit model - a column the pair did not prove takes its reading "
                                      "only where that reading proves (fis_labels.rescue_columns)")
+    ap.add_argument("--own", default="", help="P15: folder <family>/digits_<fold>.pt + names_<fold>.pt - score sheets and club sheets by their own "
+                                              "readers, each page by the one that never saw its game (white_paper.py)")
     ap.add_argument("--names", help="dir of name models (<tag>.pt: the grid worker's NCRNN) - label rows' own identity")
     ap.add_argument("--rowread", default="", help="row reader model (row_crnn.pt): every row strip read whole beside the boxes "
                                                   "-> fis_rowread.parquet (never changes a box read)")
@@ -371,6 +404,9 @@ def main():
     net = DR.load_net(a.model)
     net2 = DR.load_net(a.model2) if a.model2 else None
     net3 = DR.load_net(a.model3) if a.model3 else None
+    import white_paper as WP
+    own = WP.load(a.own) if a.own else {}
+    print("families with their own readers:", sorted(own), flush=True)
     rnet = None
     if a.rowread:
         import row_train as RT
@@ -410,7 +446,9 @@ def main():
                     print(i, len(meta), key, st, flush=True)
                 continue
             try:
-                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2, net3)
+                fold = WP.fold_of(m.get("game")); mine = {f: r[fold] for f, r in own.items()}
+                st, C, K, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net, m, net2, net3,
+                                            own={f: r[0] for f, r in mine.items()})
                 if C is not None:
                     cells.append(C.assign(key=key)); checks.append(K.assign(key=key))
                     for sec in G:          # where each row was cut (page rendered W0 wide): crops can be re-cut later
@@ -428,6 +466,8 @@ def main():
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     if rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
+                    fam = "club" if any(sec.get("layout") == "club" for sec in G) else \
+                        "score" if SS.is_scoresheet(pd.DataFrame(m.get("words") or [], columns=["text", "x0", "y0", "x1", "y1"])) else ""
                     for sec in G:                # a club sheet: the OCR words standing in each cell, a third read (12-27)
                         n_ = len(sec["rows"])
                         wreads += [(key, sec["panel"], sec["section"], i_, i_ >= n_, c_, t_) for i_, w_ in enumerate(sec.get("wreads") or [])
@@ -435,8 +475,9 @@ def main():
                     if a.namescore and m.get("game"):
                         X, rw = name_crops(img, G)
                         if X:
-                            found[key] = (X, rw, m["game"])
-                    ns = name_scores(img, G, m, nets) if nets else {}
+                            found[key] = (X, rw, m["game"], (fam, fold) if fam in mine else None)
+                    named = {**nets, _lead(nets): mine[fam][1]} if fam in mine and nets else nets     # the family's own name reader leads
+                    ns = name_scores(img, G, m, named) if nets else {}
                     for tag, (recs, _full) in ns.items():
                         nsc[tag] += [(key, key[:16], int(key[17:]), *r) for r in recs]
                     if ns:
@@ -489,7 +530,7 @@ def main():
     if wreads:
         pd.DataFrame(wreads, columns=["key", "panel", "section", "row", "total", "col", "text"]).to_parquet(out / "fis_wordread.parquet", index=False)
     if a.namescore and found:
-        score_season(found, a.namescore, nets, out)
+        score_by_family(found, a.namescore, nets, own, out)
     IDC = ["key", "occ16", "page", "side", "sec", "row", "boxscore_id", "nfl_team", "vote_nid", "vote_player", "vote_margin",
            "mem_team", "mem_nid", "mem_player", "mem_margin"]
     (pd.concat(idents, ignore_index=True).reindex(columns=IDC) if idents else pd.DataFrame({c: pd.Series(

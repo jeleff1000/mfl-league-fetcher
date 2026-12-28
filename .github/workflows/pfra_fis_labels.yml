@@ -128,7 +128,8 @@ jobs:
         run: |
           MODEL2=""; if [ -n "$MODEL2_FILE" ]; then MODEL2="--model2 models/$MODEL2_FILE"; fi
           MODEL3=""; if [ -n "$MODEL3_FILE" ]; then MODEL3="--model3 models/$MODEL3_FILE"; fi
-          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} $MODEL2 $MODEL3 --names names/names --out out $MEMBERS $WORKER_ARGS
+          OWN=""; if [ -d models/own ]; then OWN="--own models/own"; fi      # P15: a models release may bring sheet families' own readers
+          python scripts/pfra/fis_labels_worker.py --pages "in/$SHARD" --model models/${{ inputs.model_file }} $MODEL2 $MODEL3 $OWN --names names/names --out out $MEMBERS $WORKER_ARGS
       - uses: actions/upload-artifact@v4
         if: always()
         with:

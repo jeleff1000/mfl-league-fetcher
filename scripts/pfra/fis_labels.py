@@ -753,6 +753,8 @@ def read_cells(img, G, net):
         tot_row = len(s["rows"])
         for (i, c), ls in DR.vote(net, crops).items():
             col = codes_of(s)[c]
+            if getattr(net, "strokes", False) and ls.count("") * 2 > len(ls) and DR.lone_stroke(crops[(i, c)]):
+                continue                    # P15 (12-28): the rest of a printed line, nothing written
             # 12-14 (Joe's read sheets): averages are decimals ('3.8' was read and then rejected as not an integer)
             lit = "0" if ls == ["-", "-", "-"] else DR.agreed(ls, r"-?\d{1,3}(\.\d{1,2})?" if col == "AVG" else r"-?\d{1,3}")
             # a MINUS the digit reader does not emit ('-3' read '3': a rushing total then fails by 6)

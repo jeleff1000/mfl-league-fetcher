@@ -36,6 +36,8 @@ swap_size_mb = 4096
   DUCKDB_WAL_HARD_MB = '512'
   DUCKDB_WAL_MAX_AGE_SECONDS = '300'
   DUCKDB_CHECKPOINT_TIMEOUT_SECONDS = '600'
+  # Measure-only publish probe (a38f8f2) adds seconds to each publish; set '1' to collect.
+  PUBLISH_DIFF_STATS = '0'
   DUCKDB_MIN_FREE_DISK_MB = '1024'
   SHUTDOWN_DRAIN_SECONDS = '240'
   # Admin-only full database replacements. The current verified ___ops_nfl

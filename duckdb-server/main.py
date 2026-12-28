@@ -1603,6 +1603,28 @@ async def query_rw_endpoint(req: QueryRequest, request: Request):
                 return []
             logger.error("___ops read-write query timeout (%ss): %s", ADMIN_QUERY_TIMEOUT, req.sql[:500])
             raise HTTPException(status_code=504, detail="Query timed out") from e
+    if _is_import_receipt_update(req.sql, req.database):
+        # Same online writer as a league merge: its own connection, serialized
+        # by the merge lock, while the read pool keeps the file open.
+        async with _merge_lock:
+            if _state["status"] not in {"serving", "ops_writing", "ops_snapshotting"}:
+                return _query_busy_response(reason=_state["status"])
+            t0_rw = time.perf_counter()
+            try:
+                result = await asyncio.to_thread(_execute_query_rw, req.sql, req.database)
+            except TimeoutError as e:
+                logger.error("Import receipt update timeout (%ss)", ADMIN_QUERY_TIMEOUT)
+                raise HTTPException(status_code=504, detail="Query timed out") from e
+            track_event(
+                "query_rw_executed",
+                {
+                    "database": req.database,
+                    "elapsed_seconds": round(time.perf_counter() - t0_rw, 2),
+                    "online": True,
+                },
+            )
+            return result
+
     async with _merge_lock:
         _state["status"] = "draining"
         elapsed = 0
@@ -1937,6 +1959,24 @@ def _sql_changes_catalog(sql: str) -> bool:
         scrubbed,
         flags=re.IGNORECASE,
     ) is not None
+
+
+_IMPORT_RECEIPT_UPDATE = re.compile(
+    r"UPDATE\s+merge_admin\.league_delta_merge_state\s+SET\b", flags=re.IGNORECASE
+)
+
+
+def _is_import_receipt_update(sql: str, database: str) -> bool:
+    """One UPDATE of the import receipt table, which can commit with reads open.
+
+    Workers send several of these after every import. The close/reopen path
+    makes each one checkpoint and reopen the whole league file on the event
+    loop, so every site read hangs until it ends.
+    """
+    if database != "___leagues" or _sql_requests_checkpoint(sql) or _sql_changes_catalog(sql):
+        return False
+    statements = [statement for statement in _split_sql_statements(sql) if statement.strip()]
+    return len(statements) == 1 and _IMPORT_RECEIPT_UPDATE.match(statements[0].strip()) is not None
 
 
 def _ops_write_needs_nfl_attachment(sql: str) -> bool:

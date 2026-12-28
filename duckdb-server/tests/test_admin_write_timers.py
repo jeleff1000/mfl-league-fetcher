@@ -97,3 +97,80 @@ def test_admin_write_interrupt_still_returns_timeout_and_rolls_back(client, monk
     assert persisted.status_code == 200, persisted.text
     assert persisted.json() == [{"n": 0}]
     assert client.get("/ready").json()["ready"] is True
+
+
+_RECEIPT = (
+    "UPDATE merge_admin.league_delta_merge_state SET result_json = '{\"note\":\"a;b DROP\"}' "
+    "WHERE db_name = 'league_a' AND bundle_id = 'b1' RETURNING bundle_id"
+)
+
+
+def _seed_receipt(http_client):
+    created = _write(
+        http_client, "___leagues",
+        "CREATE SCHEMA IF NOT EXISTS merge_admin;"
+        "CREATE TABLE IF NOT EXISTS merge_admin.league_delta_merge_state "
+        "(db_name VARCHAR, bundle_id VARCHAR, result_json VARCHAR);"
+        "INSERT INTO merge_admin.league_delta_merge_state (db_name, bundle_id, result_json) "
+        "VALUES ('league_a', 'b1', '{}'), ('league_b', 'b2', '{}')",
+    )
+    assert created.status_code == 200, created.text
+
+
+def _read(http_client, sql):
+    return http_client.post("/query", headers={"Authorization": "Bearer test-read"},
+                            json={"database": "___leagues", "sql": sql})
+
+
+def test_import_receipt_commits_while_site_reads_keep_running(client, monkeypatch):  # noqa: F811
+    """The site must answer while a finished import records its receipt."""
+    import main
+
+    _seed_receipt(client)
+    closes, during = [], []
+    real_close, real_write = main.db.close_all, main._execute_query_rw
+
+    def write(sql, database):
+        # The pool must still be serving at the moment the receipt is written.
+        during.append((main._state["status"], main.db._pool.qsize()))
+        response = _read(client, "SELECT COUNT(*) AS n FROM merge_admin.league_delta_merge_state")
+        during.append((response.status_code, response.json()))
+        return real_write(sql, database)
+
+    monkeypatch.setattr(main.db, "close_all", lambda: (closes.append(1), real_close()))
+    monkeypatch.setattr(main, "_execute_query_rw", write)
+    response = _write(client, "___leagues", _RECEIPT)
+    assert response.status_code == 200, response.text
+    assert response.json() == [{"bundle_id": "b1"}]
+    assert closes == []
+    assert during == [("serving", main.db.POOL_SIZE), (200, [{"n": 2}])]
+    saved = _read(client, "SELECT bundle_id, result_json FROM merge_admin.league_delta_merge_state ORDER BY 1")
+    assert saved.json() == [
+        {"bundle_id": "b1", "result_json": '{"note":"a;b DROP"}'},
+        {"bundle_id": "b2", "result_json": "{}"},
+    ]
+
+
+def test_online_receipt_survives_a_later_close_and_reopen(client):  # noqa: F811
+    _seed_receipt(client)
+    assert _write(client, "___leagues", _RECEIPT).status_code == 200
+    # Any other admin write still closes and reopens the league file.
+    assert _write(client, "___leagues", "CREATE TABLE public.reopen_canary (i INTEGER)").status_code == 200
+    saved = _read(client, "SELECT result_json FROM merge_admin.league_delta_merge_state WHERE bundle_id = 'b1'")
+    assert saved.json() == [{"result_json": '{"note":"a;b DROP"}'}]
+
+
+@pytest.mark.parametrize("database,sql", [
+    ("___ops", _RECEIPT),
+    ("___leagues", _RECEIPT + "; DELETE FROM public.matchup"),
+    ("___leagues", _RECEIPT + "; CHECKPOINT"),
+    ("___leagues", "UPDATE merge_admin.league_publish_generations SET generation = 1"),
+    ("___leagues", "UPDATE public.matchup SET manager = 'merge_admin.league_delta_merge_state SET'"),
+    ("___leagues", "DELETE FROM merge_admin.league_delta_merge_state"),
+    ("___leagues", "ALTER TABLE merge_admin.league_delta_merge_state ADD COLUMN x INTEGER"),
+])
+def test_only_a_single_receipt_update_skips_the_drain(database, sql):
+    import main
+
+    assert main._is_import_receipt_update(_RECEIPT, "___leagues") is True
+    assert main._is_import_receipt_update(sql, database) is False

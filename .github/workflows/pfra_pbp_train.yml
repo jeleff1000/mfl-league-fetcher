@@ -1,0 +1,82 @@
+name: PFRA typed play-by-play reader training
+
+# Teaches docTR's word reader the typing of the PFRA play-by-play sheets (scripts/pfra/pbp_rec_train.py), one job per learning rate.
+# CACHE RULE: never reads or writes the Actions cache. Input = public release asset (sha256-verified); output = artifacts.
+# Guarded by tests/github/test_pfra_workflows_no_cache.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_tag:
+        description: Release tag holding rec_words.parquet + rec_words.json
+        required: true
+        type: string
+      lrs:
+        description: JSON list of learning rates
+        required: false
+        type: string
+        default: '["1e-4"]'
+      epochs:
+        description: Epochs
+        required: false
+        type: string
+        default: "3"
+      minutes:
+        description: Stop learning after this long
+        required: false
+        type: string
+        default: "240"
+      limit:
+        description: Words to use (0 = all)
+        required: false
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        lr: ${{ fromJSON(inputs.lrs) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libglib2.0-0 > /dev/null
+          python -m pip install -q --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q --no-cache-dir numpy pandas pyarrow opencv-python-headless python-doctr
+          python -m pip list 2>/dev/null | grep -i -E "torch|doctr|opencv|numpy" || true
+      - name: Download bundle (read-only)
+        env:
+          TAG: ${{ inputs.bundle_tag }}
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          for f in rec_words.parquet rec_words.json; do curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "$f" "$base/$f"; done
+          python -c "import hashlib,json; assert hashlib.sha256(open('rec_words.parquet','rb').read()).hexdigest()==json.load(open('rec_words.json'))['sha256']"
+      - name: Learn
+        env:
+          LR: ${{ matrix.lr }}
+          EPOCHS: ${{ inputs.epochs }}
+          MINUTES: ${{ inputs.minutes }}
+          LIMIT: ${{ inputs.limit }}
+        run: python scripts/pfra/pbp_rec_train.py --bundle rec_words.parquet --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --out out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pbprec-lr${{ matrix.lr }}
+          path: out/
+          retention-days: 14

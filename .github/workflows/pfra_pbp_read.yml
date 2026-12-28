@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      rec_tag:
+        description: Release tag holding parseq_pfra.pt (engine doctrpfra)
+        required: false
+        type: string
+        default: ""
       procs:
         description: Readers side by side on one machine (bulk)
         required: false
@@ -57,6 +62,7 @@ jobs:
       LIMIT: ${{ inputs.limit }}
       PLAN: ${{ inputs.plan }}
       PROCS: ${{ inputs.procs }}
+      REC: ${{ inputs.rec_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,6 +87,7 @@ jobs:
         run: |
           S=$(printf "shard_%03d.tar" ${{ matrix.shard }}); echo "SHARD=$S" >> "$GITHUB_ENV"
           base="https://github.com/${{ github.repository }}/releases/download/$TAG"; mkdir -p in
+          if [ -n "$REC" ]; then curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/parseq_pfra.pt "https://github.com/${{ github.repository }}/releases/download/$REC/parseq_pfra.pt"; fi
           echo "ART=$(echo "$SPEC" | tr ':' '-')" >> "$GITHUB_ENV"
           if [ "$PLAN" = "true" ]; then curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o in/plan.json "$base/plan.json"; exit 0; fi
           curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "in/$S" "$base/$S"

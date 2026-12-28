@@ -6,7 +6,7 @@ engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobi
           v4big    PP-OCRv4 mobile at full 300 dpi size     v5en    PP-OCRv5 English recogniser, full size
           v5srv    PP-OCRv5 server recogniser, full size    v6      PP-OCRv6 medium recogniser, full size
           doctr   docTR db_resnet50 + parseq   doctrbig the same, words found on a larger picture (doctrvit / doctrcrnn: with
-                  another recogniser)      trocr  v5 lines + TrOCR printed
+                  another recogniser; doctrpfra: parseq taught on these sheets, weights in/parseq_pfra.pt)      trocr  v5 lines + TrOCR printed
 clean-ups turn     as scanned; a page that reads as nonsense is read again the other three ways up, the best is kept
           raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
 Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error, turned
@@ -138,7 +138,10 @@ def reader(engine: str):
     if engine.startswith("doctr"):
         from doctr.models import ocr_predictor
         M = ocr_predictor("db_resnet50", {"doctrvit": "vitstr_base", "doctrcrnn": "crnn_vgg16_bn"}.get(engine, "parseq"), pretrained=True, assume_straight_pages=True)
-        if engine != "doctr":                            # stock detection looks at a 1,024 px copy of the page: small typing
+        if engine == "doctrpfra":                        # the word reader taught on the PFRA sheets (pbp_rec_train.py)
+            import torch
+            M.reco_predictor.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in torch.load("in/parseq_pfra.pt", map_location="cpu", weights_only=True).items()})
+        elif engine != "doctr":                          # stock detection looks at a 1,024 px copy of the page: small typing
             M.det_predictor.pre_processor.resize.size = (1536, 1536)
 
         def dt(im):

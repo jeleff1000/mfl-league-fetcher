@@ -85,6 +85,23 @@ def box(b, t, s):
     return min(xs), min(ys), max(xs), max(ys), t, float(s) * 100
 
 
+def by_length(rec):
+    """a word reader writes letter by letter until the longest word of its batch ends: batches of words of like shape end sooner. Same words out, in the order they came in."""
+    import torch
+    rec.pre_processor.batch_size = 32
+
+    class Sorted(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__(); self.rec = rec
+
+        def forward(self, crops, **kw):
+            at = sorted(range(len(crops)), key=lambda i: crops[i].shape[1] / max(1, crops[i].shape[0])); got = self.rec([crops[i] for i in at], **kw); out = [None] * len(crops)
+            for i, w in zip(at, got):
+                out[i] = w
+            return out
+    return Sorted()
+
+
 def reader(engine: str):
     bgr = lambda im: cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)  # noqa: E731
     if engine == "tess":
@@ -138,9 +155,13 @@ def reader(engine: str):
     if engine.startswith("doctr"):
         from doctr.models import ocr_predictor
         M = ocr_predictor("db_resnet50", {"doctrvit": "vitstr_base", "doctrcrnn": "crnn_vgg16_bn"}.get(engine, "parseq"), pretrained=True, assume_straight_pages=True)
-        if engine == "doctrpfra":                        # the word reader taught on the PFRA sheets (pbp_rec_train.py)
+        if engine in ("doctrpfra", "doctrpfras", "doctrpfraq"):      # the word reader taught on the PFRA sheets (pbp_rec_train.py); s = the same, words of like length read together; q = s with 8-bit weights
             import torch
             M.reco_predictor.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in torch.load("in/parseq_pfra.pt", map_location="cpu", weights_only=True).items()})
+            if engine == "doctrpfraq":
+                M.reco_predictor.model = torch.ao.quantization.quantize_dynamic(M.reco_predictor.model.eval(), {torch.nn.Linear}, dtype=torch.qint8)
+            if engine != "doctrpfra":
+                M.reco_predictor = by_length(M.reco_predictor)
         elif engine != "doctr":                          # stock detection looks at a 1,024 px copy of the page: small typing
             M.det_predictor.pre_processor.resize.size = (1536, 1536)
 

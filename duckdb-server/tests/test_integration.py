@@ -3264,7 +3264,7 @@ def test_post_merge_defers_checkpoint_until_publication_is_fully_released(tmp_pa
     assert events == ["timer_cancelled"]
 
 
-def test_checkpoint_if_due_defers_while_any_database_activity_is_active(monkeypatch):
+def test_checkpoint_if_due_defers_for_writes_but_not_for_site_reads(monkeypatch):
     import main as main_mod
     from storage_guard import WalState
 
@@ -3277,26 +3277,28 @@ def test_checkpoint_if_due_defers_while_any_database_activity_is_active(monkeypa
     monkeypatch.setattr(
         main_mod,
         "_checkpoint_due_databases",
-        lambda *_args, **_kwargs: checkpoint_calls.append(True),
+        lambda *_args, **_kwargs: checkpoint_calls.append(True) or True,
         raising=False,
     )
 
     async def run_case():
         main_mod._merge_lock = asyncio.Lock()
-        for active_queries, ops_reads, ops_writes, publishes in (
-            (1, 0, 0, 0),
-            (0, 1, 0, 0),
-            (0, 0, 1, 0),
-            (0, 0, 0, 1),
+        monkeypatch.setitem(main_mod._state, "status", "serving")
+        for active_queries, ops_reads, ops_writes, publishes, runs in (
+            (1, 0, 0, 0, True),
+            (0, 1, 0, 0, True),
+            (0, 0, 1, 0, False),
+            (0, 0, 0, 1, False),
         ):
             monkeypatch.setattr(main_mod.db, "get_active_count", lambda n=active_queries: n)
             monkeypatch.setattr(main_mod, "_ops_read_count", ops_reads)
             monkeypatch.setattr(main_mod, "_ops_write_count", ops_writes)
             monkeypatch.setattr(main_mod, "_delta_publish_inflight", publishes)
-            assert await main_mod._checkpoint_if_due("test") is False
+            assert await main_mod._checkpoint_if_due("test") is runs
+            assert main_mod._state["status"] == "serving"
 
     asyncio.run(run_case())
-    assert checkpoint_calls == []
+    assert checkpoint_calls == [True, True]
 
 
 def test_concurrent_checkpoint_requests_execute_only_once(monkeypatch):

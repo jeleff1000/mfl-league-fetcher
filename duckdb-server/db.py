@@ -1,5 +1,6 @@
 """DuckDB connection pool with read-only enforcement."""
 
+import contextlib
 import logging
 import os
 import hashlib
@@ -556,7 +557,14 @@ def acquire_connection(timeout: float = 30.0) -> duckdb.DuckDBPyConnection:
 
 
 def release_connection(conn: duckdb.DuckDBPyConnection):
-    """Return a connection to the pool."""
+    """Return a connection to the pool, with no read left open on it.
+
+    ``fetchone()`` leaves DuckDB's read transaction open until the connection's
+    next statement. An idle connection holding one keeps finished updates alive,
+    and DuckDB then refuses every checkpoint.
+    """
+    with contextlib.suppress(Exception):
+        conn.execute("SELECT 1").fetchall()
     with _count_lock:
         global _active_count
         _active_count -= 1

@@ -390,6 +390,25 @@ def test_http_weekly_merge_commits_full_careers_and_replays_without_reexecution(
     assert _query(client, "SELECT * FROM public.matchup_season WHERE db_name='test_league' AND year=2025") == historical
 
 
+def test_metadata_reads_answer_while_a_league_publishes(client, tmp_path, monkeypatch):  # noqa: F811
+    """The Update panel reads ___ops; it must not wait for someone else's publish."""
+    import main
+
+    real, during = main.fleet_merge.apply_fleet_merge, []
+
+    def publishing(*args, **kwargs):
+        response = client.post('/query', headers={'Authorization': 'Bearer test-read'},
+                               json={'sql': 'SELECT 7 AS v', 'database': '___ops', 'timeout_seconds': 5})
+        during.append((response.status_code, response.json(), main._ops_rebuild_lock.locked()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(main.fleet_merge, 'apply_fleet_merge', publishing)
+    response = _publish(client, _bundle(tmp_path, homepage=True))
+    assert response.status_code == 200, response.text
+    assert during == [(200, [{'v': 7}], True)]
+    assert not main._ops_rebuild_shared.is_set() and not main._ops_rebuild_lock.locked()
+
+
 @pytest.mark.parametrize('data_dir', ['recovery_source'], indirect=True)
 def test_v2_weekly_merge_repairs_only_missing_season_partitions(client, tmp_path):  # noqa: F811
     source_before = _query(

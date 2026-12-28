@@ -224,6 +224,9 @@ _ops_read_count_lock = threading.Lock()
 # a replacement snapshot is being built.  The old snapshot remains queryable
 # until the final close/rename/reopen handoff.
 _ops_rebuild_lock = threading.Lock()
+# Set only by the holder of _ops_rebuild_lock, while it does nothing to ___ops
+# except read or checkpoint it. Metadata reads then need not wait for that lock.
+_ops_rebuild_shared = threading.Event()
 _storage_health = StorageHealth()
 _runtime_contract: RuntimeContract | None = None
 _checkpoint_telemetry_lock = threading.Lock()
@@ -591,6 +594,13 @@ def _wal_path(db_path: Path) -> Path:
     return db_path.with_name(f"{db_path.name}.wal")
 
 
+def _is_checkpoint_busy_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, _duckdb.TransactionException)
+        and "other write transactions active" in str(exc).lower()
+    )
+
+
 def _checkpoint_connection_if_wal_large(
     conn, db_path: Path, *, reason: str, force: bool = False, raise_on_error: bool = False
 ) -> bool:
@@ -632,6 +642,18 @@ def _checkpoint_connection_if_wal_large(
             timeout_seconds=DUCKDB_CHECKPOINT_TIMEOUT_SECONDS,
         )
     except Exception as exc:
+        if _is_checkpoint_busy_error(exc):
+            # DuckDB refused before touching the file. The WAL stays durable and
+            # the next watchdog pass retries, so storage is not unhealthy.
+            logger.info("DuckDB checkpoint deferred for %s: another write is active", reason)
+            _checkpoint_telemetry_update(
+                status="deferred",
+                completed_at=time.time(),
+                elapsed_seconds=round(time.perf_counter() - checkpoint_start, 4),
+                wal_after_bytes=wal_state(_wal_path(db_path)).bytes,
+                error=None,
+            )
+            return False
         logger.warning("DuckDB checkpoint failed for %s: %s", reason, exc, exc_info=True)
         _storage_health.mark_unhealthy(f"checkpoint {reason}", exc)
         _checkpoint_telemetry_update(
@@ -679,10 +701,29 @@ def _database_activity_idle() -> bool:
     )
 
 
+def _database_writes_idle() -> bool:
+    return _ops_write_count == 0 and _delta_publish_inflight == 0
+
+
+@contextmanager
+def _ops_shared_phase():
+    """Let ___ops reads continue while the rebuild-lock holder only reads or checkpoints."""
+    _ops_rebuild_shared.set()
+    try:
+        yield
+    finally:
+        _ops_rebuild_shared.clear()
+
+
 def _checkpoint_due_databases(
     states: dict[str, Any], *, reason: str, force: bool = False
 ) -> bool:
-    """Checkpoint due databases after async admission has drained all activity."""
+    """Checkpoint due databases with writers excluded and readers online.
+
+    DuckDB checkpoints exclude write transactions only; readers keep their
+    snapshot. Each checkpoint therefore uses its own connection, so it takes
+    neither a read-pool slot nor the ___ops control connection.
+    """
     checkpointed = False
     data_dir = db.get_data_dir()
     for name in ("___ops", "___leagues"):
@@ -692,50 +733,65 @@ def _checkpoint_due_databases(
         if not force and not _wal_policy.checkpoint_due(state):
             continue
         if name == "___ops":
-            conn = db.get_ops_connection()
-            if conn is None:
+            # The rebuild lock excludes every ___ops writer and file handoff.
+            if not _ops_rebuild_lock.acquire(timeout=5.0):
+                logger.info("DuckDB checkpoint deferred for %s ___ops: writer is busy", reason)
                 continue
-            _checkpoint_connection_if_wal_large(
-                conn,
-                data_dir / "___ops.duckdb",
-                reason=f"{reason} ___ops",
-                force=True,
-                raise_on_error=True,
-            )
-            checkpointed = True
+            try:
+                with db._ops_lock:
+                    control = db.get_ops_connection()
+                    conn = control.cursor() if control is not None else None
+                if conn is None:
+                    continue
+                try:
+                    conn.execute('USE "___ops"')
+                    with _ops_shared_phase():
+                        checkpointed |= _checkpoint_connection_if_wal_large(
+                            conn,
+                            data_dir / "___ops.duckdb",
+                            reason=f"{reason} ___ops",
+                            force=True,
+                            raise_on_error=True,
+                        )
+                finally:
+                    conn.close()
+            finally:
+                _ops_rebuild_lock.release()
             continue
-        conn = db.acquire_connection(timeout=1.0)
+        leagues_path = data_dir / "___leagues.duckdb"
+        conn = db.connect_database(leagues_path, data_dir=data_dir)
         try:
-            _checkpoint_connection_if_wal_large(
+            checkpointed |= _checkpoint_connection_if_wal_large(
                 conn,
-                data_dir / "___leagues.duckdb",
+                leagues_path,
                 reason=f"{reason} ___leagues",
                 force=True,
                 raise_on_error=True,
             )
-            checkpointed = True
         finally:
-            db.release_connection(conn)
+            conn.close()
     return checkpointed
 
 
 async def _checkpoint_if_due(reason: str, *, force: bool = False) -> bool:
-    """Run at most one checkpoint after all query/write/publication activity drains."""
+    """Run at most one checkpoint once writes and publications drain.
+
+    Site reads stay online: pausing them turned every import into about half a
+    minute of failed pages. The merge lock holds league writers back instead.
+    """
     if not _storage_health.snapshot()["healthy"] or _merge_lock is None:
         return False
     states = _storage_wal_states()
     if not force and not any(_wal_policy.checkpoint_due(state) for state in states.values()):
         return False
-    if not _database_activity_idle() or _merge_lock.locked():
+    if not _database_writes_idle() or _merge_lock.locked():
         return False
     async with _merge_lock:
         states = _storage_wal_states()
         if not force and not any(_wal_policy.checkpoint_due(state) for state in states.values()):
             return False
-        if not _database_activity_idle():
+        if not _database_writes_idle():
             return False
-        previous_status = _state["status"]
-        _state["status"] = "checkpointing"
         try:
             return await asyncio.to_thread(
                 _checkpoint_due_databases,
@@ -748,9 +804,6 @@ async def _checkpoint_if_due(reason: str, *, force: bool = False) -> bool:
             _state["status"] = "storage_unhealthy"
             logger.error("Coordinated checkpoint failed for %s: %s", reason, exc, exc_info=True)
             return False
-        finally:
-            if _state["status"] == "checkpointing":
-                _state["status"] = previous_status
 
 
 def _checkpoint_database_if_wal_large(db_path: Path, *, data_dir: Path, reason: str) -> bool:
@@ -1398,8 +1451,6 @@ async def query_endpoint(req: QueryRequest, request: Request):
     if req.database == "___ops" and not re.search(r"\b___leagues\b", req.sql, re.IGNORECASE):
         deadline = _ops_read_deadline(req)
         pooled = _ops_read_uses_pool(req.sql)
-        if _state["status"] == "checkpointing":
-            return _query_busy_response(reason="checkpointing")
         if pooled and _state["status"] == "ops_writing" \
                 and not await _read_admission(_wait_for_ops_write_to_finish, deadline):
             return _query_busy_response(reason=_state["status"])
@@ -1511,8 +1562,6 @@ async def query_parquet_endpoint(req: QueryRequest, request: Request):
     if _state["status"] == "starting":
         return _query_busy_response(reason="starting")
     pooled = _ops_read_uses_pool(req.sql)
-    if _state["status"] == "checkpointing":
-        return _query_busy_response(reason="checkpointing")
     if pooled and _state["status"] not in {"serving", "ops_snapshotting"}:
         return _query_busy_response(reason=_state["status"])
     if pooled:
@@ -1872,6 +1921,15 @@ def _ops_read_uses_pool(sql: str) -> bool:
                 and re.search(nfl_reference, sql, re.IGNORECASE))
 
 
+def _acquire_ops_read_gate(deadline: float | None) -> bool:
+    """Wait for ___ops file work; return whether the rebuild lock is now held."""
+    while not _ops_rebuild_shared.is_set():
+        remaining = _remaining_read(deadline) if deadline is not None else 0.05
+        if _ops_rebuild_lock.acquire(timeout=min(0.05, remaining)):
+            return True
+    return False
+
+
 @contextmanager
 def _ops_read_connection(sql: str, *, deadline: float | None = None, timings: dict | None = None):
     """Own the connection until native execution/serialization actually finishes."""
@@ -1879,12 +1937,15 @@ def _ops_read_connection(sql: str, *, deadline: float | None = None, timings: di
     # this outer gate, a metadata read can take ``_ops_lock`` after a fleet
     # merge has taken ``_ops_rebuild_lock`` but before it registers the shared
     # read-only attachment. The merge then times out after two seconds even
-    # though both operations are individually healthy.
+    # though both operations are individually healthy. Once that attachment is
+    # registered the merge only reads ___ops, so the gate opens for other reads.
     started = time.monotonic()
-    if not _ops_rebuild_lock.acquire(timeout=_remaining_read(deadline) if deadline is not None else -1):
+    try:
+        holds_rebuild_lock = _acquire_ops_read_gate(deadline)
+    except TimeoutError as exc:
         if timings is not None:
             timings["queue_ms"] = (time.monotonic() - started) * 1000
-        raise TimeoutError("Read deadline exceeded waiting for OPS publication")
+        raise TimeoutError("Read deadline exceeded waiting for OPS publication") from exc
     try:
         if not db._ops_lock.acquire(timeout=_remaining_read(deadline) if deadline is not None else -1):
             if timings is not None:
@@ -1900,7 +1961,8 @@ def _ops_read_connection(sql: str, *, deadline: float | None = None, timings: di
         finally:
             db._ops_lock.release()
     finally:
-        _ops_rebuild_lock.release()
+        if holds_rebuild_lock:
+            _ops_rebuild_lock.release()
 
 
 def _execute_ops_query(sql: str, *, deadline: float | None = None, timings: dict | None = None) -> list[dict]:
@@ -2350,7 +2412,7 @@ def _query_needs_ops_attachment(sql: str, database: str) -> bool:
     return bool(_OPS_REFERENCE_PATTERN.search(scrubbed))
 
 
-def _acquire_ops_attachment(conn) -> None:
+def _acquire_ops_attachment(conn, *, lock_timeout: float | None = None) -> None:
     """Count a query using the process-wide shared ___ops attachment.
 
     DuckDB connections opened on the same database file share attached catalogs.
@@ -2365,7 +2427,9 @@ def _acquire_ops_attachment(conn) -> None:
     # Release needs only the attachment lock so existing readers can drain.
     # Keep lock waiting inside the HTTP query's existing five-second margin;
     # a timed-out thread must not resume using a connection returned to the pool.
-    if not db._ops_lock.acquire(timeout=min(2.0, PUBLIC_QUERY_TIMEOUT)):
+    if lock_timeout is None:
+        lock_timeout = min(2.0, PUBLIC_QUERY_TIMEOUT)
+    if not db._ops_lock.acquire(timeout=lock_timeout):
         raise TimeoutError("OPS attachment is busy with a metadata writer")
     try:
         with _ops_attachment_lock:
@@ -4307,8 +4371,12 @@ def _merge_fleet_bundle(
             if manifest.get("schema_version") in {
                 fleet_merge.FLEET_CAREER_SCHEMA_VERSION, fleet_merge.FLEET_HOMEPAGE_SCHEMA_VERSION,
             }:
-                _acquire_ops_attachment(conn)
+                # A metadata read may own the control connection for its full
+                # budget; a publish can wait that long before it starts.
+                _acquire_ops_attachment(conn, lock_timeout=PUBLIC_QUERY_TIMEOUT + 5)
                 ops_attached = True
+                # From here this publish only reads ___ops, under the rebuild lock.
+                _ops_rebuild_shared.set()
             _interrupting_execute(conn, "BEGIN TRANSACTION", step="begin fleet partition")
             in_transaction = True
             hard_exit_timer = _start_merge_hard_exit_timer(
@@ -4366,6 +4434,7 @@ def _merge_fleet_bundle(
             hard_exit_timer.cancel()
         if conn is not None:
             if ops_attached:
+                _ops_rebuild_shared.clear()
                 _release_ops_attachment(conn)
             conn.close()
 

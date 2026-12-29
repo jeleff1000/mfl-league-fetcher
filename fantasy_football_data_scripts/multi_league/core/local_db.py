@@ -796,12 +796,17 @@ class LocalLeagueDB:
         platform: str | None = None,
         league_id: str | None = None,
         already_normalized: bool = False,
+        keep_all_incoming: bool = False,
     ):
         """Merge recovered rows into a local DuckDB table using dedup keys.
 
         Unlike ``save_table()``, this does not delete an entire season. It removes only
         target rows whose dedup keys match the incoming rows, then inserts the recovery
         payload. This is the write path recovery should use for surgical backfills.
+
+        ``keep_all_incoming``: the payload is complete for every ``dedup_keys`` value it
+        carries (e.g. a whole week of games), so it replaces those stored rows as a set
+        and none of its own rows are treated as duplicates of each other.
         """
         if df is None or df.empty:
             return
@@ -864,10 +869,11 @@ class LocalLeagueDB:
 
             valid_keys = [k for k in dedup_keys if k in common]
             if valid_keys:
-                incoming = conn.execute("SELECT * FROM _merge_df").fetchdf()
-                incoming = incoming.drop_duplicates(subset=valid_keys, keep="last")
-                conn.unregister("_merge_df")
-                conn.register("_merge_df", incoming)
+                if not keep_all_incoming:
+                    incoming = conn.execute("SELECT * FROM _merge_df").fetchdf()
+                    incoming = incoming.drop_duplicates(subset=valid_keys, keep="last")
+                    conn.unregister("_merge_df")
+                    conn.register("_merge_df", incoming)
 
                 join_sql = " AND ".join(f't."{k}" IS NOT DISTINCT FROM s."{k}"' for k in valid_keys)
                 conn.execute(f"DELETE FROM public.{table_name} t USING _merge_df s WHERE {join_sql}")

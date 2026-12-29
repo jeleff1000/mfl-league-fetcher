@@ -1,4 +1,5 @@
 name: Yahoo Cookie Import Worker
+run-name: "${{ github.workflow }} · ${{ inputs.database_name }}"
 
 on:
   workflow_dispatch:

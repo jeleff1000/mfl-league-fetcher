@@ -1295,12 +1295,18 @@ def gap_sort_key(gap) -> tuple:
     return (priority, cost, parity, gap.year)
 
 
+# Matchup and schedule recovery always returns complete weeks (the scoreboard parser
+# rejects a week with fewer games than Yahoo declares), so those rows replace the stored
+# week as a set. They must never be deduplicated by manager name: two managers can share
+# one ("Sam" v "Sam"), and a name key drops one side of every game they play.
+_WHOLE_WEEK_FETCHERS = frozenset({"matchup", "schedule"})
+
 LOCAL_DB_DEDUP_KEYS = {
-    "matchup": ["year", "week", "manager", "opponent"],
+    "matchup": ["year", "week"],
     "roster": ["manager_week", "yahoo_player_id", "year", "week"],
     "transaction": ["transaction_id", "yahoo_player_id", "player", "manager", "transaction_type"],
     "draft": ["year", "pick", "yahoo_player_id", "player"],
-    "schedule": ["year", "week", "manager"],
+    "schedule": ["year", "week"],
 }
 
 # Dependency ordering: matchups first, then schedules that depend on them, then the rest.
@@ -1825,6 +1831,7 @@ def _write_recovery_rows(
         LOCAL_DB_DEDUP_KEYS[fetcher],
         platform=platform,
         league_id=league_id,
+        keep_all_incoming=fetcher in _WHOLE_WEEK_FETCHERS,
     )
 
 

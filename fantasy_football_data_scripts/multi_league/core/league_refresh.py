@@ -1527,12 +1527,18 @@ def _clean_id_map(values: Mapping[str, str] | None) -> dict[str, str]:
     }
 
 
-def _shared_owner_rule_franchises(local_db: Any, by_team_key: Mapping[str, str]) -> dict[str, str]:
+def _shared_owner_rule_franchises(
+    local_db: Any,
+    by_team_key: Mapping[str, str],
+    *,
+    active_year: int,
+    identity_rows: pd.DataFrame,
+) -> dict[str, str]:
     """Final franchise per team key for owners running several teams, by the import's own rules.
 
     Layer 1 is the shared-GUID split (``_disambiguate_simultaneous_multi_team_franchise_ids``):
-    each Yahoo team slot of an owner is a persisted ``team_slot:N`` branch in
-    ``franchise_identity_registry``. Layer 2 is the league's saved franchise
+    every team follows its manager over the years with ``yahoo_team_links``, on the
+    branches kept in ``franchise_identity_registry``. Layer 2 is the league's saved franchise
     merges (Settings). Enrichment applies exactly these two layers later in the
     same run, so binding the schedule with them yields the ids it publishes
     (the_road_to_glory_232a: t.4 -> pat_1 -> merged into pat_4; t.5 -> pat_2).
@@ -1548,11 +1554,30 @@ def _shared_owner_rule_franchises(local_db: Any, by_team_key: Mapping[str, str])
         "base_franchise_id", "branch_key", "resolved_franchise_id",
     } <= set(registry.columns):
         return {}
-    branches: dict[tuple[str, str], set[str]] = {}
-    for base, branch, resolved in registry[["base_franchise_id", "branch_key", "resolved_franchise_id"]].itertuples(index=False):
-        if pd.isna(base) or pd.isna(branch) or pd.isna(resolved):
-            continue
-        branches.setdefault((str(base).strip(), str(branch).strip()), set()).add(str(resolved).strip())
+    from multi_league.core.yahoo_team_links import (
+        TeamSeason,
+        link_with_published,
+        load_published_team_seasons,
+        plain_records,
+    )
+
+    names = identity_rows.assign(team_key=identity_rows["team_key"].astype("string").str.strip())
+
+    def names_of(key: str, column: str) -> tuple[str, ...]:
+        if column not in names.columns:
+            return ()
+        return tuple(sorted(names.loc[names["team_key"].eq(key), column].dropna().astype(str).str.strip().unique()))
+
+    # Only accounts the registry knows: a first split belongs to the enrichment.
+    known_bases = set(registry["base_franchise_id"].dropna().astype(str).str.strip())
+    teams = [
+        TeamSeason(native, int(active_year), key, names_of(key, "team_name"), names_of(key, "manager"))
+        for native, keys in shared.items() if native in known_bases for key in keys
+    ]
+    db_name = str(getattr(local_db, "league_name", None) or "").strip()
+    links = link_with_published(
+        teams, plain_records(registry), load_published_team_seasons(db_name) if teams and db_name else (),
+    )
     merges: dict[str, str] = {}
     if local_db.table_exists("league_context"):
         context = local_db.read_table("league_context")
@@ -1575,11 +1600,9 @@ def _shared_owner_rule_franchises(local_db: Any, by_team_key: Mapping[str, str])
     resolved: dict[str, str] = {}
     for native, keys in shared.items():
         for key in keys:
-            slot = re.search(r"\.t\.(\d+)$", str(key))
-            candidates = branches.get((native, f"team_slot:{slot.group(1)}"), set()) if slot else set()
-            if len(candidates) != 1:
+            if key not in links:
                 continue
-            franchise = next(iter(candidates))
+            franchise = links[key][1]
             seen: set[str] = set()
             while franchise in merges and franchise not in seen:
                 seen.add(franchise)
@@ -1740,7 +1763,7 @@ def resolve_active_schedule_franchise_ids(
     A provider franchise id is the owner's manager GUID, so one owner running
     two teams gives both team keys the same native id (the_road_to_glory_232a
     2026: Pat's t.4/t.5 are both ``yh-nick-pat``). Such shared ids are split by
-    the import's own rules - the registry's ``team_slot`` branch, then the
+    the import's own rules - ``yahoo_team_links`` on the registry, then the
     league's saved franchise merges - exactly as enrichment will later in this
     run. ``published_team_franchises`` (the map as published before provider
     rows replaced it) is only the fallback for an owner the registry does not
@@ -1863,7 +1886,11 @@ def resolve_active_schedule_franchise_ids(
 
     by_team_key = unique_map("team_key")
     by_team_key = _separate_multi_team_owners(
-        by_team_key, _shared_owner_rule_franchises(local_db, by_team_key), published_team_franchises,
+        by_team_key,
+        _shared_owner_rule_franchises(
+            local_db, by_team_key, active_year=int(active_year), identity_rows=identity_rows,
+        ),
+        published_team_franchises,
     )
     by_guid = unique_map("manager_guid")
     by_team_name = unique_map("team_name")

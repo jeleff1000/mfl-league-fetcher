@@ -24,6 +24,7 @@ from multi_league.core.readers.fly_reader import (
     FlyReaderTableNotFound,
 )
 from multi_league.core.player_week_identity import matchup_publish_dedup_statements
+from multi_league.core.yahoo_team_links import TeamSeason, link_with_published, load_published_team_seasons
 from multi_league.shared.filters import rostered_filter_sql  # noqa: F401 - used in f-strings
 from multi_league.transformations.matchup.modules.playoff_helpers import (
     POINTS_FIRST_SEEDING,
@@ -337,6 +338,68 @@ class MatchupEnrichmentsMixin:
         )
         return len(rows)
 
+    def _stage_yahoo_team_links(self, matchup_t: str, *, base_expr: str, manager_expr: str) -> int:
+        """Decide which Yahoo teams under one shared account id are the same manager over the years.
+
+        Fills ``_yahoo_team_links`` (base id, season, team key -> branch). Empty for other
+        platforms, whose team ids are stable across seasons, and when no id is shared.
+        """
+        conn = self._get_connection()
+        conn.execute(
+            "CREATE OR REPLACE TEMP TABLE _yahoo_team_links "
+            "(base_franchise_id VARCHAR, year INTEGER, team_key VARCHAR, identity_key VARCHAR, team_index INTEGER)"
+        )
+        registry_t = self._qualified_name("franchise_identity_registry")
+        db_lit = self._sql_literal(self.db_name)
+        rows = conn.execute(
+            f"""
+            WITH yahoo_rows AS (
+                SELECT
+                    {base_expr} AS base, CAST(m.year AS INTEGER) AS year, CAST(m.week AS INTEGER) AS week,
+                    TRIM(CAST(m.team_key AS VARCHAR)) AS team_key, TRIM(CAST(m.team_name AS VARCHAR)) AS team_name,
+                    TRIM(CAST({manager_expr} AS VARCHAR)) AS manager
+                FROM {matchup_t} m
+                WHERE {self._db_filter("m")}
+                  AND REGEXP_MATCHES(TRIM(COALESCE(CAST(m.team_key AS VARCHAR), '')), '^[0-9]+\\.l\\.[0-9]+\\.t\\.[0-9]+$')
+                  AND m.franchise_id IS NOT NULL
+                  AND m.year IS NOT NULL
+                  AND m.team_name IS NOT NULL
+                  AND TRIM(CAST(m.team_name AS VARCHAR)) != ''
+            ),
+            shared AS (
+                SELECT base FROM yahoo_rows
+                WHERE LOWER(TRIM(base)) NOT IN ('', '--', '--hidden--', 'none', 'nan', '<na>')
+                GROUP BY base, year, week HAVING COUNT(DISTINCT team_key) > 1
+                UNION
+                SELECT base_franchise_id FROM {registry_t} WHERE db_name = {db_lit}
+            )
+            SELECT base, year, team_key, MIN(week), LIST(DISTINCT team_name), LIST(DISTINCT manager)
+            FROM yahoo_rows
+            WHERE base IN (SELECT base FROM shared)
+            GROUP BY base, year, team_key
+            """
+        ).fetchall()
+        if not rows:
+            return 0
+        teams = [
+            TeamSeason(
+                base=base, year=int(year), team_key=team_key, first_week=int(first_week or 1),
+                team_names=tuple(sorted(n for n in names if n)), managers=tuple(sorted(m for m in managers or [] if m)),
+            )
+            for base, year, team_key, first_week, names, managers in rows
+        ]
+        cursor = conn.execute(f"SELECT * FROM {registry_t} WHERE db_name = {db_lit}")
+        columns = [column[0] for column in cursor.description]
+        registry = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        links = link_with_published(
+            teams, registry, load_published_team_seasons(self.db_name) if registry else (),
+        )
+        conn.executemany(
+            "INSERT INTO _yahoo_team_links VALUES (?, ?, ?, ?, ?)",
+            [(t.base, t.year, t.team_key, links[t.team_key][0], links[t.team_key][2]) for t in teams],
+        )
+        return len(teams)
+
     def _disambiguate_simultaneous_multi_team_franchise_ids(self, matchup_t: str) -> int:
         """Split one real owner GUID into per-team franchise_ids when needed.
 
@@ -344,7 +407,8 @@ class MatchupEnrichmentsMixin:
         same account. A single franchise_id is correct for a renamed team, but
         wrong when distinct teams appear in the same league-week. In that case,
         derive stable `{guid}_{team_index}` ids from team_key when available,
-        otherwise from team_name.
+        otherwise from team_name. Yahoo team numbers are dealt out again every
+        season, so Yahoo teams are followed by ``_stage_yahoo_team_links``.
         """
         matchup_cols = self._get_table_columns("matchup")
         required_cols = {"franchise_id", "team_name", "year", "week"}
@@ -376,11 +440,18 @@ class MatchupEnrichmentsMixin:
                 "END"
             )
 
+        def link_expr(alias: str) -> str:
+            return (
+                "(SELECT ANY_VALUE(l.identity_key) FROM _yahoo_team_links l "
+                f"WHERE l.year = {alias}.year AND l.team_key = TRIM(CAST({alias}.team_key AS VARCHAR)))"
+            )
+
         def identity_expr(alias: str) -> str:
             slot = team_slot_expr(alias)
             if has_team_key:
                 return (
                     "CASE "
+                    f"WHEN {link_expr(alias)} IS NOT NULL THEN {link_expr(alias)} "
                     f"WHEN NULLIF({slot}, '') IS NOT NULL "
                     f"THEN 'team_slot:' || {slot} "
                     f"WHEN NULLIF(TRIM(CAST({alias}.team_key AS VARCHAR)), '') IS NOT NULL "
@@ -435,7 +506,17 @@ class MatchupEnrichmentsMixin:
         manager_match = "AND m.manager IS NOT DISTINCT FROM c.manager" if has_manager else ""
         team_key_match = "AND m.team_key IS NOT DISTINCT FROM c.team_key" if has_team_key else ""
         team_slot_order_expr = "TRY_CAST(NULLIF(team_slot, '') AS INTEGER)"
+        linked_flag = f"{link_expr('m')} IS NOT NULL" if has_team_key else "FALSE"
 
+        if has_team_key:
+            self._stage_yahoo_team_links(
+                matchup_t, base_expr=base_franchise_expr("m"), manager_expr=manager_select,
+            )
+        else:
+            conn.execute(
+                "CREATE OR REPLACE TEMP TABLE _yahoo_team_links "
+                "(base_franchise_id VARCHAR, year INTEGER, team_key VARCHAR, identity_key VARCHAR, team_index INTEGER)"
+            )
         conn.execute("DROP TABLE IF EXISTS _franchise_branch_assignments")
         stage_sql = f"""
             CREATE OR REPLACE TEMP TABLE _franchise_branch_assignments AS
@@ -478,6 +559,9 @@ class MatchupEnrichmentsMixin:
                 UNION
                 SELECT base_franchise_id
                 FROM registry_all
+                UNION
+                SELECT base_franchise_id
+                FROM _yahoo_team_links
             ),
             anchor_rows AS (
                 SELECT
@@ -500,6 +584,7 @@ class MatchupEnrichmentsMixin:
                   AND (
                       sw.franchise_id IS NOT NULL
                       OR {base_franchise_expr("m")} IN (SELECT base_franchise_id FROM registry_all)
+                      OR {base_franchise_expr("m")} IN (SELECT base_franchise_id FROM _yahoo_team_links)
                   )
                   AND m.team_name IS NOT NULL
                   AND TRIM(CAST(m.team_name AS VARCHAR)) != ''
@@ -577,8 +662,17 @@ class MatchupEnrichmentsMixin:
             ),
             max_existing AS (
                 SELECT base_franchise_id, COALESCE(MAX(team_index), 0) AS max_team_index
-                FROM registry
+                FROM (
+                    SELECT base_franchise_id, team_index FROM registry
+                    UNION ALL
+                    SELECT base_franchise_id, team_index FROM _yahoo_team_links
+                )
                 GROUP BY base_franchise_id
+            ),
+            linked_index AS (
+                SELECT base_franchise_id, identity_key, MIN(team_index) AS team_index
+                FROM _yahoo_team_links
+                GROUP BY base_franchise_id, identity_key
             ),
             unmatched AS (
                 SELECT
@@ -603,12 +697,13 @@ class MatchupEnrichmentsMixin:
                     COALESCE(ei.existing_branch_key, ei.identity_key) AS branch_key,
                     COALESCE(
                         ei.existing_team_index,
+                        li.team_index,
                         COALESCE(me.max_team_index, 0) + COALESCE(u.new_ordinal, 0)
                     ) AS team_index,
                     COALESCE(
                         ei.existing_resolved_franchise_id,
                         ei.base_franchise_id || '_' || CAST(
-                            COALESCE(me.max_team_index, 0) + COALESCE(u.new_ordinal, 0)
+                            COALESCE(li.team_index, COALESCE(me.max_team_index, 0) + COALESCE(u.new_ordinal, 0))
                             AS VARCHAR
                         )
                     ) AS resolved_franchise_id,
@@ -627,6 +722,9 @@ class MatchupEnrichmentsMixin:
                 LEFT JOIN unmatched u
                   ON u.base_franchise_id = ei.base_franchise_id
                  AND u.identity_key = ei.identity_key
+                LEFT JOIN linked_index li
+                  ON li.base_franchise_id = ei.base_franchise_id
+                 AND li.identity_key = ei.identity_key
             ),
             branch_names AS (
                 SELECT DISTINCT
@@ -640,6 +738,7 @@ class MatchupEnrichmentsMixin:
                 SELECT
                     {base_franchise_expr("m")} AS base_franchise_id,
                     {identity_expr("m")} AS target_identity_key,
+                    {linked_flag} AS is_linked,
                     m.year,
                     m.week,
                     m.team_name,
@@ -681,6 +780,7 @@ class MatchupEnrichmentsMixin:
                     b.anchor_team_key,
                     b.anchor_team_slot,
                     CASE
+                        WHEN tr.is_linked AND tr.target_identity_key = b.identity_key THEN 10000
                         WHEN tr.target_identity_key = b.identity_key
                          AND tr.target_identity_key NOT LIKE 'team_slot:%'
                         THEN 1000
@@ -738,6 +838,7 @@ class MatchupEnrichmentsMixin:
                     tr.team_key,
                     tr.team_slot,
                     tr.target_identity_key,
+                    tr.is_linked,
                     b.identity_key,
                     b.branch_key,
                     b.resolved_franchise_id,

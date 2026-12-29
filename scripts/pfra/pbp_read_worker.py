@@ -102,7 +102,10 @@ def by_length(rec):
     return Sorted()
 
 
-def reader(engine: str):
+def reader(engine: str, threads: int = 0):
+    """threads: how many cores this one reader may use (0 = the engine's own choice: onnxruntime then takes them all, and two readers side by side fight for them)"""
+    if engine == "echo":                                 # tests: no engine, the page's size is its one word
+        return lambda im: [[(0, 0, 1, 1, f"{im.shape[1]}x{im.shape[0]}", 99.0)]]
     bgr = lambda im: cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)  # noqa: E731
     if engine == "tess":
         import pytesseract
@@ -125,7 +128,8 @@ def reader(engine: str):
         E = RapidOCR(params={"Global.text_score": .05, "Global.max_side_len": 4000, "Global.use_cls": False,
                              "Det.ocr_version": OCRVersion.PPOCRV6 if v6 else OCRVersion.PPOCRV5, "Det.model_type": ModelType.SMALL if v6 else ModelType.MOBILE,
                              "Rec.ocr_version": OCRVersion.PPOCRV6 if v6 else OCRVersion.PPOCRV5, "Rec.lang_type": LangRec.CH if srv or v6 else LangRec.EN,
-                             "Rec.model_type": ModelType.SERVER if srv else ModelType.MEDIUM if v6 else ModelType.MOBILE})
+                             "Rec.model_type": ModelType.SERVER if srv else ModelType.MEDIUM if v6 else ModelType.MOBILE,
+                             **({"EngineConfig.onnxruntime.intra_op_num_threads": threads, "EngineConfig.onnxruntime.inter_op_num_threads": 1} if threads else {})})
 
         def v5(im):
             r = E(bgr(im))
@@ -211,7 +215,7 @@ def _start(engine: str, threads: int) -> None:
     if engine.startswith("doctr"):
         import torch
         torch.set_num_threads(threads)
-    _RD = reader(engine)
+    _RD = reader(engine, threads)
 
 
 def _one(a: tuple) -> tuple[list, tuple]:
@@ -238,33 +242,82 @@ def fetch(repo: str, tag: str, name: str, to: Path) -> Path:
     raise SystemExit(f"cannot fetch {tag}/{name}")
 
 
-def bulk(a, out: Path) -> int:
+def pages_of(a, todo: list, tmp: Path):
+    """(bundle number, page) of the whole job, one after the other; the next bundles are fetched while the pages of this one are read"""
     import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    sums: dict = {}
+    for t in dict.fromkeys(u["tag"] for u in todo):
+        sums[t] = json.load(open(fetch(a.repo, t, "bundle.json", tmp / f"{t}.json")))["shards"]
+
+    def get(i: int):
+        u = todo[i]; name = f"shard_{u['shard']:03d}.tar"; tar = fetch(a.repo, u["tag"], name, tmp / f"{i}_{name}")
+        assert hashlib.sha256(tar.read_bytes()).hexdigest() == sums[u["tag"]][name]["sha256"], name
+        with tarfile.open(tar) as tf:
+            meta = json.load(tf.extractfile("pages.json")); ks = [k for k in u["keys"] if k in meta][: a.limit or None]
+            J = [(k, tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0), a.spec) for k in ks]
+        tar.unlink(); return J
+    with ThreadPoolExecutor(2) as ex:
+        F = {i: ex.submit(get, i) for i in range(min(3, len(todo)))}
+        for i in range(len(todo)):
+            J = F.pop(i).result()
+            if i + 3 < len(todo):
+                F[i + 3] = ex.submit(get, i + 3)
+            yield i, J
+
+
+def bulk(a, out: Path) -> int:
+    """the pages of one job. --procs N = N readers side by side, each with its share of the cores; --procs 0 = this machine is timed both ways on the first pages (two readers of two cores, one a core) and goes on the faster way"""
     import multiprocessing as mp
     import os
-    todo = json.load(open(a.plan))[str(a.job)]; n = bad = 0; t0 = time.time(); tmp = out.parent / "bundles"; tmp.mkdir(exist_ok=True); sums: dict = {}
-    threads = max(1, (os.cpu_count() or 2) // a.procs)
-    with mp.get_context("spawn").Pool(a.procs, _start, (a.spec.split(":")[0], threads)) as pool:
-        for i, u in enumerate(todo):
-            name = f"shard_{u['shard']:03d}.tar"; tar = fetch(a.repo, u["tag"], name, tmp / name)
-            if u["tag"] not in sums:
-                sums[u["tag"]] = json.load(open(fetch(a.repo, u["tag"], "bundle.json", tmp / "bundle.json")))["shards"]
-            assert hashlib.sha256(tar.read_bytes()).hexdigest() == sums[u["tag"]][name]["sha256"], name
-            with tarfile.open(tar) as tf:
-                meta = json.load(tf.extractfile("pages.json")); ks = [k for k in u["keys"] if k in meta][: a.limit or None]
-                J = [(k, tf.extractfile(f"{k}.pdf").read(), int(meta[k].get("rot") or 0), a.spec) for k in ks]
-            W, P = [], []
-            for w, p in pool.imap_unordered(_one, J):
-                W += w; P.append(p)
-            pd.DataFrame(W, columns=WC).to_parquet(out / f"words_{i:03d}.parquet", index=False); pd.DataFrame(P, columns=PC).to_parquet(out / f"pages_{i:03d}.parquet", index=False)
-            tar.unlink(); n += len(P); bad += sum(bool(p[3]) for p in P)
-            print(f"{i + 1}/{len(todo)} bundles, {n} pages, {(time.time() - t0) / max(1, n):.1f} s a page, {bad} errors, not in bundle {len(u['keys']) - len(ks) if not a.limit else '-'}", flush=True)
+    todo = json.load(open(a.plan))[str(a.job)]; tmp = out.parent / "bundles"; tmp.mkdir(exist_ok=True); t0 = time.time(); cores = os.cpu_count() or 2; eng = a.spec.split(":")[0]
+    want: dict = {}; W: dict = {}; P: dict = {}; n = bad = 0; src = pages_of(a, todo, tmp); at: dict = {}; ready: list = []; more = True
+
+    def take(k: int) -> list:
+        """the next k pages of the job (fewer at its end)"""
+        nonlocal more
+        while more and len(ready) < k:
+            x = next(src, None)
+            if x is None:
+                more = False
+            else:
+                i, J = x; want[i] = len(J); W[i], P[i] = [], []; at.update({j[0]: i for j in J}); ready.extend(J)
+                if not J:
+                    done(i)
+        q = ready[:k]; del ready[:k]; return q
+
+    def done(i: int) -> None:
+        """a bundle is through: on the disk at once, so that a job cut off by its time limit keeps it"""
+        nonlocal n, bad
+        pd.DataFrame(W.pop(i), columns=WC).to_parquet(out / f"words_{i:03d}.parquet", index=False); p = P.pop(i); pd.DataFrame(p, columns=PC).to_parquet(out / f"pages_{i:03d}.parquet", index=False); n += len(p); bad += sum(bool(x[3]) for x in p)
+        print(f"{i + 1}/{len(todo)} bundles, {n} pages, {(time.time() - t0) / max(1, n):.1f} s a page, {bad} errors, not in bundle {len(todo[i]['keys']) - len(p) if not a.limit else '-'}", flush=True)
+
+    def keep(r) -> float:
+        w, p = r; i = at[p[0]]; W[i] += w; P[i].append(p)
+        if len(P[i]) == want[i]:
+            done(i)
+        return p[2]
+    pool = lambda k: mp.get_context("spawn").Pool(k, _start, (eng, max(1, cores // k)))  # noqa: E731
+    if a.procs > 0:
+        best = a.procs
+    else:
+        ways = sorted({min(2, cores), cores}); T = take(a.trial * len(ways)); rate = {}
+        for x, k in enumerate(ways):                     # every other page goes to each way: pages of one bundle are alike
+            with pool(k) as o:
+                s = [keep(r) for r in o.imap_unordered(_one, T[x::len(ways)])]
+            s = s[k:] or s; rate[k] = k / max(.01, sum(s) / max(1, len(s)))           # the first page of each reader still loads things
+        best = max(rate, key=rate.get); print("readers side by side: pages a second", {k: round(v, 3) for k, v in rate.items()}, "->", best, flush=True)
+    with pool(best) as o:
+        while q := take(best * 60):
+            for r in o.imap_unordered(_one, q):
+                keep(r)
+    assert not W, f"bundles not finished: {sorted(W)}"
     return 1 if bad * 10 > n else 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--pages"); ap.add_argument("--spec", required=True)
-    ap.add_argument("--plan"); ap.add_argument("--job"); ap.add_argument("--repo"); ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--plan"); ap.add_argument("--job"); ap.add_argument("--repo"); ap.add_argument("--procs", type=int, default=1); ap.add_argument("--trial", type=int, default=24)
     ap.add_argument("--out", required=True); ap.add_argument("--limit", type=int, default=0); a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     if a.plan:

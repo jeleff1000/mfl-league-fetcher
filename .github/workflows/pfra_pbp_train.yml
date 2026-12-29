@@ -36,6 +36,16 @@ on:
         required: false
         type: string
         default: ""
+      cut:
+        description: "1 = strips end after the widest word of their batch (reader doctrpfraw)"
+        required: false
+        type: string
+        default: "0"
+      keep:
+        description: "Layers of the picture half that stay, e.g. 0,1,3,4,6,7,9,11 (empty = all)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -84,7 +94,9 @@ jobs:
           EPOCHS: ${{ inputs.epochs }}
           MINUTES: ${{ inputs.minutes }}
           LIMIT: ${{ inputs.limit }}
-        run: python scripts/pfra/pbp_rec_train.py --bundle rec_words.parquet --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --exam 2500 ${START:+--start start.pt} --out out
+          CUT: ${{ inputs.cut }}
+          KEEP: ${{ inputs.keep }}
+        run: python scripts/pfra/pbp_rec_train.py --bundle rec_words.parquet --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --exam 2500 --cut "$CUT" ${KEEP:+--keep "$KEEP"} ${START:+--start start.pt} --out out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -58,11 +58,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--bundle", required=True); ap.add_argument("--out", required=True); ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--epochs", type=int, default=3); ap.add_argument("--minutes", type=float, default=240); ap.add_argument("--bs", type=int, default=64); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--start", default="", help="weights of an earlier round (parseq_pfra.pt) to go on from"); ap.add_argument("--exam", type=int, default=0, help="words in the exam (0 = all)")
+    ap.add_argument("--cut", type=int, default=0, help="1 = the strips end after the widest word of their batch (pbp_strips.cut)"); ap.add_argument("--keep", default="", help="layers of the picture half that stay, e.g. 0,1,3,4,6,7,9,11")
     a = ap.parse_args(); out = Path(a.out); out.mkdir(parents=True, exist_ok=True); rng = random.Random(7); torch.manual_seed(7); t0 = time.time()
+    import pbp_strips as S
     from doctr.models import recognition_predictor
     P = recognition_predictor("parseq", pretrained=True); M = P.model; vocab = set(M.vocab)
     if a.start:
-        w = torch.load(a.start, map_location="cpu", weights_only=True); M.load_state_dict({q: v.float() if v.is_floating_point() else v for q, v in w.items()}); print("goes on from", a.start, flush=True)
+        S.load(M, torch.load(a.start, map_location="cpu", weights_only=True)); print("goes on from", a.start, flush=True)
     d = pd.read_parquet(a.bundle); d = d[d.text.map(lambda t: 0 < len(t) <= 30 and set(t) <= vocab)].reset_index(drop=True); pics = [picture(b) for b in d.png]
     fit = np.array([p.shape[1] / p.shape[0] < 8 for p in pics]); tr = np.flatnonzero(~d.held.values & fit); ho = np.flatnonzero(d.held.values & fit)
     if a.exam and len(ho) > a.exam:
@@ -72,14 +74,18 @@ def main() -> int:
     print(len(tr), "to learn from,", len(ho), "held out", d.why[tr].value_counts().to_dict(), "threads", torch.get_num_threads(), flush=True)
     hp, hr = [pics[i] for i in ho], d.loc[ho, ["key", "game", "season", "why", "read", "text"]]
     score = lambda r: float(np.mean([g.ok.mean() for _, g in r.groupby("why") if len(g) >= 20] or [0]))  # noqa: E731
-    r0 = exam(P, hp, hr); best, log = score(r0), [dict(step=0, score=score(r0))]; hr["before"] = r0.got
+    r0 = exam(P, hp, hr); best, log = score(r0), [dict(step=0, score=score(r0))]; hr["before"] = r0.got; shape = [p.shape[1] / p.shape[0] for p in pics]
+    if a.cut or a.keep:                                    # another reader: whatever it learns is kept, the start's exam stands beside it
+        by = sorted(range(len(hp)), key=lambda i: hp[i].shape[1] / hp[i].shape[0]); hp = [hp[i] for i in by]; hr = hr.iloc[by]; P.pre_processor.batch_size = 32; best = -1.0
+        M = S.slim(M, [int(x) for x in a.keep.split(",")]) if a.keep else M; M = S.cut(M) if a.cut else M
+        r = exam(P, hp, hr[["key", "game", "season", "why", "read", "text"]]); print("changed, not taught yet", round(100 * score(r), 2), flush=True)
     hard = d.why.isin(["word", "name", "gain", "opening"]).values & (not a.start); order0 = [i for i in tr for _ in range(2 if hard[i] else 1)]
     steps = a.epochs * (len(order0) // a.bs); opt = torch.optim.AdamW(M.parameters(), lr=a.lr, weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=max(2, steps), pct_start=.1); n, run, stop = 0, [], False
     for ep in range(a.epochs):
         rng.shuffle(order0)
-        for k in range(0, len(order0) - a.bs + 1, a.bs):
-            M.train(); idx = order0[k:k + a.bs]; x = P.pre_processor([worn(pics[i], rng) for i in idx]); x = torch.cat(list(x))
+        for idx in S.like_shapes(order0, shape, a.bs, rng) if a.cut else [order0[k:k + a.bs] for k in range(0, len(order0) - a.bs + 1, a.bs)]:
+            M.train(); x = P.pre_processor([worn(pics[i], rng) for i in idx]); x = torch.cat(list(x))
             y = [d.text[i] for i in idx]
             loss = M(x, target=y)["loss"]; opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(M.parameters(), 5); opt.step(); sch.step(); n += 1; run.append(float(loss))
             if n % 25 == 0:
@@ -89,7 +95,7 @@ def main() -> int:
                 r = exam(P, hp, hr[["key", "game", "season", "why", "read", "text"]]); s = score(r); log.append(dict(step=n, score=s)); print("exam", n, round(100 * s, 2), "best so far", round(100 * best, 2), flush=True)
                 if s > best:
                     best = s; hr["after"] = r.got.values; torch.save({q: v.half() if v.is_floating_point() else v for q, v in M.state_dict().items()}, out / "parseq_pfra.pt")
-                json.dump(dict(log=log, lr=a.lr, learned=len(tr), held=len(ho)), open(out / "exam.json", "w"))
+                json.dump(dict(log=log, lr=a.lr, cut=a.cut, keep=a.keep, learned=len(tr), held=len(ho)), open(out / "exam.json", "w"))
             if stop:
                 break
         if stop:

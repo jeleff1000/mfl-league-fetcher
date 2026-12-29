@@ -6,7 +6,7 @@ engines   tess     Tesseract, one uniform block            v4      PP-OCRv4 mobi
           v4big    PP-OCRv4 mobile at full 300 dpi size     v5en    PP-OCRv5 English recogniser, full size
           v5srv    PP-OCRv5 server recogniser, full size    v6      PP-OCRv6 medium recogniser, full size
           doctr   docTR db_resnet50 + parseq   doctrbig the same, words found on a larger picture (doctrvit / doctrcrnn: with
-                  another recogniser; doctrpfra: parseq taught on these sheets, weights in/parseq_pfra.pt)      trocr  v5 lines + TrOCR printed
+                  another recogniser; doctrpfra(s|w): parseq taught on these sheets, weights in/parseq_pfra.pt)      trocr  v5 lines + TrOCR printed
 clean-ups turn     as scanned; a page that reads as nonsense is read again the other three ways up, the best is kept
           raw      as scanned      clean  straightened, background flattened, specks dropped      soft  clean + slight blur
 Output: <out>/words.parquet  key, spec, line, word, x0, y0, x1, y1, text, conf     <out>/pages.parquet  key, spec, sec, error, turned
@@ -159,9 +159,12 @@ def reader(engine: str, threads: int = 0):
     if engine.startswith("doctr"):
         from doctr.models import ocr_predictor
         M = ocr_predictor("db_resnet50", {"doctrvit": "vitstr_base", "doctrcrnn": "crnn_vgg16_bn"}.get(engine, "parseq"), pretrained=True, assume_straight_pages=True)
-        if engine in ("doctrpfra", "doctrpfras", "doctrpfraq"):      # the word reader taught on the PFRA sheets (pbp_rec_train.py); s = the same, words of like length read together; q = s with 8-bit weights
+        if engine in ("doctrpfra", "doctrpfras", "doctrpfraq", "doctrpfraw"):      # the word reader taught on the PFRA sheets (pbp_rec_train.py); s = the same, words of like length read together; q = s with 8-bit weights; w = s, blank ends of the strips cut off (weights taught with --cut 1)
+            import pbp_strips
             import torch
-            M.reco_predictor.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in torch.load("in/parseq_pfra.pt", map_location="cpu", weights_only=True).items()})
+            pbp_strips.load(M.reco_predictor.model, torch.load("in/parseq_pfra.pt", map_location="cpu", weights_only=True))
+            if engine == "doctrpfraw":
+                pbp_strips.cut(M.reco_predictor.model)
             if engine == "doctrpfraq":
                 M.reco_predictor.model = torch.ao.quantization.quantize_dynamic(M.reco_predictor.model.eval(), {torch.nn.Linear}, dtype=torch.qint8)
             if engine != "doctrpfra":

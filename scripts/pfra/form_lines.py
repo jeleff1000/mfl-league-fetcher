@@ -24,7 +24,7 @@ _ED = Path(__file__).with_name("fis_editions.json")
 EDITIONS = json.loads(_ED.read_text()) if _ED.exists() else {}
 FLOOR = 0.45                          # of 2: a sheet that is not this form (typed, computer print) reaches 0.06-0.28, the faintest real one 0.6
 OWN_COLUMNS, FAINT = 0.5, 0.25        # a table's column lines against the sheet's: PUNTING differs between printings of the same rows / elsewhere only faint
-HALF = (.33, .495)                    # a half's width in page widths: a full page 0.37, a scan cut at the form's edge 0.48
+HALF = (.29, .495)                    # a half's width in page widths: a full page 0.37, a form small on a long page 0.32, a scan cut at the form's edge 0.48
 
 
 def _maps(img):
@@ -112,7 +112,7 @@ def _halves(H, V, Hs, Vs, prof, cum, R, C):
     pulls -> ({V, H: placement}, score of the sheet)"""
     h, w = H.shape; ys = np.array([r[0] for r in R], float); xs = np.array([c[0] for c in C], float); cm = np.array([(c[1] + c[2]) / 2 for c in C])
     wide = max(r[2] for r in R) - min(r[1] for r in R); row = np.median(np.diff(np.unique(ys))); tries = []
-    for sy in np.linspace(HALF[0], HALF[1], 60) * w / wide:
+    for sy in np.linspace(HALF[0], HALF[1], 75) * w / wide:
         y = ys * sy; lo, hi = int(-np.quantile(y, .1)), int(h - np.quantile(y, .85))
         ty = np.arange(lo - 60, hi + 60, 4)
         if len(ty):

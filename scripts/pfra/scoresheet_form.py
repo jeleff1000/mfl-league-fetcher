@@ -670,10 +670,24 @@ def choose(cands, C, K):
     return sorted(j for _, j in best.values())
 
 
+GREY = 225       # the page's middle grey is under this: the paper itself is grey, not the ink on it
+
+
+def on_white(img):
+    """a sheet scanned on grey paper with its background divided out; None where the paper is white. 12-29: 30 plain, legible sheets of 1971-87 (paper
+    at 150) gave no table at all, because the rules and the writing were looked for by fixed darkness; divided out: 14 tables, 40 columns that add up"""
+    if np.median(img) >= GREY:
+        return None
+    s = cv2.medianBlur(cv2.resize(img, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), 41); bg = cv2.resize(s, (img.shape[1], img.shape[0]))
+    return np.clip(img.astype(np.float32) * 255 / np.maximum(bg, 1), 0, 255).astype(np.uint8)
+
+
 def read_best(img, passes, net, tally=None):
     """the sheet read by its best cuts (candidates, choose) -> as read(). One side of the sheet is one team: its label is the one most of
     its tables carry"""
-    kind, cs = candidates(img, passes)
+    kind, cs = candidates(img, passes); white = on_white(img)
+    if white is not None:                          # the cuts carry their own crops: those of the grey page and of the white one stand side by side
+        k, more = candidates(white, passes); kind, cs = k or kind, [dict(c, white=True) for c in more] + cs
     if not cs:
         return "SCORESHEET NO_SECTIONS", None, None, []
     Cs = []
@@ -689,7 +703,7 @@ def read_best(img, passes, net, tally=None):
         label = {"L": "V", "R": "H"}
     if tally is not None:
         for c in keep:
-            for k in (f"{kind} ink" if c["ink"] else f"{kind} rules", "first pass" if c["nth"] == 0 else "another pass", *(["totals fallback"] if c["fallback"] else [])):
+            for k in (f"{kind} ink" if c["ink"] else f"{kind} rules", "first pass" if c["nth"] == 0 else "another pass", *(["totals fallback"] if c["fallback"] else []), *(["background taken out"] if c.get("white") else [])):
                 tally[k] = tally.get(k, 0) + 1
     keep.sort(key=lambda c: (list(CODES).index(c["section"]) if c["section"] in CODES else 9, c["side"]))
     return compose_and_read([(label[c["side"]], *c["group"][1:]) for c in keep], net, aspect=kind == "later")

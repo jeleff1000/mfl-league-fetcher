@@ -73,6 +73,8 @@ def read_one(pdf: bytes, rot: int, words, net, m=None, net2=None, net3=None, geo
             st, C, D, G = _s4b_read(img, W, net)
         else:
             st, C, D, G = SS.read(img, W, net)
+        if C is not None and geom_only:
+            return "OK", None, None, D, G
         if C is not None:
             C, K = _three(D, G, C, net2, net3)
             return "OK", C, K, D, G
@@ -293,6 +295,12 @@ def score_season(found, rosters, nets, out):
         tmp.unlink()
 
 
+def _family(m, G):
+    """'club' / 'score' / '': whose own readers a page takes"""
+    return "club" if any(sec.get("layout") == "club" for sec in G) else \
+        "score" if SS.is_scoresheet(pd.DataFrame(m.get("words") or [], columns=["text", "x0", "y0", "x1", "y1"])) else ""
+
+
 def _lead(nets):
     """the name reader whose place a family's own one takes (label_identity gives it the section-membership match)"""
     return "s0synth" if "s0synth" in nets else sorted(nets)[0]
@@ -431,14 +439,16 @@ def main():
         for i, (key, m) in enumerate(sorted(meta.items())[: a.limit or None]):
             if a.rowonly:
                 try:
+                    fold = WP.fold_of(m.get("game")); mine = {f: r[fold] for f, r in own.items()}
                     st, _c, _k, img, G = read_one(tf.extractfile(f"{key}.pdf").read(), int(m.get("rot") or 0), m.get("words") or [], net,
-                                                  m, geom_only=True)
+                                                  m, geom_only=True, own={f: r[0] for f, r in mine.items()})
                     if st == "OK" and rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
                     if st == "OK" and a.namescore and m.get("game"):
                         X, rw = name_crops(img, G)
-                        if X:
-                            found[key] = (X, rw, m["game"])
+                        if X:                 # 12-28: a names-only run too uses the family's own name reader
+                            fam = _family(m, G)
+                            found[key] = (X, rw, m["game"], (fam, fold) if fam in mine else None)
                 except Exception as e:  # noqa: BLE001 - a bad page never sinks the shard
                     st = f"ERROR {e!r}"[:200]
                 status[key] = st
@@ -466,8 +476,7 @@ def main():
                                     for code, (a, b), h in zip(FL.codes_of(sec), sec["cols"], sec["heads"])]
                     if rnet is not None:
                         rreads += [(key, *r_) for r_ in row_reads(img, G, rnet)]
-                    fam = "club" if any(sec.get("layout") == "club" for sec in G) else \
-                        "score" if SS.is_scoresheet(pd.DataFrame(m.get("words") or [], columns=["text", "x0", "y0", "x1", "y1"])) else ""
+                    fam = _family(m, G)
                     for sec in G:                # a club sheet: the OCR words standing in each cell, a third read (12-27)
                         n_ = len(sec["rows"])
                         wreads += [(key, sec["panel"], sec["section"], i_, i_ >= n_, c_, t_) for i_, w_ in enumerate(sec.get("wreads") or [])
@@ -503,7 +512,7 @@ def main():
         if a.namescore:
             print("name cells", sum(len(v[0]) for v in found.values()), "on", len(found), "pages", flush=True)
             if found:
-                score_season(found, a.namescore, nets, out)
+                score_by_family(found, a.namescore, nets, own, out)
         pd.DataFrame({"key": list(status), "status": list(status.values()), "ver": VER}).to_parquet(out / "fis_status.parquet", index=False)
         print("row reads", len(rreads), "cells on", len(status), "pages", flush=True)
         return 0

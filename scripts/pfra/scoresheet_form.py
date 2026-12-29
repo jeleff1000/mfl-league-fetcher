@@ -556,6 +556,32 @@ def _fit(c, w, h, aspect):
     return np.pad(r, ((0, 0), (left, w - r.shape[1] - left)), constant_values=255)
 
 
+def _written(c):
+    """where the writing of a name box begins and ends (px), without the column rules and specks; None = nothing written"""
+    h, w = c.shape
+    paper, dark = np.percentile(c, 75), np.percentile(c, 1)
+    b = (c < paper - 0.45 * (paper - dark)).astype(np.uint8)
+    m, e = max(2, int(0.14 * h)), max(3, int(0.012 * w))
+    b[:m] = 0; b[h - m:] = 0; b[:, :e] = 0; b[:, w - e:] = 0
+    n, _, st, _ = cv2.connectedComponentsWithStats(b, connectivity=8)
+    k = [i for i in range(1, n) if st[i, 4] >= 0.012 * h * h and not (st[i, 3] >= 0.66 * h and st[i, 2] <= 0.08 * h)]
+    return (min(st[i, 0] for i in k), max(st[i, 0] + st[i, 2] for i in k)) if k else None
+
+
+def _name(c):
+    """a name box into the composed name column. 12-28: every box was squeezed to one width; RUSHING's is twice as wide as the other
+    tables', its names came out at 40% of their width and 1 in 5 was matched to a man (receiving 7 in 10). A box wider than the column
+    is cut to its writing and keeps the proportions; the others stay as they were (the readers learned them so)"""
+    h, w = c.shape
+    at = _written(c) if min(h, w) >= 8 and w * RH > 1.15 * NW * h else None
+    if at is None:
+        return cv2.resize(c, (NW, RH), interpolation=cv2.INTER_AREA)
+    p = int(0.35 * h); c2 = c[:, max(0, at[0] - p):min(w, at[1] + p)]
+    nw = min(NW, max(1, int(round(c2.shape[1] * RH / h))))
+    left = min(12, NW - nw)
+    return np.pad(cv2.resize(c2, (nw, RH), interpolation=cv2.INTER_AREA), ((0, 0), (left, NW - nw - left)), constant_values=int(np.median(c)))
+
+
 def compose_and_read(groups, net, aspect=False):
     """each group's rows stacked in one composed image, every column resized to one width; read as FIS sections"""
     ncol = max(len(g[5]) for g in groups)
@@ -565,7 +591,7 @@ def compose_and_read(groups, net, aspect=False):
         y0 = y
         body = []
         for crop in rows + ([tot] if tot is not None else []):
-            parts = [cv2.resize(crop[0], (NW, RH), interpolation=cv2.INTER_AREA)] + \
+            parts = [_name(crop[0])] + \
                     [_fit(c, VW, RH, aspect) for c in crop[1:len(codes) + 1]]
             line = np.hstack(parts)
             line = np.pad(line, ((0, 0), (0, Wd - line.shape[1])), constant_values=255)

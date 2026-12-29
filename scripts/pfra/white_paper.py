@@ -33,6 +33,23 @@ def white(X):
     return out
 
 
+class Fast:
+    """a trained box or name reader compiled for reading only (12-29): 4 ms a box instead of 10, the same figures to 0.00001. The layers behind the
+    pictures stay as they are, so any number of boxes goes in"""
+
+    def __init__(self, net):
+        import torch
+        eg = torch.rand(4, 1, 48, 160)
+        with torch.no_grad():
+            self.cnn = torch.jit.optimize_for_inference(torch.jit.freeze(torch.jit.trace(net.cnn, eg).eval()))
+        self.rnn, self.fc = net.rnn, net.fc
+
+    def __call__(self, x):
+        import torch
+        with torch.no_grad():
+            o, _ = self.rnn(self.cnn(x).squeeze(2).permute(0, 2, 1)); return self.fc(o)
+
+
 class Learned:
     """a trained reader behind the same call as the old ones: grey scans are made white first. strokes: it reads a lone stroke itself
     (a 1, or the rest of a printed line = nothing written), where the old readers take every lone stroke for a 1 by rule"""
@@ -55,7 +72,7 @@ def load(folder) -> dict:
     from grid_worker import NCRNN
 
     def one(kind, p):
-        n = kind(); n.load_state_dict(torch.load(p, map_location="cpu", weights_only=True)); n.eval(); return Learned(n)
+        n = kind(); n.load_state_dict(torch.load(p, map_location="cpu", weights_only=True)); n.eval(); return Learned(Fast(n))
     out = {}
     for d in sorted(p for p in Path(folder).glob("*") if (p / "digits_0.pt").exists()):
         out[d.name] = {k: (one(CRNN, d / f"digits_{k}.pt"), one(NCRNN, d / f"names_{k}.pt")) for k in range(FOLDS)}

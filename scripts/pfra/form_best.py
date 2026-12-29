@@ -29,7 +29,7 @@ def _headed(L, passes, shape) -> list:
             if len(p):
                 x = (p.x0 + p.x1) / 2 * w; y = (p.y0 + p.y1) / 2 * h; q = p.assign(_x=x)[(y >= s["header"][0]) & (y <= s["header"][1])]
                 heads.append([" ".join(q.text[(q._x >= a) & (q._x <= b)].astype(str)) for a, b in s["cols"]])
-        own = [FL.heading_check(s["section"], t) for t in heads]
+        own = [FL.heading_check(s["section"], t, FL.codes_of(s), FL.TITLED_VOCAB if s.get("codes") else None) for t in heads]
         if any(o.startswith("WRONG") for o in own) and "OK" not in own:
             continue
         ok = [t for t, o in zip(heads, own) if o == "OK"]
@@ -49,7 +49,7 @@ def candidates(img, passes, geo=None, titled=True) -> list:
     L = sorted(_headed(L, passes, img.shape), key=lambda s: -s["fit"]); top = {}      # the better fit of the two printings stands first in each table
     for s in L:
         top.setdefault((s["panel"], s["section"]), s["fit"])
-    cuts = [(0, "lines", s) for s in L]
+    cuts = [(0, "lines", s) for s in L]; own = {(s["panel"], s["section"]): tuple(s.get("codes") or ()) for s in L[::-1] if s["section"] in ("PUNTING", "FUMBLES") and s["fit"] >= FITS}      # the printing its ruled lines show
     for i, w in enumerate(p for p in passes if len(p)):
         G = FL.geometry(img, w); cuts += [(i, "standard", s) for s in G]
         if geo and len(G) >= 2:
@@ -59,6 +59,8 @@ def candidates(img, passes, geo=None, titled=True) -> list:
         if sure:
             break
     for i, kind, s in cuts:
+        if tuple(s.get("codes") or ()) != own.get((s["panel"], s["section"]), tuple(s.get("codes") or ())):
+            continue                                     # six columns laid over four add up too (yards under TB): the lines have said which printing it is
         k = _shape(s)
         if k not in seen and s["rows"]:
             seen.add(k); out.append(dict(side=s["panel"], section=s["section"], ink=kind, nth=i, sec=s,
@@ -84,6 +86,7 @@ def best(img, passes, net, geo=None, titled=True, tally=None) -> tuple:
     for k, im in enumerate((img, darker(img))):
         if im is None:
             continue
+        im = LN.under_one_another(im, [c["sec"] for c in cs])
         C = FL.read_cells(im, [dict(c["sec"], panel=str(j)) for j, c in enumerate(cs)], net)
         if not len(C):
             continue

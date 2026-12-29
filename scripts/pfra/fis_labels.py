@@ -747,6 +747,18 @@ ADDITIVE = {"ATT", "YDS", "TD", "COMP", "INT", "NO", "FC", "TB", "IN20", "FUM", 
             "OPPYDS", "OPPTD", "OUTBDS", "YLOST", "BLK", "FTD", "YGAIN"}   # columns whose player rows sum to the TOTALS row (not AVG, LG, TKD)
 
 
+_READ: dict = {}       # what each reader said of each box of the page in hand: the choice of the cut and the reading itself ask for the same boxes
+
+
+def _votes(DR, net, crops: dict) -> dict:
+    """DR.vote, each box once a reader and page (fis_labels_worker.read_one empties the store)"""
+    import hashlib
+    at = {k: (id(net), c.shape, hashlib.blake2b(np.ascontiguousarray(c), digest_size=16).digest()) for k, c in crops.items()}
+    for k, v in DR.vote(net, {k: c for k, c in crops.items() if at[k] not in _READ}).items():
+        _READ[at[k]] = v
+    return {k: list(_READ[a]) for k, a in at.items() if a in _READ}
+
+
 def read_cells(img, G, net):
     """every cell of every section (player rows and the TOTALS row) read by the team digit CRNN (3 votes, def_read's
     vote / agreed); a cell without ink is BLANK (no row), a unanimous dash is '0' -> DataFrame(panel, section, row, col,
@@ -766,7 +778,7 @@ def read_cells(img, G, net):
                 if cc.size and DR.has_ink(cc):
                     crops[(i, c)] = cc
         tot_row = len(s["rows"])
-        for (i, c), ls in DR.vote(net, crops).items():
+        for (i, c), ls in _votes(DR, net, crops).items():
             col = codes_of(s)[c]
             if getattr(net, "strokes", False) and ls.count("") * 2 > len(ls) and DR.lone_stroke(crops[(i, c)]):
                 continue                    # P15 (12-28): the rest of a printed line, nothing written

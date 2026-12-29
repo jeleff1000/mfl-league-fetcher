@@ -13,6 +13,7 @@ This module is GEOMETRY (+ a drawing for checking by eye); reading / checks / id
 import argparse
 import re
 import sys
+import zlib
 from pathlib import Path
 
 import cv2
@@ -94,13 +95,27 @@ def bands(lab):
     return out
 
 
+_INK = {}
+
+
+def _page_ink(img):
+    """the page's ink, black on white, made once a page (12-29: it was made again for every box asked about, 312 times on one score sheet,
+    half of the time of a page). Known by the picture's own bytes, so a picture changed in place is made anew"""
+    k = (img.shape, zlib.crc32(np.ascontiguousarray(img)))
+    if k not in _INK:
+        b = cv2.GaussianBlur(img, (0, 0), 1.5)
+        # LOCAL contrast (12-14: a 1976 page's grey rules never pass a fixed < 170 cut): a pixel is ink when it is darker
+        # than its neighbourhood, plus the fixed cut for solid rules
+        ad = cv2.adaptiveThreshold(b, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 10)
+        while len(_INK) > 1:
+            _INK.pop(next(iter(_INK)))
+        _INK[k] = ((b < 170) | (ad > 0)).astype(np.uint8)
+    return _INK[k]
+
+
 def rules(img, axis, x0, x1, y0, y1, frac=0.5, dotted=False):
     """printed rules inside a box: axis 'h' -> y positions, 'v' -> x positions (de-dithered first)"""
-    b = cv2.GaussianBlur(img, (0, 0), 1.5)
-    # LOCAL contrast (12-14: a 1976 page's grey rules never pass a fixed < 170 cut): a pixel is ink when it is darker
-    # than its neighbourhood, plus the fixed cut for solid rules
-    ad = cv2.adaptiveThreshold(b, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 10)
-    bw = ((b < 170) | (ad > 0)).astype(np.uint8)[y0:y1, x0:x1]
+    bw = _page_ink(img)[y0:y1, x0:x1]
     if not bw.size:
         return []
     if axis == "h":

@@ -398,8 +398,14 @@ def _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=False, last=Fal
     return rows, tot, heads
 
 
-def _groups_early(img, words, why):
-    """the 1940s-50s printing: sections by header words (PLAYERS / PASSER / ...), fixed column orders (CODES)"""
+def _across(tabs, W):
+    """where a team's tables stand on the sheet: the middle of them as a share of its width"""
+    return float(np.mean([(name[0] + vals[-1][1]) / 2 / W for name, vals in tabs]))
+
+
+def _groups_early(img, words, why, ink=False):
+    """the 1940s-50s printing: sections by header words (PLAYERS / PASSER / ...), fixed column orders (CODES). ink: the rows cut around the
+    written lines (_ink_cut), for a hand that wrote ACROSS the rules: cut between them, every digit is halved"""
     H, W = img.shape
     hdr = header_rows(words, H)
     if not any(h[0] for h in hdr):
@@ -419,7 +425,7 @@ def _groups_early(img, words, why):
         for panel, tabs in per.items():
             rows, tot, heads = [], None, None
             for k_, (name, vals) in enumerate(tabs):
-                got = _cut_rows(img, words, name, vals, y, y_end, title, H, W, last=k_ == len(tabs) - 1 and tot is None)
+                got = _cut_rows(img, words, name, vals, y, y_end, title, H, W, ink=ink, last=k_ == len(tabs) - 1 and tot is None)
                 if got is None:
                     why.append((s, panel, "no header band"))
                     continue
@@ -427,7 +433,7 @@ def _groups_early(img, words, why):
                 tot = got[1] if got[1] is not None else tot
                 heads = heads or got[2]
             if rows:
-                groups.append((panel, s, rows, tot, heads or [""] * len(CODES[s]), CODES[s]))
+                groups.append((panel, s, rows, tot, heads or [""] * len(CODES[s]), CODES[s], _across(tabs, W)))
     return groups, None
 
 
@@ -492,7 +498,7 @@ def _side(words, name, y, H, W):
     return None
 
 
-def _groups_later(img, words, why):
+def _groups_later(img, words, why, ink=True):
     """the 1960s-80s printing: sections by their centred TITLES, value columns coded by their own headings"""
     H, W = img.shape
     T = [t for t in _titles(words) if t[0] in LATER_ORDER or t[0] == "FUMBLES"]
@@ -527,7 +533,7 @@ def _groups_later(img, words, why):
         for panel, tabs in per.items():
             rows, tot, heads, codes = [], None, None, None
             for k_, (name, vals) in enumerate(tabs):
-                got = _cut_rows(img, words, name, vals, y, y_end, True, H, W, ink=True, last=k_ == len(tabs) - 1 and tot is None)
+                got = _cut_rows(img, words, name, vals, y, y_end, True, H, W, ink=ink, last=k_ == len(tabs) - 1 and tot is None)
                 if got is None:
                     continue
                 cds = later_codes(s, got[2])
@@ -539,7 +545,7 @@ def _groups_later(img, words, why):
                 tot = got[1] if got[1] is not None else tot
                 heads = heads or got[2]
             if rows and codes:
-                groups.append((panel, s, rows, tot, heads, codes))
+                groups.append((panel, s, rows, tot, heads, codes, _across(tabs, W)))
     return groups, (None if T else "SCORESHEET NO_TITLES")
 
 
@@ -587,7 +593,7 @@ def compose_and_read(groups, net, aspect=False):
     ncol = max(len(g[5]) for g in groups)
     Wd = NW + ncol * VW
     strips, G, y = [], [], 0
-    for panel, s, rows, tot, heads, codes in groups:
+    for panel, s, rows, tot, heads, codes, *_x in groups:
         y0 = y
         body = []
         for crop in rows + ([tot] if tot is not None else []):
@@ -606,3 +612,84 @@ def compose_and_read(groups, net, aspect=False):
     D = np.vstack(strips)
     C = FL.read_cells(D, G, net)
     return "OK", C, D, G
+
+
+def _same(g) -> tuple:
+    """two passes that cut a table alike give one candidate"""
+    return tuple(c.shape + (int(c.sum()),) for r in g[2] + ([g[3]] if g[3] is not None else []) for c in r) + tuple(g[5]) + (g[3] is None,)
+
+
+def candidates(img, passes):
+    """every way the sheet's tables can be cut -> (the printing, [dict(side, panel, section, group, ink, fallback, nth pass)]): each OCR pass
+    names other headings, and with them other tables (12-29, a 1953 sheet: 14 tables by one pass, 2 by another); the early printing's rows
+    between its rules AND around the written lines; without and with the TOTALS row taken as the last ruled band (S4A)"""
+    passes = [w for w in passes if len(w)]
+    if not passes:
+        return None, []
+    img, allw = normalize(img, pd.concat([w.assign(_p=i) for i, w in enumerate(passes)], ignore_index=True))
+    ws = [allw[allw._p == i].drop(columns="_p").reset_index(drop=True) for i in range(len(passes))]
+    routes = [r for r in map(route, ws) if r]
+    if not routes:
+        return None, []
+    kind = max(routes, key=lambda r: (routes.count(r), r == routes[0])); out, seen = [], set(); had = "S4A" in FL.PILOT
+    try:
+        for i, w in enumerate(ws):
+            for ink in ((False, True) if kind == "early" else (True,)):
+                for fb in (False, True):
+                    (FL.PILOT.add if fb else FL.PILOT.discard)("S4A")
+                    for g in (_groups_later if kind == "later" else _groups_early)(img, w, [], ink)[0]:
+                        side = "L" if g[6] < 0.5 else "R"; k = (side, g[1]) + _same(g)
+                        if k not in seen:
+                            g = (*g[:2], [[c.copy() for c in r] for r in g[2]], g[3] and [c.copy() for c in g[3]], *g[4:])      # a crop is a view: it held its page
+                            seen.add(k); out.append(dict(side=side, panel=g[0], section=g[1], group=g, ink=ink, fallback=fb, nth=i))
+    finally:
+        (FL.PILOT.add if had else FL.PILOT.discard)("S4A")
+    return kind, out
+
+
+def choose(cands, C, K):
+    """one cut per side and section: the one with the most columns that add up to a printed total over 0 (as read before repaired), then the
+    fewest that miss it. Where nothing adds up: the way of cutting that proved most on the rest of the sheet, then the first pass.
+    C, K: every candidate read, panel = its number"""
+    tot = {(str(p), c): v for p, c, v, t in zip(C.panel, C.col, pd.to_numeric(C.literal, errors="coerce"), FL.as_bool(C.total)) if t}
+    n = {str(j): [0, 0, 0] for j in range(len(cands))}
+    for p, c, ck in zip(K.panel, K.col, K["check"]):
+        real = (tot.get((str(p), c)) or 0) > 0
+        n[str(p)][0] += 2 * (ck == "PROVEN" and real) + (ck == "SOLVED" and real); n[str(p)][1] += ck in ("PROVEN", "SOLVED"); n[str(p)][2] += ck == "TOTALS_FAIL"
+    ways = {}
+    for j, c in enumerate(cands):
+        ways[c["ink"]] = ways.get(c["ink"], 0) + n[str(j)][0] / max(1, sum(o["ink"] == c["ink"] for o in cands))
+    best = {}
+    for j, c in enumerate(cands):
+        a = n[str(j)]
+        if c["fallback"] and not a[0]:
+            continue                               # a TOTALS row nobody read is believed only when something adds up to it (S4B)
+        v = (a[0], -a[2], a[1], ways[c["ink"]] if not a[0] else 0, -j); k = (c["side"], c["section"])
+        if k not in best or v > best[k][0]:
+            best[k] = (v, j)
+    return sorted(j for _, j in best.values())
+
+
+def read_best(img, passes, net, tally=None):
+    """the sheet read by its best cuts (candidates, choose) -> as read(). One side of the sheet is one team: its label is the one most of
+    its tables carry"""
+    kind, cs = candidates(img, passes)
+    if not cs:
+        return "SCORESHEET NO_SECTIONS", None, None, []
+    Cs = []
+    for a in range(0, len(cs), 40):
+        part = cs[a:a + 40]
+        Cs.append(compose_and_read([(str(a + j), *c["group"][1:]) for j, c in enumerate(part)], net, aspect=kind == "later")[1])
+    C = pd.concat(Cs, ignore_index=True); keep = [cs[j] for j in choose(cs, C, FL.checks(C))]
+    label = {}
+    for side in ("L", "R"):
+        v = [c["panel"] for c in cs if c["side"] == side]
+        label[side] = max(sorted(set(v)), key=v.count) if v else None
+    if label["L"] == label["R"]:
+        label = {"L": "V", "R": "H"}
+    if tally is not None:
+        for c in keep:
+            for k in (f"{kind} ink" if c["ink"] else f"{kind} rules", "first pass" if c["nth"] == 0 else "another pass", *(["totals fallback"] if c["fallback"] else [])):
+                tally[k] = tally.get(k, 0) + 1
+    keep.sort(key=lambda c: (list(CODES).index(c["section"]) if c["section"] in CODES else 9, c["side"]))
+    return compose_and_read([(label[c["side"]], *c["group"][1:]) for c in keep], net, aspect=kind == "later")

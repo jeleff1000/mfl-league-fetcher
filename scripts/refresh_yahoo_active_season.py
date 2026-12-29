@@ -2336,6 +2336,7 @@ def _run_active_local_pipeline(
             db_name=db_name,
             active_year=active_year,
         )
+        provider_schedule = _canonical_schedule_row_keys(provider_schedule)
         if not provider_schedule.empty:
             local_db.merge_table(
                 "schedule",
@@ -2392,6 +2393,30 @@ def _run_active_local_pipeline(
         has_finalized_matchups=has_finalized_matchups,
     )
     return restored_active_derived_values
+
+
+def _canonical_schedule_row_keys(provider_schedule: pd.DataFrame) -> pd.DataFrame:
+    """Key provider rows by the franchise they now belong to.
+
+    A provider builds ``manager_week`` from its own team id. After a saved merge
+    the row belongs to another franchise, and the rows derived from ``matchup``
+    are keyed by that one, so the old key would add the team a second time (a
+    completed bye week of a merged manager: the row has no score and is kept).
+    Two teams of one franchise in the same week keep their own keys: one shared
+    key would drop one of them.
+    """
+    if provider_schedule.empty or not {"manager_week", "franchise_id", "year", "week"} <= set(provider_schedule):
+        return provider_schedule
+    result = provider_schedule.copy()
+    parts = pd.DataFrame({
+        "franchise": result["franchise_id"].astype("string").str.strip().replace("", pd.NA),
+        "year": pd.to_numeric(result["year"], errors="coerce").astype("Int64"),
+        "week": pd.to_numeric(result["week"], errors="coerce").astype("Int64"),
+    })
+    own = parts.notna().all(axis=1) & ~parts.duplicated(keep=False)
+    keys = parts["franchise"] + "_" + parts["year"].astype("string") + "_" + parts["week"].astype("string")
+    result["manager_week"] = result["manager_week"].astype("object").where(~own, keys.astype("object"))
+    return result
 
 
 def _unresolved_provider_schedule_rows(

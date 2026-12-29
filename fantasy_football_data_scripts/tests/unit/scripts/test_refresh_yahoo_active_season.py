@@ -1011,6 +1011,39 @@ def test_partial_final_week_retains_only_unresolved_team_schedule_rows(identity_
         conn.close()
 
 
+def test_schedule_rows_of_a_merged_manager_replace_their_own_week(tmp_path):
+    """the_rubes 2026 week 14: a merged manager's completed bye was added twice."""
+    from multi_league.core.local_db import LocalLeagueDB
+    from refresh_yahoo_active_season import _canonical_schedule_row_keys
+
+    def row(franchise, key):
+        return {"db_name": "league_a", "year": 2026, "week": 14, "franchise_id": franchise,
+                "manager_week": f"{key}_2026_14", "opponent": "BYE"}
+
+    derived = pd.DataFrame([row("kept", "kept"), row("other", "other")])
+    provider = pd.DataFrame([row("kept", "merged-away"), row("other", "other")])
+    with LocalLeagueDB(tmp_path, "league_a") as db:
+        db.save_table("schedule", derived)
+        db.merge_table("schedule", _canonical_schedule_row_keys(provider), ["db_name", "manager_week"],
+                       platform="espn", league_id="1")
+        saved = db.read_table("schedule")
+    assert sorted(saved["manager_week"]) == ["kept_2026_14", "other_2026_14"]
+
+
+def test_two_teams_of_one_franchise_keep_their_own_schedule_keys():
+    from refresh_yahoo_active_season import _canonical_schedule_row_keys
+
+    frame = pd.DataFrame([
+        {"year": 2026, "week": 14, "franchise_id": "shared", "manager_week": "t.1_2026_14"},
+        {"year": 2026, "week": 14, "franchise_id": "shared", "manager_week": "t.2_2026_14"},
+        {"year": 2026, "week": 15, "franchise_id": "shared", "manager_week": "t.1_2026_15"},
+        {"year": 2026, "week": 15, "franchise_id": None, "manager_week": "t.3_2026_15"},
+    ])
+    assert _canonical_schedule_row_keys(frame)["manager_week"].tolist() == [
+        "t.1_2026_14", "t.2_2026_14", "shared_2026_15", "t.3_2026_15",
+    ]
+
+
 @pytest.mark.parametrize("final_native,provider_native,franchise,expected", [
     ("team-a", "team-b", "shared", ["team-b"]),
     (None, "team-b", "shared", []),

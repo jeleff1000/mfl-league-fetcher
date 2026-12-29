@@ -456,3 +456,78 @@ def test_matchup_fetcher_knows_when_a_week_period_is_over(current, week, expecte
 
     league = SimpleNamespace(currentMatchupPeriod=current, settings=SimpleNamespace(matchup_periods=None))
     assert _espn_week_period_complete(league, week) is expected
+
+
+TEN = tuple(str(team) for team in range(1, 11))
+
+
+@pytest.fixture
+def open_week_db():
+    """Ten teams: week 1 is played, week 2 has no games at all, the playoffs start in week 3."""
+    import duckdb
+    week1 = [
+        {"id": index, "matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "HOME",
+         "home": {"teamId": home, "totalPoints": 100.0}, "away": {"teamId": home + 1, "totalPoints": 90.0}}
+        for index, home in enumerate(range(1, 11, 2))
+    ]
+    schedule = espn_schedules.full_espn_schedule_frame(
+        ctx=context(), raw_schedule=week1 + no_matchup_week(TEN, period=2), year=2026,
+        regular_season_weeks=2, expected_team_ids=TEN, current_matchup_period=4,
+    )
+    schedule["db_name"] = "open_week"
+    # The published schedule keeps the BYE label, not the reader's flag.
+    schedule = schedule.drop(columns=["is_bye_week"])
+    conn = duckdb.connect()
+    conn.execute("CREATE SCHEMA public")
+    conn.register("native_schedule", schedule)
+    conn.execute("CREATE TABLE public.schedule AS SELECT * FROM native_schedule")
+    conn.execute("CREATE TABLE public.matchup (db_name VARCHAR, year INTEGER, week INTEGER, franchise_id VARCHAR, manager VARCHAR, team_points DOUBLE, opponent_points DOUBLE, is_bye_week BOOLEAN, is_playoffs BOOLEAN, p_playoffs DOUBLE, p_champ DOUBLE)")
+    conn.execute("CREATE TABLE public.matchup_season (db_name VARCHAR, year INTEGER, franchise_id VARCHAR, p_playoffs DOUBLE, p_champ DOUBLE)")
+    conn.execute("CREATE TABLE public.league_settings (db_name VARCHAR, year INTEGER, num_teams INTEGER, start_week INTEGER, playoff_start_week INTEGER)")
+    conn.execute("INSERT INTO public.league_settings VALUES ('open_week',2026,10,1,3)")
+    for team in TEN:
+        fid = f"fid-{team}"
+        conn.execute("INSERT INTO public.matchup VALUES ('open_week',2026,1,?,'M',100,90,false,false,50,10)", [fid])
+        conn.execute("INSERT INTO public.matchup VALUES ('open_week',2026,2,?,'M',NULL,NULL,true,false,50,10)", [fid])
+        conn.execute("INSERT INTO public.matchup VALUES ('open_week',2026,3,?,'M',100,90,false,true,50,10)", [fid])
+        conn.execute("INSERT INTO public.matchup_season VALUES ('open_week',2026,?,50,10)", [fid])
+    for table in ("player_fantasy", "player_fantasy_season", "player_fantasy_season_all"):
+        conn.execute(f"CREATE TABLE public.{table} (db_name VARCHAR,year INTEGER,week INTEGER,NFL_player_id VARCHAR)")
+    conn.execute("CREATE TABLE public.standings_by_year AS SELECT DISTINCT db_name,year,franchise_id FROM public.matchup")
+    yield conn
+    conn.close()
+
+
+def schedule_gap(conn):
+    from multi_league.core.league_update_plan import _derived_refresh_gaps
+
+    class Reader:
+        def query(self, sql, *, database):
+            return conn.execute(sql).fetchdf().to_dict("records")
+
+    return _derived_refresh_gaps(Reader(), safe_db="open_week", active_season=2026)
+
+
+def test_a_finished_open_week_passes_both_schedule_checks(open_week_db):
+    from multi_league.core.league_update_validation import assert_active_season_simulation_health
+
+    assert assert_active_season_simulation_health(open_week_db, db_name="open_week", year=2026)["latest_simulation_franchises"] == 10
+    # The update check must agree, or it would ask for a full rebuild on every click.
+    assert schedule_gap(open_week_db) == (set(), False)
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE public.schedule SET platform='sleeper'",  # no reader proves an open week there
+    "DELETE FROM public.schedule WHERE week=2 AND franchise_id='fid-1'",
+    "INSERT INTO public.schedule SELECT * FROM public.schedule WHERE week=2 AND franchise_id='fid-1'",
+    "UPDATE public.matchup SET team_points=100, opponent_points=90, is_bye_week=false WHERE week=2 AND franchise_id='fid-1'",
+    "UPDATE public.schedule SET opponent='Manager 2', opponent_franchise_id='fid-2' WHERE week=2 AND franchise_id='fid-1'",
+])
+def test_an_open_week_never_hides_missing_games(open_week_db, change):
+    from multi_league.core.league_update_validation import assert_active_season_simulation_health
+
+    open_week_db.execute(change)
+    with pytest.raises(IncompleteSourceError):
+        assert_active_season_simulation_health(open_week_db, db_name="open_week", year=2026)
+    assert schedule_gap(open_week_db)[1]
+

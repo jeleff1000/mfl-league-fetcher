@@ -192,9 +192,19 @@ def real_words(L) -> tuple[int, float]:
     return k, k / max(1, len(t))
 
 
+def lying(L) -> bool:
+    """most longer words stand on end: the page is on its side, though this reader still knows its words (12-29: Browns' files 1978-85)"""
+    t = [r[3] - r[1] > 1.5 * (r[2] - r[0]) for ln in L for r in ln if len(str(r[4])) >= 5]
+    return len(t) >= 15 and sum(t) > .5 * len(t)
+
+
 def read_turned(rd, im, enough: float = .30) -> tuple[list, int]:
-    """(lines, degrees turned): some stored pages are upside down or on their side and read as nonsense (12-27)"""
+    """(lines, degrees turned): some stored pages are upside down or on their side; one reader reads nonsense then, the other the right words in the wrong lines (12-27, 12-29)"""
     best = rd(im); k, share = real_words(best); deg = 0
+    if lying(best):
+        T = {d: rd(cv2.rotate(im, ROT[d])) for d in (90, 270)}; d = max(T, key=lambda x: real_words(T[x])[0])
+        if real_words(T[d])[0] >= .5 * k and not lying(T[d]):
+            return T[d], d
     if share < enough:
         for d in (180, 90, 270):
             L = rd(cv2.rotate(im, ROT[d])); n, sh = real_words(L)

@@ -54,3 +54,24 @@ def test_a_bundle_that_is_not_the_released_one_stops_the_job(job, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["x", "--plan", str(tmp / "plan.json"), "--job", "7", "--repo", "r", "--procs", "2", "--spec", "echo:raw", "--out", str(tmp / "out")])
     with pytest.raises(AssertionError, match="shard_003"):
         W.main()
+
+
+def test_a_page_on_its_side_is_turned_even_when_its_words_are_known():
+    """the line reader knows words that stand on end, so the page looked fine and its lines came out as columns (12-29)"""
+    import numpy as np
+    words = "kick pass yards left tackle right end punt first down good quarter" .split()
+    up = [[(10., 30. * i, 400., 30. * i + 20, " ".join(words[i % 6:i % 6 + 3]), 99.)] for i in range(20)]
+    side = [[(30. * i, 10., 30. * i + 20, 400., " ".join(words[i % 6:i % 6 + 3]), 99.)] for i in range(20)]
+    junk = [[(10., 30. * i, 400., 30. * i + 20, "zxqwv", 40.)] for i in range(20)]
+    im = np.zeros((40, 30), np.uint8); im[0, 0] = 9                                    # the dark corner shows which way the page was turned
+
+    def reader(right):
+        def rd(a):
+            if a.shape == (40, 30):
+                return side if a[0, 0] else junk
+            return up if (a[0, -1] == 9) == right else junk                            # turned clockwise the corner is top right
+        return rd
+    assert W.lying(side) and not W.lying(up)
+    assert W.read_turned(reader(True), im) == (up, 90) and W.read_turned(reader(False), im) == (up, 270)
+    assert W.read_turned(lambda a: up, im) == (up, 0)
+    assert W.read_turned(lambda a: side if a.shape == (40, 30) else junk, im) == (side, 0)   # no better way up: the first reading stays

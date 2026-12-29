@@ -31,9 +31,15 @@ on:
         required: false
         type: string
         default: "0"
+      start_run:
+        description: Run id of an earlier training whose models (same names) go on learning ("" = from the public base)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
@@ -66,6 +72,13 @@ jobs:
           base="https://github.com/${{ github.repository }}/releases/download/$TAG"
           for f in lines.parquet lines.json; do curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "$f" "$base/$f"; done
           python -c "import hashlib,json; assert hashlib.sha256(open('lines.parquet','rb').read()).hexdigest()==json.load(open('lines.json'))['sha256']"
+      - name: Fetch the model to go on from (read-only)
+        if: inputs.start_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.start_run }}
+          MODEL: ${{ matrix.spec.name }}
+        run: gh run download "$RUN" --repo "${{ github.repository }}" -n "pbpline-$MODEL" -D start
       - name: Learn
         env:
           BASE: ${{ matrix.spec.base }}
@@ -73,10 +86,11 @@ jobs:
           EPOCHS: ${{ inputs.epochs }}
           MINUTES: ${{ inputs.minutes }}
           LIMIT: ${{ inputs.limit }}
-        run: python scripts/pfra/pbp_line_train.py --bundle lines.parquet --base "$BASE" --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --out out
+          START: ${{ inputs.start_run != '' && 'start/model' || '' }}
+        run: python scripts/pfra/pbp_line_train.py --bundle lines.parquet --base "$BASE" --lr "$LR" --epochs "$EPOCHS" --minutes "$MINUTES" --limit "$LIMIT" --start "$START" --out out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pbpline-${{ matrix.spec.name }}
           path: out/
-          retention-days: 14
+          retention-days: 60

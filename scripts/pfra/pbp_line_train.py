@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import nn
-from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+from transformers import AutoConfig, AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 TAGS = ["O", "R", "C", "I", "P", "S", "G", "GN", "Z"]
 KINDS = ["other", "run", "caught", "fell", "sack", "kick", "wiped"]
@@ -56,6 +56,14 @@ def encode(tok, prev: str, ws: list[str], nxt: str, room: int = 128):
 def tokenizer(base: str):
     t = AutoTokenizer.from_pretrained(base); t.do_lower_case_ = t.tokenize("Smith")[0] == "smith" or "uncased" in base or "electra" in base
     return t
+
+
+def begin(base: str, start: str = ""):
+    """(tokenizer, model): from the public base, or from a model trained here before, so a new wave of games adds to what it knows"""
+    if not start:
+        return tokenizer(base), Reader(base)
+    tok = tokenizer(start); m = Reader(start, AutoConfig.from_pretrained(start)); m.load_state_dict(torch.load(Path(start) / "reader.pt", map_location="cpu", weights_only=True))
+    return tok, m
 
 
 def misread(w: str, rng: random.Random, p: float) -> str:
@@ -114,12 +122,14 @@ def exam(model, rows, tok) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--bundle", required=True); ap.add_argument("--out", required=True); ap.add_argument("--base", default="google/electra-small-discriminator"); ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--epochs", type=int, default=3); ap.add_argument("--minutes", type=float, default=240); ap.add_argument("--bs", type=int, default=32); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--epochs", type=int, default=3); ap.add_argument("--minutes", type=float, default=240); ap.add_argument("--bs", type=int, default=32); ap.add_argument("--limit", type=int, default=0); ap.add_argument("--start", default="", help="folder of a model made here before: go on from it instead of from the base")
     a = ap.parse_args(); out = Path(a.out); (out / "model").mkdir(parents=True, exist_ok=True); rng = random.Random(7); torch.manual_seed(7); t0 = time.time()
     d = pd.read_parquet(a.bundle); held = list(d[d.held].itertuples()); d = d[~d.held]; d = d.sample(min(a.limit, len(d)), random_state=7) if a.limit else d; rows = list(d.itertuples()); rng.shuffle(held); held = held[:12000]
     names = sorted({m.group().title() for r in rows for w, t in zip(r.text.split(), r.tags.split()) if t in MEN and (m := re.search(r"[A-Za-z][A-Za-z'\-]{2,}", w))})
-    tok = tokenizer(a.base); model = Reader(a.base); opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=.01); steps = a.epochs * (len(rows) // a.bs + 1); plan = get_linear_schedule_with_warmup(opt, min(500, steps // 10), steps)
+    tok, model = begin(a.base, a.start); opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=.01); steps = a.epochs * (len(rows) // a.bs + 1); plan = get_linear_schedule_with_warmup(opt, min(500, steps // 10), steps)
     w = torch.tensor([.5 if t == "O" else 1. for t in TAGS]); lt = nn.CrossEntropyLoss(weight=w, ignore_index=-100); lk = nn.CrossEntropyLoss(ignore_index=-100); n = 0; log = []; stop = False
+    if a.start:
+        e = exam(model, held, tok); e["epoch"] = e["step"] = 0; log.append(e); print("BEFORE", json.dumps({q: v for q, v in e.items() if q != "wrong"}), flush=True)
     print(len(rows), "lines to learn from,", len(held), "in the exam,", len(names), "names,", steps, "steps", flush=True)
     for ep in range(a.epochs):
         rng.shuffle(rows)

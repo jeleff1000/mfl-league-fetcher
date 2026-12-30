@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +33,20 @@ def test_the_key_stands_in_one_step_and_the_bases_are_fetched_without_it():
     assert WF["permissions"] == {"contents": "read"}
 
 
+def test_no_check_that_decides_can_be_switched_off():
+    # Python drops assert statements under -O or PYTHONOPTIMIZE: the checks are raised, and the workflow sets neither
+    text = (ROOT / ".github" / "workflows" / "pfra_package.yml").read_text(encoding="utf-8")
+    body = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    assert "PYTHONOPTIMIZE" not in body and not re.search(r"python[0-9.]*\s+(-\w*\s+)*-\w*O", body)
+    src = (ROOT / "scripts" / "pfra" / "package_base.py").read_text(encoding="utf-8")
+    assert not re.search(r"^\s*assert\b", src, re.M), "a check written as an assert statement"
+    four = json.dumps(dict(name="p", parts={}, base=[dict(name=f"b{i}", in_json_sha256=PIN) for i in range(4)]))
+    code = f"import sys; sys.path.insert(0, {str(ROOT / 'scripts' / 'pfra')!r}); import json, package_base as PB; PB.bases(json.loads({four!r}))"
+    for flags in ([], ["-O"], ["-OO"]):                    # the same refusal with the optimiser on
+        r = subprocess.run([sys.executable, *flags, "-c", code], capture_output=True, text=True)
+        assert r.returncode != 0 and "Refused" in r.stderr, flags
+
+
 def test_a_package_without_a_base_takes_the_steps_it_always_took():
     run = next(s for s in STEPS if s.get("name") == "Open, run, seal")["run"]
     plain = 'python scripts/pfra/package_box.py open box/in work "$NAME"'
@@ -52,7 +68,7 @@ def test_a_package_names_at_most_three_bases_each_with_a_name_and_a_pin():
                 [dict(name="b", in_json_sha256=PIN)] * 2,                                         # one base twice
                 [dict(name="pkg", in_json_sha256=PIN)],                                          # its own base
                 "b"):
-        with pytest.raises(AssertionError):
+        with pytest.raises(PB.Refused):
             PB.bases(dict(name="pkg", parts={}, base=bad))
 
 
@@ -60,13 +76,13 @@ def test_a_base_is_held_against_its_pin_and_its_parts_have_the_names_of_parts():
     raw = json.dumps(dict(name="b", parts={"in.000": dict(sha256=PIN, size=3)})).encode()
     pin = dict(name="b", in_json_sha256=hashlib.sha256(raw).hexdigest())
     assert PB.held(pin, raw)["name"] == "b"
-    with pytest.raises(AssertionError):                    # a hash that differs: another base than the one the package was built on
+    with pytest.raises(PB.Refused):                    # a hash that differs: another base than the one the package was built on
         PB.held(dict(pin, in_json_sha256=PIN), raw)
     for other in (dict(name="b", parts={"../in.000": dict(sha256=PIN, size=3)}), dict(name="b", parts={"in.0000": dict(sha256=PIN, size=3)}),      # a bad part name
                   dict(name="c", parts={"in.000": dict(sha256=PIN, size=3)}),                    # another name inside
                   dict(name="b", parts={}), dict(name="b", parts={"in.000": dict(sha256=PIN, size=3)}, base=[dict(name="x", in_json_sha256=PIN)])):      # a base of a base
         r = json.dumps(other).encode()
-        with pytest.raises(AssertionError):
+        with pytest.raises(PB.Refused):
             PB.held(dict(name="b", in_json_sha256=hashlib.sha256(r).hexdigest()), r)
 
 
@@ -98,7 +114,7 @@ def _local(d: Path):
     return get
 
 
-def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_runs(tmp_path, monkeypatch):
+def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_runs(tmp_path, monkeypatch, capsys):
     pytest.importorskip("cryptography")
     monkeypatch.setenv("PFRA_PACKAGE_KEY", KEY)
     monkeypatch.chdir(tmp_path)
@@ -108,7 +124,10 @@ def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_r
     box = _box(tmp_path, "run-1", [b1, b2])
     got = PB.fetch(box, "https://example.invalid/releases/download", get=_local(tmp_path))
     assert [g["name"] for g in got] == ["inputs-a", "inputs-b"] and (box / "base" / "1" / "in.000").exists()
+    capsys.readouterr()
     PB.open_all(box, tmp_path / "work", "run-1")
+    said = capsys.readouterr().out                         # the step's own log says what the run was built on: each base's name and pin
+    assert f"base 1 of 2: inputs-a  pin {b1['in_json_sha256'][:16]}" in said and f"base 2 of 2: inputs-b  pin {b2['in_json_sha256'][:16]}" in said
     w = tmp_path / "work"
     assert (w / "data" / "a.txt").read_text() == "a of the first base" and (w / "data" / "b.txt").read_text() == "b of the second base"
     assert (w / "data" / "both.txt").read_text() == "the second base's"                          # in order: a later base over an earlier one
@@ -121,7 +140,7 @@ def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_r
     _release(tmp_path, "run-2", {"code/y.py": "no job.json here"})
     box = _box(tmp_path, "run-2", [b1])
     PB.fetch(box, "https://example.invalid/releases/download", get=_local(tmp_path))
-    with pytest.raises(AssertionError):
+    with pytest.raises(PB.Refused):
         PB.open_all(box, tmp_path / "work2", "run-2")
     assert not (tmp_path / "work2" / "job.json").exists()                                       # the base's instructions were removed, not kept for the run
 
@@ -130,7 +149,7 @@ def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_r
     _release(tmp_path / "again", "inputs-a", {"data/a.txt": "another a"})
     shutil.copytree(tmp_path / "again" / "releases" / "pfra-pkg-inputs-a", tmp_path / "releases" / "pfra-pkg-inputs-a", dirs_exist_ok=True)
     box = _box(tmp_path, "run-1", [stale])
-    with pytest.raises(AssertionError):
+    with pytest.raises(PB.Refused):
         PB.fetch(box, "https://example.invalid/releases/download", get=_local(tmp_path))
 
     # A PART THAT IS NOT WHAT THE BASE'S in.json LISTS (cut short on the way)
@@ -139,7 +158,7 @@ def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_r
         _local(tmp_path)(url, to)
         if to.name == "in.000":
             to.write_bytes(to.read_bytes()[:-1])
-    with pytest.raises(AssertionError):
+    with pytest.raises(PB.Refused):
         PB.fetch(box, "https://example.invalid/releases/download", get=short)
 
     # A BASE IS BOUND TO ITS OWN NAME: the same sealed bytes under another name do not open
@@ -153,7 +172,6 @@ def test_bases_are_opened_in_order_the_package_last_and_a_base_never_says_what_r
 
 
 def test_has_base_says_yes_or_no_and_stops_on_a_file_it_cannot_read(tmp_path):
-    import subprocess
     f = tmp_path / "in.json"
     say = lambda: subprocess.run([sys.executable, str(ROOT / "scripts" / "pfra" / "package_base.py"), "has-base", str(f)], capture_output=True, text=True)
     f.write_text(json.dumps(dict(name="p", parts={"in.000": {}})))

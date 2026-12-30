@@ -1,0 +1,213 @@
+name: PFRA learning round
+
+run-name: "PFRA round ${{ inputs.round }}"
+
+# One learning round: reads a state (a release pfra-state-..., its manifest state.json), teaches the one digit reader in up
+# to six variants side by side, has the exam score them, and WRITES THE NEXT STATE as a new release, its manifest last.
+# THREE JOBS, each holding only what it needs:
+#   work   contents: read; one step holds the package key. It runs the round's sealed package, as pfra_package.yml runs any
+#          package, and seals the result as a part of the next state.
+#   score  contents: read. Step A holds the package key (it opens the candidates), step B the exam key (it runs the exam's
+#          own sealed package). No step holds both.
+#   state  the ONLY job with contents: write. It holds NO key and runs NO code of a package: fixed code of scripts/pfra on
+#          the score lines, which are in the clear, and on sealed files it cannot open.
+# A failed job leaves no state: `state` runs only when every job before it ended well. With no variant the round learns
+# nothing and only `state` runs: every part of the parent named, a new manifest.
+# A STATE EXISTS when its state.json exists and every sha256 in it is right; a release that broke off before its manifest
+# is no state. A tag is never reused, changed or removed.
+# CACHE RULE: never reads or writes the Actions cache. Guarded by tests/github/test_pfra_workflows_no_cache.py and
+# tests/github/test_pfra_round_workflow.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      round:
+        description: The round's name, used once; the state it writes is the release pfra-state-<round>
+        required: true
+        type: string
+      parent:
+        description: The state it reads (a release tag pfra-state-...)
+        required: true
+        type: string
+      package:
+        description: The sealed package with the round's code and recipes (release pfra-pkg-<package>); empty for a round that learns nothing
+        required: false
+        type: string
+        default: ""
+      variants:
+        description: JSON list of at most six recipe names of the package; [] for a round that learns nothing
+        required: false
+        type: string
+        default: "[]"
+      exam:
+        description: The exam's own sealed package (release pfra-exam-<exam>); needed when there are variants
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pfra-round-${{ inputs.parent }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  ROUND_NAME: ${{ inputs.round }}
+  ROUND_PARENT: ${{ inputs.parent }}
+  ROUND_PACKAGE: ${{ inputs.package }}
+  ROUND_VARIANTS: ${{ inputs.variants }}
+  ROUND_EXAM: ${{ inputs.exam }}
+
+jobs:
+  work:
+    if: ${{ inputs.variants != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      max-parallel: 6
+      matrix:
+        variant: ${{ fromJSON(inputs.variants) }}
+    env:
+      ROUND_VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0 cryptography==46.0.5
+      - name: Download the round's package (read-only)
+        run: |
+          for n in "$ROUND_NAME" "$ROUND_PACKAGE" "$ROUND_VARIANT" "$ROUND_EXAM"; do
+            [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad name"; exit 1; }
+          done
+          [[ "$ROUND_PARENT" =~ ^pfra-state-[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad parent"; exit 1; }
+          base="https://github.com/${{ github.repository }}/releases/download/pfra-pkg-$ROUND_PACKAGE"; mkdir -p box
+          get() { curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "$1" "$2"; }
+          get box/in.json "$base/in.json"
+          for f in $(python -c "import json;print(*json.load(open('box/in.json'))['parts'])"); do
+            [[ "$f" =~ ^in\.[0-9]{3}$ ]] || { echo "bad part name"; exit 1; }
+            get "box/$f" "$base/$f"
+          done
+      - name: Open, run, seal as a part of the next state
+        env:
+          PFRA_PACKAGE_KEY: ${{ secrets.PFRA_PACKAGE_KEY }}
+        run: |
+          python scripts/pfra/package_box.py open box/in work "$ROUND_PACKAGE"; rm -rf box; df -h . | tail -1; free -g | head -2
+          python scripts/pfra/package_box.py run work result; rm -rf work
+          python scripts/pfra/round_state.py seal-part result back "$ROUND_NAME" "$ROUND_VARIANT" > /dev/null; ls -la back
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-round-${{ inputs.round }}-work-${{ matrix.variant }}
+          path: back/
+          retention-days: 7
+          compression-level: 0
+      - name: The job's own end (a variant that ended badly fails the round; its sealed log has gone home above)
+        run: python -c "import glob, json, sys; sys.exit(json.load(open(glob.glob('back/*.done.json')[0]))['rc'])"
+
+  score:
+    if: ${{ inputs.variants != '[]' }}
+    needs: work
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          python -m pip install --no-cache-dir numpy==2.1.3 opencv-python-headless==4.10.0.84 pandas==2.2.3 pyarrow==18.1.0 cryptography==46.0.5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pfra-round-${{ inputs.round }}-work-*
+          path: in
+          merge-multiple: true
+      - name: Download the exam's package (read-only)
+        run: |
+          for n in "$ROUND_NAME" "$ROUND_EXAM"; do
+            [[ "$n" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad name"; exit 1; }
+          done
+          [[ "$ROUND_PARENT" =~ ^pfra-state-[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad parent"; exit 1; }
+          base="https://github.com/${{ github.repository }}/releases/download/pfra-exam-$ROUND_EXAM"; mkdir -p box
+          get() { curl -fsSL --retry 8 --retry-delay 15 --retry-all-errors -o "$1" "$2"; }
+          get box/in.json "$base/in.json"
+          for f in $(python -c "import json;print(*json.load(open('box/in.json'))['parts'])"); do
+            [[ "$f" =~ ^in\.[0-9]{3}$ ]] || { echo "bad part name"; exit 1; }
+            get "box/$f" "$base/$f"
+          done
+      - name: A. Open the candidates and the readers they stand against (the package key, never the exam's)
+        env:
+          PFRA_PACKAGE_KEY: ${{ secrets.PFRA_PACKAGE_KEY }}
+        run: python scripts/pfra/round_state.py lay "$ROUND_NAME" "$ROUND_PARENT" "$ROUND_VARIANTS" in laid > /dev/null
+      - name: B. The exam scores them (the exam key, never the package's)
+        env:
+          PFRA_EXAM_KEY: ${{ secrets.PFRA_EXAM_KEY }}
+        run: |
+          export PFRA_PACKAGE_KEY="$PFRA_EXAM_KEY"; unset PFRA_EXAM_KEY    # package_box.py knows one key name; in this step it is the exam's
+          export ROUND_CANDIDATES="$PWD/laid/cand" ROUND_READERS="$PWD/laid/readers" ROUND_LAID="$PWD/laid" ROUND_CRNN="$PWD/scripts/pfra"
+          python scripts/pfra/package_box.py open box/in exam "$ROUND_EXAM"; rm -rf box
+          python scripts/pfra/package_box.py run exam scored; rm -rf exam laid
+          mkdir -p scored/sealed back; mv scored/log.txt scored/sealed/log.txt; cp scored/done.json back/score.done.json
+          python scripts/pfra/package_box.py seal scored/sealed "back/exam-boxes-$ROUND_NAME" "$ROUND_EXAM:boxes:$ROUND_NAME" > /dev/null
+          rm -f "back/exam-boxes-$ROUND_NAME.json"
+          if [ -f scored/clear/score_lines.json ]; then cp scored/clear/score_lines.json back/score_lines.json; fi
+          ls -la back
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pfra-round-${{ inputs.round }}-score
+          path: back/
+          retention-days: 7
+          compression-level: 0
+      - name: The exam's own end (no score lines, no state)
+        run: python -c "import json, os, sys; sys.exit(json.load(open('back/score.done.json'))['rc'] or (not os.path.exists('back/score_lines.json')))"
+
+  state:
+    needs: [work, score]
+    if: ${{ !cancelled() && !failure() && (needs.score.result == 'success' || inputs.variants == '[]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/pfra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.variants != '[]' }}
+        with:
+          pattern: pfra-round-${{ inputs.round }}-*
+          path: in
+          merge-multiple: true
+      - name: The promotion rule and the manifest (no key, no code of a package)
+        run: |
+          [[ "$ROUND_NAME" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad name"; exit 1; }
+          [[ "$ROUND_PARENT" =~ ^pfra-state-[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "bad parent"; exit 1; }
+          mkdir -p in
+          python scripts/pfra/round_state.py write --round "$ROUND_NAME" --parent "$ROUND_PARENT" --variants "$ROUND_VARIANTS" --in in --out out --package "$ROUND_PACKAGE" --exam "$ROUND_EXAM"
+      - name: Write the state (a new tag, the manifest last)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="pfra-state-$ROUND_NAME"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --title "$tag" \
+            --notes "PFRA learning state, written by round $ROUND_NAME from $ROUND_PARENT. Sealed parts; state.json and leave_out.parquet in the clear. The next state is a new tag." \
+            out/assets/*
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets > assets.json
+          python scripts/pfra/round_state.py held out/state.json assets.json
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" out/state.json
+          echo "state written: $tag"

@@ -707,6 +707,14 @@ def _detect_gaps_from_local_db(local_db, league_settings: dict) -> list[Gap]:
                 f"incomplete regular-season coverage ({manager_count}/{expected_count} managers in week {int(week)})",
             )
 
+    if matchup_exists:
+        # Any week, playoffs included: the opponent a row names must have a row too.
+        from multi_league.core.game_sides import one_sided_games
+
+        for year, week, _ in one_sided_games(conn):
+            if year in completed:
+                _mark_year(matchup_year_reasons, year, f"a game kept only one of its teams (week {week})")
+
     if matchup_exists and schedule_exists:
         missing_matchups = conn.execute(
             f"""

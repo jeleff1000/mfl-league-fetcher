@@ -2535,6 +2535,12 @@ def main():
                 exclude_years=staging_exclude if staging_exclude else None,
             )
 
+            from multi_league.core.import_ledger import note_fetch_gaps
+
+            note_fetch_gaps(
+                runtime_from_source(ctx).db_name, [*recovery_result.unresolved, *recovery_result.hard_missing]
+            )
+
             if recovery_result.success:
                 resolved_count = len(recovery_result.resolved)
                 hard_missing_count = len(recovery_result.hard_missing)

@@ -1164,6 +1164,11 @@ class LocalLeagueDB:
         except Exception:
             pass
 
+        # Written down on the side; it never holds up the publication.
+        from multi_league.core.import_ledger import note_one_sided_games
+
+        note_one_sided_games(conn, db_name, all_seasons=not quick_publish)
+
         if publish_format == "delta":
             from multi_league.core.delta_publish import build_delta_bundle
 

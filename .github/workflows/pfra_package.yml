@@ -6,6 +6,11 @@ run-name: "PFRA package ${{ inputs.name }}"
 # Nothing in it is readable on this public repo: the package is a release asset, the result (its log included) goes back as a
 # sealed artifact, and this page shows only the run time and the exit code. scripts/pfra/package_box.py is a verbatim copy
 # of the private repo's file; a package that does not open with the key is never run.
+# BASES: a package's in.json may name up to three BASE packages (sealed inputs published once, each pinned by the sha256 of its
+# own in.json). They are fetched without the key, held against their pins, opened in order with the same key, each bound to its
+# own name, and the package is opened last, so its files win. A BASE NEVER RUNS: its job.json is removed before the package is
+# opened, and a package that brings none fails. A package that names no base takes the same steps as before.
+# scripts/pfra/package_base.py is a verbatim copy of the private repo's file.
 # CACHE RULE: never reads or writes the Actions cache. Guarded by tests/github/test_pfra_workflows_no_cache.py.
 
 on:
@@ -51,12 +56,23 @@ jobs:
             [[ "$f" =~ ^in\.[0-9]{3}$ ]] || { echo "bad part name"; exit 1; }
             get "box/$f" "$base/$f"
           done
+          bases=$(python scripts/pfra/package_base.py has-base box/in.json)
+          if [ "$bases" = yes ]; then
+            python scripts/pfra/package_base.py fetch box "https://github.com/${{ github.repository }}/releases/download"
+          fi
       - name: Open, run, seal
         env:
           PFRA_PACKAGE_KEY: ${{ secrets.PFRA_PACKAGE_KEY }}
         run: |
-          python scripts/pfra/package_box.py open box/in work "$NAME"; rm -rf box; df -h . | tail -1; free -g | head -2
+          bases=$(python scripts/pfra/package_base.py has-base box/in.json)
+          if [ "$bases" = yes ]; then
+            python scripts/pfra/package_base.py open box work "$NAME"
+          else
+            python scripts/pfra/package_box.py open box/in work "$NAME"
+          fi
+          rm -rf box; df -h . | tail -1; free -g | head -2
           python scripts/pfra/package_box.py run work result; rm -rf work
+          if [ -f bases.json ]; then cp bases.json result/bases.json; fi
           python scripts/pfra/package_box.py seal result back/out "$NAME:result" > /dev/null; ls -la back
       - uses: actions/upload-artifact@v4
         with:

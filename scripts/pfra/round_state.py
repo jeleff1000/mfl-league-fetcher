@@ -136,7 +136,9 @@ def seal_part(result: Path, back: Path, round_: str, variant: str) -> dict:
 
 
 def open_part(man: dict, part: str, to: Path, box: Path, here: Path | None = None) -> None:
-    """a part of a state, fetched from the tag it lies on (or taken from `here`), held against the manifest, opened"""
+    """a part of a state, fetched from the tag it lies on (or taken from `here`), held against the manifest, opened.
+    For the workflow's own steps, which hold the package key and make the part's key from it. INSIDE A JOB a state is
+    opened by keys_exam/state.py's open_state, with the keys the job's package carries: one way there, and not this one."""
     BOX = _box()
     p = man["parts"][part]
     lies = p.get("lies_on") or man["state"]
@@ -197,13 +199,17 @@ def child(parent: dict, tag: str, made: str, made_from: dict, record: dict, new_
     assert "code_commit" in made_from, "made_from says the commit of the code that made the state"
     man = json.loads(json.dumps(parent))
     man.update(state=tag, parent=was, made=made, made_from=made_from, round=record, sealed=made)
+    # labels_by_how, leave_out_failures and exam_check stand as the state that counted them wrote them, while the labels part is that state's
+    man["carried_from"] = parent.get("carried_from") or was
     for name, p in man["parts"].items():
         p["lies_on"] = p.get("lies_on") or was
         p["sealed_as"] = p.get("sealed_as") or f"{p['lies_on']}:{name}"
     used = {a for p in man["parts"].values() for a in (p.get("sealed") or {})}
     for name, p in new_parts.items():
         assert name not in man["parts"], f"a part named {name} is in the parent"
-        assert p["lies_on"] == tag and p["sealed_as"] == f"{tag}:{name}", f"{name}: a round's own part lies on its own tag"
+        assert p["lies_on"] == tag, f"{name}: a round's own part lies on its own tag"
+        # a part under a part key is bound to its tag and name; one sealed with another key (the exam's own) says so and keeps its own binding
+        assert p.get("sealed_with") or p["sealed_as"] == f"{tag}:{name}", f"{name}: sealed as {p['sealed_as']!r}, not as a part of {tag}"
         assert p["sealed"] and not set(p["sealed"]) & used, f"{name}: an asset name is taken by another part"
         used |= set(p["sealed"])
         man["parts"][name] = p
@@ -245,7 +251,7 @@ def write(round_: str, parent_tag: str, variants: list, src: Path, out: Path, pa
     same = lo.stat().st_size == was["bytes"] and sha(lo) == was["sha256"]
     assert same or variants, "a round that learns nothing carries the parent's list as it is"
     asked = ((parent.get("round") or {}).get("exam_asked") or {}).get("now", 0)
-    new_parts, new_readers, summaries, lines, decision, head = {}, [], {}, [], None, None
+    new_parts, new_readers, summaries, scored, decision, head = {}, [], {}, None, None, None
     old_head = ((parent.get("lines") or {}).get(LINE) or {}).get("head")
     for v in variants:
         part = part_name(round_, v)
@@ -260,8 +266,8 @@ def write(round_: str, parent_tag: str, variants: list, src: Path, out: Path, pa
         new_parts[part], summaries[v] = entry, s
         new_readers.append(reader_entry(s, part, old_head if s["start"] == "parent" else None))
     if variants:
-        lines = json.loads((src / "score_lines.json").read_text(encoding="utf-8"))
-        decision = decide(lines, variants, {v: s["held_back_right"] for v, s in summaries.items()})
+        scored = json.loads((src / "score_lines.json").read_text(encoding="utf-8"))      # the exam's own words: carried whole into the record
+        decision = decide(scored["lines"], variants, {v: s["held_back_right"] for v, s in summaries.items()}, against=old_head)
         if decision["decision"] in ("promoted", "head"):
             head = summaries[decision["candidate"]]["reader"]
         if not same:                                       # the list grew: its rows are the work jobs' own count
@@ -276,13 +282,15 @@ def write(round_: str, parent_tag: str, variants: list, src: Path, out: Path, pa
         name = f"exam-boxes-{round_}"
         new_parts[name] = dict(kind="record", what=f"round {round_}: the score box by box. SEALED UNDER THE EXAM'S OWN KEY, not a part key: only the "
                                                    "keeper of the exam opens it", built_by="the exam's own sealed package, in the round's score job",
-                               lies_on=tag, sealed_as=f"{exam}:boxes:{round_}", files=None, bytes=None, holds=[], sealed=boxes)
+                               lies_on=tag, sealed_as=f"{exam}:boxes:{round_}", sealed_with="the exam's own key, not a part key",
+                               files=0, bytes=0, holds=[], sealed=boxes)
     made = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     record = dict(round=round_, package=package or None, exam=exam or None, variants=variants,
                   what=("a round that learns nothing: every part of the parent is named, none is copied; it proves that a job can write a state"
                         if not variants else "the one digit reader taught on the parent's labels, every exam game left out"),
-                  summaries=summaries, score_lines=lines, decision=decision,
-                  exam_asked=dict(before=asked, this_round=len(variants), now=asked + len(variants)),
+                  summaries=summaries, scored=scored, decision=decision,
+                  exam_asked=dict(before=asked, this_round=len(variants), now=asked + len(variants),
+                                  what="candidates scored along this line of states; the exam's own count for its version is in scored.asked"),
                   said_with_every_score=parent.get("said_with_every_score"))
     made_from = dict(code_commit=os.environ.get("GITHUB_SHA", "not in a job"), tool="scripts/pfra/round_state.py (the round workflow's state job)",
                      repo=repo(), workflow_run=os.environ.get("GITHUB_RUN_ID"))

@@ -8,7 +8,9 @@ run-name: "PFRA round ${{ inputs.round }}"
 #   work   contents: read; one step holds the package key. It runs the round's sealed package, as pfra_package.yml runs any
 #          package, and seals the result as a part of the next state.
 #   score  contents: read. Step A holds the package key (it opens the candidates), step B the exam key (it runs the exam's
-#          own sealed package). No step holds both.
+#          own sealed package). No step holds both. WEIGHTS ARE DATA in step B: the exam's package loads every candidate's
+#          and every reader's weights with torch.load(..., weights_only=True) into a network it builds itself from
+#          scripts/pfra/crnn.py, refuses a file that will not load that way, and imports or runs nothing of a candidate.
 #   state  the ONLY job with contents: write. It holds NO key and runs NO code of a package: fixed code of scripts/pfra on
 #          the score lines, which are in the clear, and on sealed files it cannot open.
 # A failed job leaves no state: `state` runs only when every job before it ended well. With no variant the round learns

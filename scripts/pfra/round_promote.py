@@ -40,6 +40,10 @@ from __future__ import annotations
 import json
 import sys
 from math import comb
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # the helper lies beside this file, wherever the file is run from
+from round_must import must  # noqa: E402
 
 LEVEL = 0.05
 FLOOR = 20
@@ -74,20 +78,20 @@ def _best(rows: list[dict], key: str, validation: dict) -> tuple[dict | None, st
 def decide(lines: list[dict], variants: list[str], validation: dict | None = None, against=ANY,
            level: float = LEVEL, floor: int = FLOOR) -> dict:
     validation = validation or {}
-    assert variants and len(set(variants)) == len(variants), "the round's variants, each once"
+    must(variants and len(set(variants)) == len(variants), "the round's variants, each once")
     gate = [l for l in lines if l.get("half") == GATE]
     by = {}
     for l in gate:
-        assert l.get("decides", True) is not False, "a line of the gate half says it decides nothing"
-        assert l["candidate"] in variants, f"a gate line for {l['candidate']}, which is no variant of this round"
-        assert l["candidate"] not in by, f"two gate lines for {l['candidate']}"
+        must(l.get("decides", True) is not False, "a line of the gate half says it decides nothing")
+        must(l["candidate"] in variants, f"a gate line for {l['candidate']}, which is no variant of this round")
+        must(l["candidate"] not in by, f"two gate lines for {l['candidate']}")
         by[l["candidate"]] = l
     missing = [v for v in variants if v not in by]
-    assert not missing, f"no gate line for {missing}: a round whose variant was not scored decides nothing"
+    must(not missing, f"no gate line for {missing}: a round whose variant was not scored decides nothing")
     readers = {l.get("against") for l in gate}
-    assert len(readers) == 1, f"the candidates of one round stand against one reader, not {sorted(map(str, readers))}"
+    must(len(readers) == 1, f"the candidates of one round stand against one reader, not {sorted(map(str, readers))}")
     found = readers.pop()
-    assert against is ANY or found == against, f"the exam scored against {found!r}; the parent state's head of the line is {against!r}"
+    must(against is ANY or found == against, f"the exam scored against {found!r}; the parent state's head of the line is {against!r}")
     against = found
     bar = level / len(variants)
     enough = {v: not by[v].get("under_the_floor") and (by[v].get("boxes") or 0) >= floor for v in variants}
@@ -112,7 +116,7 @@ def decide(lines: list[dict], variants: list[str], validation: dict | None = Non
                               validation=validation.get(v)))
             continue
         wins, losses = l["right_only_candidate"], l["right_only_reader"]
-        assert l["right_both"] + wins + losses + l["right_neither"] == l["boxes"], f"{v}: the four counts are not the boxes"
+        must(l["right_both"] + wins + losses + l["right_neither"] == l["boxes"], f"{v}: the four counts are not the boxes")
         p = sign_test(wins, losses)
         table.append(dict(candidate=v, boxes=l["boxes"], wins=wins, losses=losses, net=wins - losses, p=p, enough=True, passes=p <= bar,
                           validation=validation.get(v)))

@@ -2,6 +2,9 @@
 one job that may write a release holds no key and runs no code of a package. A state's manifest goes up last."""
 from __future__ import annotations
 
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -79,3 +82,16 @@ def test_the_manifest_goes_up_last_and_only_after_the_release_was_held_against_i
 def test_one_round_at_a_time_from_one_parent_and_at_most_six_variants():
     assert WF["concurrency"] == {"group": "pfra-round-${{ inputs.parent }}", "cancel-in-progress": False}
     assert JOBS["work"]["strategy"]["max-parallel"] == 6
+
+
+def test_no_check_that_decides_can_be_switched_off():
+    # Python drops assert statements under -O or PYTHONOPTIMIZE: the round's checks are raised, and the workflow sets neither
+    text = (ROOT / ".github" / "workflows" / "pfra_round.yml").read_text(encoding="utf-8")
+    body = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    assert "PYTHONOPTIMIZE" not in body and not re.search(r"python[0-9.]*\s+(-\w*\s+)*-\w*O", body)
+    for name in ("round_state.py", "round_promote.py", "round_must.py"):
+        assert not re.search(r"^\s*assert\b", (ROOT / "scripts" / "pfra" / name).read_text(encoding="utf-8"), re.M), f"{name}: a check written as an assert statement"
+    code = f"import sys; sys.path.insert(0, {str(ROOT / 'scripts' / 'pfra')!r}); import round_promote as P; P.decide([], ['a'])"
+    for flags in ([], ["-O"], ["-OO"]):                    # a variant without a gate line is refused with the optimiser on too
+        r = subprocess.run([sys.executable, *flags, "-c", code], capture_output=True, text=True)
+        assert r.returncode != 0 and "Refused" in r.stderr, (flags, r.stderr[-300:])

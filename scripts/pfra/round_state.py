@@ -37,6 +37,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # the helper lies beside this file, wherever the file is run from
+from round_must import must  # noqa: E402
 
 FORMAT = "pfra state 1"
 ASSET = 400 * 2**20                      # a sealed part is cut into assets of this size, as keys_exam/state.py cuts them
@@ -58,19 +60,19 @@ def repo() -> str:
 
 
 def state_tag(round_: str) -> str:
-    assert NAME.fullmatch(round_), "a round's name: small letters, digits, hyphens"
+    must(NAME.fullmatch(round_), "a round's name: small letters, digits, hyphens")
     return f"pfra-state-{round_}"
 
 
 def part_name(round_: str, variant: str) -> str:
-    assert NAME.fullmatch(round_) and NAME.fullmatch(variant), "names of a round and a variant: small letters, digits, hyphens"
+    must(NAME.fullmatch(round_) and NAME.fullmatch(variant), "names of a round and a variant: small letters, digits, hyphens")
     return f"round-{round_}-{variant}"
 
 
 def part_key(package_key: str, lies_on: str, part: str) -> str:
     """a part's own key, as keys_exam/state.py makes it: HMAC-SHA256(package key, 'state|<the tag it lies on>|<part>')"""
     k = base64.b64decode(package_key.strip())
-    assert len(k) == 32, "the package key is 32 bytes"
+    must(len(k) == 32, "the package key is 32 bytes")
     return base64.b64encode(hmac.new(k, f"state|{lies_on}|{part}".encode(), hashlib.sha256).digest()).decode()
 
 
@@ -90,7 +92,7 @@ def get(tag: str, name: str, to: Path, tries: int = 8) -> Path:
 
 def manifest_of(tag: str, to: Path) -> dict:
     man = json.loads(get(tag, "state.json", to).read_text(encoding="utf-8"))
-    assert man.get("format") == FORMAT and man.get("state") == tag, f"{tag}: not a state of format {FORMAT!r}"
+    must(man.get("format") == FORMAT and man.get("state") == tag, f"{tag}: not a state of format {FORMAT!r}")
     return man
 
 
@@ -147,7 +149,7 @@ def open_part(man: dict, part: str, to: Path, box: Path, here: Path | None = Non
         if f.parent != box:
             box.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, box / name)
-        assert (box / name).stat().st_size == g["bytes"] and sha(box / name) == g["sha256"], f"{name} is not the manifest's"
+        must((box / name).stat().st_size == g["bytes"] and sha(box / name) == g["sha256"], f"{name} is not the manifest's")
     package_key = os.environ["PFRA_PACKAGE_KEY"]
     os.environ["PFRA_PACKAGE_KEY"] = part_key(package_key, lies, part)
     try:
@@ -157,7 +159,7 @@ def open_part(man: dict, part: str, to: Path, box: Path, here: Path | None = Non
     for name in p["sealed"]:
         (box / name).unlink()
     wrong = [h["name"] for h in p["holds"] if not (to / h["name"]).exists() or (to / h["name"]).stat().st_size != h["bytes"]]
-    assert not wrong, f"{part}: not as the manifest says after opening: {wrong[:5]}"
+    must(not wrong, f"{part}: not as the manifest says after opening: {wrong[:5]}")
 
 
 def lay(round_: str, parent: str, variants: list, src: Path, to: Path) -> dict:
@@ -193,10 +195,10 @@ def lay(round_: str, parent: str, variants: list, src: Path, to: Path) -> dict:
 def child(parent: dict, tag: str, made: str, made_from: dict, record: dict, new_parts: dict, new_readers: list, leave_out: dict,
           head: str | None = None) -> dict:
     """the parent's manifest with only what a round changes. A part of the parent keeps the tag it lies on."""
-    assert parent.get("format") == FORMAT, f"the parent is not of format {FORMAT!r}"
+    must(parent.get("format") == FORMAT, f"the parent is not of format {FORMAT!r}")
     was = parent["state"]
-    assert tag != was and tag.startswith("pfra-state-"), "the next state is a new tag"
-    assert "code_commit" in made_from, "made_from says the commit of the code that made the state"
+    must(tag != was and tag.startswith("pfra-state-"), "the next state is a new tag")
+    must("code_commit" in made_from, "made_from says the commit of the code that made the state")
     man = json.loads(json.dumps(parent))
     man.update(state=tag, parent=was, made=made, made_from=made_from, round=record, sealed=made)
     # labels_by_how, leave_out_failures and exam_check stand as the state that counted them wrote them, while the labels part is that state's
@@ -206,20 +208,20 @@ def child(parent: dict, tag: str, made: str, made_from: dict, record: dict, new_
         p["sealed_as"] = p.get("sealed_as") or f"{p['lies_on']}:{name}"
     used = {a for p in man["parts"].values() for a in (p.get("sealed") or {})}
     for name, p in new_parts.items():
-        assert name not in man["parts"], f"a part named {name} is in the parent"
-        assert p["lies_on"] == tag, f"{name}: a round's own part lies on its own tag"
+        must(name not in man["parts"], f"a part named {name} is in the parent")
+        must(p["lies_on"] == tag, f"{name}: a round's own part lies on its own tag")
         # a part under a part key is bound to its tag and name; one sealed with another key (the exam's own) says so and keeps its own binding
-        assert p.get("sealed_with") or p["sealed_as"] == f"{tag}:{name}", f"{name}: sealed as {p['sealed_as']!r}, not as a part of {tag}"
-        assert p["sealed"] and not set(p["sealed"]) & used, f"{name}: an asset name is taken by another part"
+        must(p.get("sealed_with") or p["sealed_as"] == f"{tag}:{name}", f"{name}: sealed as {p['sealed_as']!r}, not as a part of {tag}")
+        must(p["sealed"] and not set(p["sealed"]) & used, f"{name}: an asset name is taken by another part")
         used |= set(p["sealed"])
         man["parts"][name] = p
     names = [r["reader"] for r in man["readers"]] + [r["reader"] for r in new_readers]
-    assert len(names) == len(set(names)), "a reader's name stands once in a state"
+    must(len(names) == len(set(names)), "a reader's name stands once in a state")
     man["readers"] = man["readers"] + new_readers
     man["clear"]["leave_out.parquet"] = leave_out
     lines = dict(man.get("lines") or {})
     if head:
-        assert head in names, "the head of a line is a reader of the state"
+        must(head in names, "the head of a line is a reader of the state")
         lines[LINE] = dict(head=head, since=tag, before=(lines.get(LINE) or {}).get("head"))
     man["lines"] = lines
     return man
@@ -236,33 +238,33 @@ def write(round_: str, parent_tag: str, variants: list, src: Path, out: Path, pa
           parent: dict | None = None) -> dict:
     from round_promote import decide
     tag = state_tag(round_)
-    assert len(variants) <= 6 and len(set(variants)) == len(variants), "at most six variants, each once"
+    must(len(variants) <= 6 and len(set(variants)) == len(variants), "at most six variants, each once")
     (out / "assets").mkdir(parents=True, exist_ok=True)
     parent = parent or manifest_of(parent_tag, out / "_parent.json")
-    assert parent["state"] == parent_tag
+    must(parent["state"] == parent_tag, 'a check did not hold: parent["state"] == parent_tag')
     lo = out / "assets" / "leave_out.parquet"
     newer = sorted(src.glob("*.leave_out.parquet"))        # a newer list the round's package brought (it holds the state's own: a list only grows)
     if newer:
-        assert len({sha(f) for f in newer}) == 1 and len(newer) == len(variants), "the variants of one round used one leave-out list"
+        must(len({sha(f) for f in newer}) == 1 and len(newer) == len(variants), "the variants of one round used one leave-out list")
         shutil.copyfile(newer[0], lo)
     else:
         get(parent_tag, "leave_out.parquet", lo)
     was = parent["clear"]["leave_out.parquet"]
     same = lo.stat().st_size == was["bytes"] and sha(lo) == was["sha256"]
-    assert same or variants, "a round that learns nothing carries the parent's list as it is"
+    must(same or variants, "a round that learns nothing carries the parent's list as it is")
     asked = ((parent.get("round") or {}).get("exam_asked") or {}).get("now", 0)
     new_parts, new_readers, summaries, scored, decision, head = {}, [], {}, None, None, None
     old_head = ((parent.get("lines") or {}).get(LINE) or {}).get("head")
     for v in variants:
         part = part_name(round_, v)
         entry = json.loads((src / f"{part}.part.json").read_text(encoding="utf-8"))
-        assert entry.pop("job_ended_with") == 0, f"variant {v} ended badly: a failed round writes no state"
+        must(entry.pop("job_ended_with") == 0, f"variant {v} ended badly: a failed round writes no state")
         for a, g in entry["sealed"].items():
             f = src / a
-            assert f.stat().st_size == g["bytes"] and sha(f) == g["sha256"], f"{a} is not what its job sealed"
+            must(f.stat().st_size == g["bytes"] and sha(f) == g["sha256"], f"{a} is not what its job sealed")
             shutil.copyfile(f, out / "assets" / a)
         s = json.loads((src / f"{part}.summary.json").read_text(encoding="utf-8"))
-        assert s["variant"] == v and s["line"] == LINE and s["leave_out_check"]["clean"], f"variant {v}: no clean leave-out check in its summary"
+        must(s["variant"] == v and s["line"] == LINE and s["leave_out_check"]["clean"], f"variant {v}: no clean leave-out check in its summary")
         new_parts[part], summaries[v] = entry, s
         new_readers.append(reader_entry(s, part, old_head if s["start"] == "parent" else None))
     if variants:
@@ -272,7 +274,7 @@ def write(round_: str, parent_tag: str, variants: list, src: Path, out: Path, pa
             head = summaries[decision["candidate"]]["reader"]
         if not same:                                       # the list grew: its rows are the work jobs' own count
             n = {json.dumps(s["leave_out_list"], sort_keys=True) for s in summaries.values()}
-            assert len(n) == 1, "the variants of one round used one leave-out list"
+            must(len(n) == 1, "the variants of one round used one leave-out list")
             ll = next(iter(summaries.values()))["leave_out_list"]
             was = dict(was, rows=ll["pages"] + ll["games"])
         for f in sorted(src.glob("exam-boxes-*")):          # the box-by-box table, sealed under the exam's own key

@@ -6,6 +6,7 @@ Franchise management and matchup<->player cross-join methods.
 
 import logging
 import os
+from collections import Counter
 
 import pandas as pd
 
@@ -32,6 +33,19 @@ from multi_league.transformations.matchup.modules.playoff_helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Every column that shows a person, beside the franchise it belongs to.
+_IDENTITY_NAME_COLUMNS = {
+    "matchup": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
+    "player_fantasy": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
+    "draft": (("franchise_id", "manager"),),
+    "transactions": (
+        ("franchise_id", "manager"),
+        ("source_franchise_id", "source_manager"),
+        ("destination_franchise_id", "destination_manager"),
+    ),
+    "schedule": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
+}
 
 
 class MatchupEnrichmentsMixin:
@@ -1387,6 +1401,7 @@ class MatchupEnrichmentsMixin:
         total = self._apply_saved_franchise_merges(season_years=season_years)
         total += self._apply_saved_manager_name_overrides(season_years=season_years)
         total += self._link_schedule_opponent_identities(season_years=season_years)
+        total += self._settle_names(season_years=season_years)
         return total
 
     def _canonicalize_preseason_manager_names(self) -> int:
@@ -1426,19 +1441,8 @@ class MatchupEnrichmentsMixin:
                 ) = 1
             )
         """
-        identity_targets = {
-            "matchup": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
-            "player_fantasy": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
-            "draft": (("franchise_id", "manager"),),
-            "transactions": (
-                ("franchise_id", "manager"),
-                ("source_franchise_id", "source_manager"),
-                ("destination_franchise_id", "destination_manager"),
-            ),
-            "schedule": (("franchise_id", "manager"), ("opponent_franchise_id", "opponent")),
-        }
         total = 0
-        for table, pairs in identity_targets.items():
+        for table, pairs in _IDENTITY_NAME_COLUMNS.items():
             if not self._table_exists(table):
                 continue
             cols = self._get_table_columns(table)
@@ -1468,27 +1472,6 @@ class MatchupEnrichmentsMixin:
         if not merges:
             return 0
 
-        identity_targets = {
-            "matchup": [
-                ("franchise_id", "manager"),
-                ("opponent_franchise_id", "opponent"),
-            ],
-            "player_fantasy": [
-                ("franchise_id", "manager"),
-                ("opponent_franchise_id", "opponent"),
-            ],
-            "draft": [("franchise_id", "manager")],
-            "transactions": [
-                ("franchise_id", "manager"),
-                ("source_franchise_id", "source_manager"),
-                ("destination_franchise_id", "destination_manager"),
-            ],
-            "schedule": [
-                ("franchise_id", "manager"),
-                ("opponent_franchise_id", "opponent"),
-            ],
-        }
-
         total = 0
         for merge in merges:
             if not isinstance(merge, dict):
@@ -1508,7 +1491,7 @@ class MatchupEnrichmentsMixin:
                 merge.get("from_franchise_id") or merge.get("into_franchise_id")
             )
 
-            for table, targets in identity_targets.items():
+            for table, targets in _IDENTITY_NAME_COLUMNS.items():
                 if not self._table_exists(table):
                     continue
                 cols = self._get_table_columns(table)
@@ -1541,6 +1524,144 @@ class MatchupEnrichmentsMixin:
                           AND {member_match}
                     """
                     total += self._execute(sql, f"resolve_managers: saved merge {table}.{identity_col}")
+        return total
+
+    def _keep_names_on_file(self) -> int:
+        """Give a person the name their earlier seasons carry.
+
+        A full import sees every season at once and gives one person one name. A refresh
+        sees only the active season: a namesake may have left ("Ryan - Team" came back as
+        "Ryan") or the person picked a new nickname, and one person then became two in
+        every table that goes by name. ``names_on_file`` (franchise_id -> name) is set by
+        the refresh only. A name somebody else uses this season is never taken.
+        """
+        on_file = getattr(self, "names_on_file", None) or {}
+        if not on_file:
+            return 0
+        saved = self._resolved_saved_name_overrides()
+        names = {
+            str(fid).strip(): saved.get(str(name).strip().lower(), str(name).strip())
+            for fid, name in on_file.items()
+            if str(fid).strip() and str(name).strip()
+        }
+        for merge in getattr(self, "franchise_merges", None) or []:
+            into = str(merge.get("into_franchise_id") or "").strip() if isinstance(merge, dict) else ""
+            if into in names:
+                names[into] = self._saved_merge_display_name(merge) or names[into]
+
+        current: dict[str, str] = {}
+        for table in ("matchup", "schedule", "player_fantasy", "draft"):
+            if not self._table_exists(table) or not {"franchise_id", "manager"}.issubset(self._get_table_columns(table)):
+                continue
+            current = {
+                str(fid).strip(): str(name).strip()
+                for fid, name in self._get_connection().execute(
+                    f"SELECT franchise_id, MIN(manager) FROM {self._qualified_name(table)} "
+                    f"WHERE {self._db_filter()} AND franchise_id IS NOT NULL "
+                    "AND NULLIF(TRIM(COALESCE(manager, '')), '') IS NOT NULL GROUP BY franchise_id"
+                ).fetchall()
+            }
+            if current:
+                break
+        names = {fid: name for fid, name in names.items() if fid in current}
+        while names:
+            used = Counter(names.get(fid, name).casefold() for fid, name in current.items())
+            taken = {fid for fid, name in names.items() if used[name.casefold()] > 1}
+            if not taken:
+                break
+            names = {fid: name for fid, name in names.items() if fid not in taken}
+        if not names:
+            return 0
+
+        values_sql = ", ".join(
+            f"({self._sql_string(fid)}, {self._sql_string(name)})" for fid, name in sorted(names.items())
+        )
+        total = 0
+        for table, pairs in _IDENTITY_NAME_COLUMNS.items():
+            if not self._table_exists(table):
+                continue
+            cols = self._get_table_columns(table)
+            for identity_col, name_col in pairs:
+                if identity_col not in cols or name_col not in cols:
+                    continue
+                assignments = [f"{name_col} = kept.name"]
+                if identity_col == "franchise_id" and "franchise_name" in cols:
+                    assignments.append("franchise_name = kept.name")
+                total += self._execute(
+                    f"""
+                    UPDATE {self._qualified_name(table)} t
+                    SET {', '.join(assignments)}
+                    FROM (VALUES {values_sql}) AS kept(franchise_id, name)
+                    WHERE CAST(t.{identity_col} AS VARCHAR) = kept.franchise_id
+                      AND {self._db_filter('t')}
+                    """,
+                    f"resolve_managers: name on file {table}.{name_col}",
+                )
+        return total
+
+    def _settle_names(self, *, season_years: set[int] | None = None) -> int:
+        """Call a person the same in every table: what the games call them.
+
+        Two namesakes are told apart on their own game rows ("Ryan" -> "Ryan - Team").
+        The opponent column kept the platform's plain name, and so did draft, transaction
+        and schedule rows that got their franchise only later, so both were one "Ryan" in
+        every head-to-head table. The opponent takes the name of its own row of that week;
+        the other tables take the franchise's latest name, as in step 1.
+        """
+        total = self._keep_names_on_file()
+        if not self._table_exists("matchup"):
+            return total
+        cols = self._get_table_columns("matchup")
+        if not {"year", "week", "franchise_id", "manager"}.issubset(cols):
+            return total
+        matchup_t = self._qualified_name("matchup")
+        named = f"""
+            {self._db_filter()} AND franchise_id IS NOT NULL
+            AND NULLIF(TRIM(COALESCE(manager, '')), '') IS NOT NULL
+            AND LOWER(TRIM(manager)) NOT IN ('--', '--hidden--', 'hidden', 'unknown', 'none', 'nan')
+        """
+        if {"opponent", "opponent_franchise_id"}.issubset(cols):
+            total += self._execute(
+                f"""
+                UPDATE {matchup_t} m
+                SET opponent = own.manager
+                FROM (
+                    SELECT year, week, franchise_id, MIN(manager) AS manager
+                    FROM {matchup_t} WHERE {named}
+                    GROUP BY year, week, franchise_id
+                    HAVING COUNT(DISTINCT manager) = 1
+                ) own
+                WHERE m.year = own.year AND m.week = own.week
+                  AND m.opponent_franchise_id = own.franchise_id
+                  AND m.opponent IS DISTINCT FROM own.manager
+                  AND {self._identity_scope_filter('m', season_years=season_years)}
+                """,
+                "resolve_managers: opponent is called what its own row calls it",
+            )
+        for table in ("draft", "transactions", "schedule"):
+            if not self._table_exists(table):
+                continue
+            cols = self._get_table_columns(table)
+            for identity_col, name_col in _IDENTITY_NAME_COLUMNS[table]:
+                if identity_col not in cols or name_col not in cols:
+                    continue
+                total += self._execute(
+                    f"""
+                    UPDATE {self._qualified_name(table)} t
+                    SET {name_col} = latest.manager
+                    FROM (
+                        SELECT franchise_id, manager FROM {matchup_t} WHERE {named}
+                        QUALIFY ROW_NUMBER() OVER (
+                            PARTITION BY franchise_id ORDER BY year DESC, week DESC, manager
+                        ) = 1
+                    ) latest
+                    WHERE CAST(t.{identity_col} AS VARCHAR) = latest.franchise_id
+                      AND t.{name_col} IS NOT NULL
+                      AND t.{name_col} IS DISTINCT FROM latest.manager
+                      AND {self._identity_scope_filter('t', season_years=season_years)}
+                    """,
+                    f"resolve_managers: {table}.{name_col} follows the games",
+                )
         return total
 
     def resolve_hidden_managers(self) -> int:
@@ -1773,6 +1894,9 @@ class MatchupEnrichmentsMixin:
               {opponent_update_guard}
         """
         total += self._execute(sql_opp, "resolve_managers: sync opponent names")
+
+        # Step 4: one name per person in every table.
+        total += self._settle_names()
 
         return total
 
@@ -2286,6 +2410,7 @@ class MatchupEnrichmentsMixin:
         # collapse into the user's canonical franchise before aggregation.
         total += self._apply_saved_franchise_merges()
         total += self._apply_saved_manager_name_overrides()
+        total += self._settle_names()
         return total
 
     def ensure_missing_player_stubs(self) -> int:

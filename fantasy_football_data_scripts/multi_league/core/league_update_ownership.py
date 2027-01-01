@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -935,6 +936,41 @@ def _configured_active_aliases(
                 raise PreservationError(f"conflicting active aliases for franchise {fid} in {db_name}")
             fid_to_alias[key] = manager
     return fid_to_alias
+
+
+def names_on_file(
+    matchup_history: pd.DataFrame | None,
+    before: dict[str, pd.DataFrame],
+    *,
+    db_name: str,
+    active_year: int,
+) -> dict[str, str]:
+    """The name each franchise carries in its latest earlier season.
+
+    The refresh gives a returning person this name again (``_keep_names_on_file``), so
+    one person stays one in every table that goes by name. A name the user saved for the
+    active season comes first. A name that two franchises carry names nobody.
+    """
+    names: dict[str, str] = {}
+    columns = {"year", "week", "franchise_id", "manager"}
+    if matchup_history is not None and not matchup_history.empty and columns.issubset(matchup_history.columns):
+        history = matchup_history.loc[
+            pd.to_numeric(matchup_history["year"], errors="coerce").lt(int(active_year))
+        ].dropna(subset=["franchise_id", "manager"])
+        history = history.assign(
+            _year=pd.to_numeric(history["year"], errors="coerce"),
+            _week=pd.to_numeric(history["week"], errors="coerce"),
+        ).sort_values(["_year", "_week"], kind="stable").drop_duplicates("franchise_id", keep="last")
+        no_name = {"", "--", "--hidden--", "-- hidden --", "hidden", "unknown", "none", "nan"}
+        for fid, name in history[["franchise_id", "manager"]].itertuples(index=False, name=None):
+            fid, name = str(fid).strip(), str(name).strip()
+            if fid.lower() not in no_name and name.lower() not in no_name:
+                names[fid] = name
+    for (alias_db, fid), name in _configured_active_aliases(before, active_year=active_year).items():
+        if alias_db == str(db_name):
+            names[fid] = name
+    carried = Counter(name.casefold() for name in names.values())
+    return {fid: name for fid, name in names.items() if carried[name.casefold()] == 1}
 
 
 def restore_active_manager_aliases(

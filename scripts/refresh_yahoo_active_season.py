@@ -2279,6 +2279,7 @@ def _run_active_local_pipeline(
     historical_source_rows: dict[str, pd.DataFrame] | None = None,
     frontend_configuration_rows: dict[str, pd.DataFrame] | None = None,
     active_derived_source_frames: dict[str, pd.DataFrame] | None = None,
+    matchup_history: pd.DataFrame | None = None,
     gaps: Any = None,
 ) -> dict[str, dict[str, int]]:
     from multi_league.core.import_pipeline import (
@@ -2338,6 +2339,11 @@ def _run_active_local_pipeline(
         keeper_config_hydrated=keeper_config_hydrated,
         manager_name_overrides=getattr(ctx, "manager_name_overrides", None),
         franchise_merges=getattr(ctx, "franchise_merges", None),
+    )
+    from multi_league.core.league_update_ownership import names_on_file
+
+    enricher.names_on_file = names_on_file(
+        matchup_history, frontend_configuration_rows or {}, db_name=db_name, active_year=active_year,
     )
     try:
         enricher.load_settings_from_db()
@@ -3139,6 +3145,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
+                matchup_history=homepage_source_frames.get("matchup"),
                 gaps=gaps,
             )
             timer.mark("shared_transformations")

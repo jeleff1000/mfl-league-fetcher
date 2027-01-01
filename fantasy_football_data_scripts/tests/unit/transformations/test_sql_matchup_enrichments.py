@@ -3035,8 +3035,9 @@ def test_populate_franchise_id_replaces_invalid_placeholder_franchise_ids(tmp_pa
         ("Moneyball", "hidden_moneyball"),
         ("The Pale Horse", "hidden_pale_horse"),
     ]
-    assert draft_rows == [("Moneyball", "hidden_moneyball")]
-    assert txn_rows == [("Moneyball", "hidden_moneyball", "The Pale Horse", "hidden_pale_horse")]
+    # Draft and transaction rows are called what the games call this team.
+    assert draft_rows == [("MoneyBall", "hidden_moneyball")]
+    assert txn_rows == [("MoneyBall", "hidden_moneyball", "The Pale Horse", "hidden_pale_horse")]
 
 
 def test_populate_franchise_id_repairs_stale_espn_trade_perspective_from_guid(tmp_path):

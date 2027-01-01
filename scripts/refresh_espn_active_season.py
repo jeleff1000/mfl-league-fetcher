@@ -1364,6 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             timer.mark("player_ops_cache")
+            homepage_source_frames = homepage_source_future.result()
             receipt["restored_active_derived_values"] = _run_local_pipeline(
                 ctx=ctx,
                 context_path=context_path,
@@ -1376,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
                 historical_source_rows=historical_source_rows,
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
+                matchup_history=homepage_source_frames.get("matchup"),
                 gaps=gaps,
             )
             timer.mark("shared_transformations")
@@ -1396,7 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
             homepage_started = time.monotonic()
             receipt["homepage_refresh"] = prepare_homepage_refresh(
                 reader=reader, local_db=local_db, db_name=args.db, active_year=active_year,
-                source_frames=homepage_source_future.result(),
+                source_frames=homepage_source_frames,
             )
             receipt["homepage_seconds"] = round(time.monotonic() - homepage_started, 3)
             timer.mark("homepage_refresh")

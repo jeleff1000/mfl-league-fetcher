@@ -12,6 +12,16 @@ def noted(source: str, step: str) -> int:
     return found.start()
 
 
+def test_a_refresh_knows_the_names_of_earlier_seasons():
+    """It sees one season only; without the earlier names a person gets a second one."""
+    for provider in ("sleeper", "espn", "yahoo"):
+        source = Path(f"scripts/refresh_{provider}_active_season.py").read_text(encoding="utf-8")
+        loaded = source.index("homepage_source_frames = homepage_source_future.result()")
+        assert loaded < source.index('matchup_history=homepage_source_frames.get("matchup"),')
+    shared = Path("scripts/refresh_yahoo_active_season.py").read_text(encoding="utf-8")
+    assert shared.index("enricher.names_on_file = names_on_file(") < shared.index("results = enricher.run_all()")
+
+
 def test_each_worker_fences_provider_player_scope_after_shared_transformations():
     for provider in ("yahoo", "espn", "sleeper"):
         source = Path(f"scripts/refresh_{provider}_active_season.py").read_text(encoding="utf-8")

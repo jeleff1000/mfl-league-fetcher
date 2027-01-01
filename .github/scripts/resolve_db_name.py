@@ -261,6 +261,46 @@ def same_inventory_owner(owner: dict | None, league_id: str, platform: str) -> b
     return str(owner.get("platform", "")).lower() == platform and str(owner.get("league_id", "")) == str(league_id)
 
 
+def has_stored_games(db_name: str) -> bool:
+    """Whether the site already holds games under this name (False when it cannot be read)."""
+    try:
+        safe_db = _safe_db_name(db_name)
+        return bool(fly_query(f"SELECT 1 FROM public.matchup WHERE db_name = '{safe_db}' LIMIT 1", database="___leagues"))
+    except Exception as e:
+        print(f"[resolve] Stored games lookup failed for {db_name}: {e}", file=sys.stderr)
+        return False
+
+
+def lookup_names_on_file(league_id: str, platform: str) -> list[str]:
+    """Every name this exact league is registered under, newest first."""
+    names: list[str] = []
+    try:
+        safe_id = _safe_league_id(league_id, platform)
+        rows = fly_query(
+            "SELECT database_name FROM accounts.league_inventory "
+            f"WHERE LOWER(platform) = '{platform}' AND CAST(league_id AS VARCHAR) = '{safe_id}' "
+            "ORDER BY updated_at DESC NULLS LAST, database_name",
+        )
+        names.extend(str(row["database_name"]) for row in rows if row.get("database_name"))
+    except Exception as e:
+        print(f"[resolve] Names on file lookup failed for {platform}:{league_id}: {e}", file=sys.stderr)
+    mapped = lookup_mapping_table(league_id, platform)
+    if mapped and same_or_verified_inventory_owner(lookup_inventory_owner(mapped), league_id, platform):
+        names.append(mapped)
+    return list(dict.fromkeys(names))
+
+
+def stored_name(league_id: str, platform: str, requested: str) -> str | None:
+    """The name this league's games are stored under, when the requested name holds none.
+
+    Importing under a second name would leave the league twice on the site.
+    """
+    for name in lookup_names_on_file(league_id, platform):
+        if name != requested and has_stored_games(name):
+            return None if has_stored_games(requested) else name
+    return None
+
+
 def provisional_inventory_owner(owner: dict | None, platform: str) -> bool:
     """Return True for same-platform inventory rows that do not yet carry identity.
 
@@ -370,10 +410,19 @@ def resolve(league_id: str, league_name: str, platform: str, pre_computed_db: st
                 return hashed_name
 
         # 1. An explicit target is the caller's canonical name, so honor it
-        # before a temporary credential/inventory mapping.  It remains subject
-        # to the same live inventory and registry collision checks as every
-        # automatically resolved name.
+        # before a temporary credential/inventory mapping, unless this league
+        # already has games under another name.  It remains subject to the same
+        # live inventory and registry collision checks as every automatically
+        # resolved name.
         if pre_computed_db:
+            on_file = stored_name(league_id, platform, pre_computed_db)
+            if on_file:
+                print(
+                    f"[resolve] This league already has games under '{on_file}', "
+                    f"using it instead of '{pre_computed_db}'",
+                    file=sys.stderr,
+                )
+                return on_file
             pre_owner = lookup_inventory_owner(pre_computed_db)
             if (
                 pre_owner

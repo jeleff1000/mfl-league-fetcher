@@ -1155,3 +1155,26 @@ def test_espn_draft_manifest_reports_the_rejected_completion_witness():
     ):
         _espn_draft_manifest(client, SimpleNamespace(draft=_parsed_draft(1)), 2026)
 
+
+
+def test_with_a_ledger_an_odd_espn_week_is_noted_and_the_other_weeks_are_kept():
+    from multi_league.core.refresh_gaps import RefreshGaps
+    from refresh_espn_active_season import _full_espn_schedule_frame
+
+    ctx = SimpleNamespace(
+        get_league_id_for_year=lambda _year: 123,
+        get_manager_name=lambda team_id, _name, _year: f"Manager {team_id}",
+        get_manager_guid=lambda team_id, _year: f"guid-{team_id}",
+        get_franchise_id=lambda team_id, _year: f"fid-{team_id}",
+        get_team_name=lambda team_id, _year: f"Team {team_id}",
+    )
+    raw = [{"matchupPeriodId": 1, "playoffTierType": "NONE", "winner": "HOME",
+            "home": {"teamId": 1}, "away": {"teamId": 2}}]
+    for periods in (None, {1: [1]}):  # week 2 is missing, or has no period of its own
+        gaps = RefreshGaps()
+        frame = _full_espn_schedule_frame(
+            ctx=ctx, raw_schedule=raw, year=2026, regular_season_weeks=2,
+            expected_team_ids=("1", "2"), matchup_periods=periods, gaps=gaps,
+        )
+        assert set(frame["week"]) == {1} and len(frame) == 2
+        assert gaps and "2" in gaps[0]

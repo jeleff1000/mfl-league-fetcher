@@ -673,8 +673,12 @@ def sync_sleeper_scored_bio_crosswalk(
     for provider_id in sorted(ids):
         player = player_cache.get_player(provider_id)
         if not player or str(player.get("player_id")) != provider_id:
-            raise RefreshScopeError("scored Sleeper identity is absent from the fetched player cache")
+            # He keeps his points and gets his NFL link on a later update.
+            print(f"[player_bio] Sleeper player {provider_id} is not in the player directory yet", flush=True)
+            continue
         players.append(player)
+    if not players:
+        return {"mapped": 0}
     roster = load_nflverse_identity_roster(active_year)
     mappings = build_sleeper_bio_mapping_rows(roster, pd.DataFrame(players))
     sync_player_bio_cache_from_fly(
@@ -1740,6 +1744,7 @@ def resolve_active_schedule_franchise_ids(
     rebind_captured_opponents: bool = False,
     fetched_weeks: Iterable[int] = (),
     published_team_franchises: Mapping[str, str] | None = None,
+    gaps: Any = None,
 ) -> pd.DataFrame:
     """Bind a provider's future schedule to the league's canonical franchises.
 
@@ -1767,7 +1772,10 @@ def resolve_active_schedule_franchise_ids(
     league's saved franchise merges - exactly as enrichment will later in this
     run. ``published_team_franchises`` (the map as published before provider
     rows replaced it) is only the fallback for an owner the registry does not
-    cover yet. Anything unprovable still fails closed.
+    cover yet. Nothing unprovable is ever guessed: with ``gaps``
+    (``refresh_gaps.RefreshGaps``) such a week is noted and left out, so its
+    stored rows stay (after enrichment: the captured identities stay); without
+    it the resolution fails.
     """
     future_weeks = tuple(sorted({int(week) for week in future_weeks}))
     fetched = {int(week) for week in fetched_weeks}
@@ -2085,6 +2093,17 @@ def resolve_active_schedule_franchise_ids(
                                "opponent_team_key", "opponent_franchise_id") if c in result.columns]
         weeks = set(result.loc[unresolved, "week"]) if "week" in result.columns else set()
         context = result.loc[result["week"].isin(weeks), columns] if weeks else result.loc[unresolved, columns]
+        if gaps is not None:
+            gaps.note(
+                f"schedule: {missing_team} teams and {missing_opponent} opponents could not be matched "
+                f"in weeks {sorted(int(week) for week in weeks if pd.notna(week))}; the stored rows stay"
+            )
+            if not rebind_captured_opponents:
+                return result.loc[~(result["week"].isin(weeks) if weeks else unresolved)].copy()
+            for column in ("franchise_id", "opponent_franchise_id"):
+                if column in schedule.columns:
+                    result[column] = result[column].fillna(schedule[column].astype("string"))
+            return result
         raise RefreshScopeError(
             "unresolved canonical schedule identities "
             f"(teams={missing_team}, opponents={missing_opponent}); unresolved weeks: "

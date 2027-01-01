@@ -1,19 +1,39 @@
+import re
 from pathlib import Path
 
 import pytest
 
 
+def noted(source: str, step: str) -> int:
+    """Where the worker runs a check through ``gaps.check``: a finding is written down, not a stop."""
+    found = re.search(r"gaps\.check\(\s*" + re.escape(step) + ",", source)
+    assert found, f"{step} is not run through gaps.check"
+    assert f"{step}(" not in source, f"{step} can still stop the refresh"
+    return found.start()
+
+
 def test_each_worker_fences_provider_player_scope_after_shared_transformations():
     for provider in ("yahoo", "espn", "sleeper"):
         source = Path(f"scripts/refresh_{provider}_active_season.py").read_text(encoding="utf-8")
-        assert "capture_active_provider_player_scope(" in source
-        assert "assert_transformed_active_player_scope(" in source
-        assert "capture_active_final_matchup_scope(" in source
-        assert "assert_transformed_active_matchup_scope(" in source
-        assert "assert_refresh_derived_output_health(" in source
-        assert source.index("capture_active_provider_player_scope(") < source.index("_run_local_pipeline(", source.index("capture_active_provider_player_scope("))
-        assert source.index("assert_transformed_active_player_scope(") > source.index("_run_local_pipeline(", source.index("capture_active_provider_player_scope("))
-        assert source.index("assert_transformed_active_player_scope(") < source.index("stage_refresh_partitions(", source.index("assert_transformed_active_player_scope("))
+        captured = noted(source, "capture_active_provider_player_scope")
+        pipeline = source.index("_run_local_pipeline(", captured)
+        checked = noted(source, "assert_transformed_active_player_scope")
+        staged = source.index("stage_refresh_partitions(", checked)
+        assert captured < pipeline < checked < staged
+        assert captured < noted(source, "capture_active_final_matchup_scope") < pipeline
+        assert pipeline < noted(source, "assert_transformed_active_matchup_scope") < staged
+        assert pipeline < noted(source, "assert_refresh_derived_output_health") < staged
+
+
+def test_each_worker_writes_its_gaps_down_after_the_save_and_offers_the_update_again():
+    for provider in ("yahoo", "espn", "sleeper"):
+        source = Path(f"scripts/refresh_{provider}_active_season.py").read_text(encoding="utf-8")
+        main = source.split("\ndef main(", 1)[1]
+        assert main.index("gaps = RefreshGaps()") < main.index("gaps=gaps,")
+        assert main.index("record_publication_commit(\n") < main.index("gaps.write(args.db)")
+        assert 'receipt["source_manifest_complete"] = not gaps.fetch_again and ' in main
+        scope = main.split('receipt["source_manifest_scope_complete"] = (', 1)[1]
+        assert scope.lstrip().startswith("not gaps.fetch_again")
 
 
 def test_each_worker_builds_the_bounded_ops_cache_for_its_active_scoring_variant():
@@ -26,8 +46,8 @@ def test_each_worker_builds_the_bounded_ops_cache_for_its_active_scoring_variant
 def test_each_worker_uses_shared_planned_catchup_weeks_and_authoritative_active_draft():
     draft_contract = {
         "yahoo": "needs_active_season_draft_fetch(",
-        "espn": "refresh_authoritative_draft_partition(",
-        "sleeper": "refresh_authoritative_draft_partition(",
+        "espn": "refresh_authoritative_draft_partition,",
+        "sleeper": "refresh_authoritative_draft_partition,",
     }
     for provider in ("yahoo", "espn", "sleeper"):
         source = Path(f"scripts/refresh_{provider}_active_season.py").read_text(encoding="utf-8")
@@ -420,7 +440,8 @@ def test_sleeper_validates_the_actual_active_draft_not_an_empty_placeholder():
     text = (ROOT / "scripts" / "refresh_sleeper_active_season.py").read_text(encoding="utf-8")
     fetch = text.split("def _merge_active_payloads(", 1)[1].split("\ndef main(", 1)[0]
     assert 'draft = local_db.read_table("draft", year=active_year)' in fetch
-    assert fetch.index('draft = local_db.read_table("draft", year=active_year)') < fetch.index("validate_tabular_active_scope(")
+    assert fetch.index('draft = local_db.read_table("draft", year=active_year)') < noted(
+        fetch, "validate_tabular_active_scope")
     assert "draft=draft" in fetch
 
 
@@ -620,19 +641,15 @@ def test_sleeper_refresh_merges_rosters_through_canonical_ownership_key():
     assert 'merge_provider_refresh_table(\n            local_db,\n            "player_fantasy"' in text
     assert '"player_fantasy": ("db_name", "player_week")' in ownership
     assert '"sleeper_player_id_original"' not in ownership
-    assert "validate_tabular_active_scope(" in text
-    assert text.index("validate_tabular_active_scope(") < text.index("bundle = build_fleet_partition_bundle(")
+    assert noted(text, "validate_tabular_active_scope") < text.index("bundle = build_fleet_partition_bundle(")
 
 
 def test_espn_refresh_validates_raw_roster_team_coverage_before_safe_filtering():
     text = (ROOT / "scripts" / "refresh_espn_active_season.py").read_text(encoding="utf-8")
-    assert "validate_active_roster_frame(" in text
-    assert "validate_provider_team_inventory(" in text
-    assert text.index("validate_active_roster_frame(") < text.index("filter_rosters_to_finalized_games(")
-    assert text.index("validate_active_roster_frame(") < text.index("bundle = build_fleet_partition_bundle(")
+    assert noted(text, "validate_provider_team_inventory") < noted(text, "validate_active_roster_frame")
+    assert noted(text, "validate_active_roster_frame") < text.index("filter_rosters_to_finalized_games(")
     assert "espn_schedule_is_final(normalized, expected_team_ids=expected_team_ids, period_complete=True)" in text
-    assert "validate_espn_final_matchup_frame(" in text
-    assert text.index("validate_espn_final_matchup_frame(") < text.index(
+    assert noted(text, "validate_espn_final_matchup_frame") < text.index(
         'merge_provider_refresh_table(\n            local_db,\n            "matchup"'
     )
 
@@ -640,10 +657,8 @@ def test_espn_refresh_validates_raw_roster_team_coverage_before_safe_filtering()
 def test_yahoo_refresh_uses_already_fetched_team_keys_to_gate_raw_roster_coverage():
     text = (ROOT / "scripts" / "refresh_yahoo_active_season.py").read_text(encoding="utf-8")
     assert 'rosters.attrs.get("expected_team_keys")' in text
-    assert "validate_provider_team_inventory(" in text
-    assert "validate_active_roster_frame(" in text
-    assert text.index("validate_active_roster_frame(") < text.index("filter_rosters_to_finalized_games(")
-    assert text.index("validate_active_roster_frame(") < text.index("bundle = build_fleet_partition_bundle(")
+    assert noted(text, "validate_provider_team_inventory") < noted(text, "validate_active_roster_frame")
+    assert noted(text, "validate_active_roster_frame") < text.index("filter_rosters_to_finalized_games(")
 
 
 def test_yahoo_incomplete_source_failure_is_actionable_and_preserves_history():
@@ -656,9 +671,8 @@ def test_yahoo_incomplete_source_failure_is_actionable_and_preserves_history():
 
 def test_yahoo_refresh_accepts_only_complete_declared_postseason_pair_graph():
     text = (ROOT / "scripts" / "refresh_yahoo_active_season.py").read_text(encoding="utf-8")
-    assert "validate_yahoo_week_matchup_scope(" in text
     assert 'settings_row.iloc[0].get("playoff_start_week")' in text
     assert "final_matchup_weeks += 1" in text
-    assert text.index("validate_yahoo_week_matchup_scope(") < text.index(
+    assert noted(text, "validate_yahoo_week_matchup_scope") < text.index(
         'merge_provider_refresh_table(\n                local_db,\n                "matchup"'
     )

@@ -14,17 +14,17 @@ import pytest
 
 def test_yahoo_active_worker_checks_provider_pair_graph_before_staging():
     text = (Path(__file__).resolve().parents[4] / "scripts" / "refresh_yahoo_active_season.py").read_text(encoding="utf-8")
-    block = text.split("for week in refresh_weeks:\n        scoreboards", 1)[1].split("transaction_windows =", 1)[0]
-    assert "validate_yahoo_week_matchup_scope(" in block
-    assert block.index("validate_yahoo_week_matchup_scope(") < block.index("merge_provider_refresh_table(")
+    block = text.split("    final_matchup_weeks = 0\n", 1)[1].split("transaction_windows =", 1)[0]
+    assert block.index("gaps.check(\n            validate_yahoo_week_matchup_scope,") < block.index("merge_provider_refresh_table(")
 
 
-def test_yahoo_roster_gaps_write_an_incomplete_source_receipt_before_failing():
+def test_only_a_yahoo_answer_without_any_roster_fails_with_an_incomplete_source_receipt():
     text = (Path(__file__).resolve().parents[4] / "scripts" / "refresh_yahoo_active_season.py").read_text(
         encoding="utf-8"
     )
     assert "class YahooIncompleteSourceError" in text
-    assert 'raise YahooIncompleteSourceError(f"Yahoo roster fetch failed for weeks: {roster_failures}")' in text
+    assert 'gaps.note(f"Yahoo roster fetch failed for weeks: {roster_failures}", fetch_again=True)' in text
+    assert "if roster_failures and rosters.empty:\n        raise YahooIncompleteSourceError(" in text
     catch = text.split("except YahooIncompleteSourceError as exc:", 1)[1].split("raise", 1)[0]
     assert 'receipt["status"] = "INCOMPLETE_SOURCE"' in catch
     assert 'receipt["error_code"] = "yahoo_rosters_unavailable"' in catch

@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 TABLE = "fleet_health.validation_results"
 ONE_SIDED = "matchups_symmetry"  # the fleet validator's name for the same defect
 FETCH_GAPS = "import_fetch_gaps"
+REFRESH_GAPS = "refresh_gaps"  # league updates (refresh_gaps.py)
 _LISTED = 40
 
 
@@ -29,7 +30,8 @@ def _text(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def note(db_name: str, check: str, page: str, found: Iterable[object], *, all_seasons: bool = True) -> bool:
+def note(db_name: str, check: str, page: str, found: Iterable[object], *, all_seasons: bool = True,
+         timeout_seconds: int = 20) -> bool:
     """Write down what is missing, or, when every season was looked at, that it is repaired."""
     try:
         from multi_league.core.fly_writer import FlyWriter
@@ -48,7 +50,7 @@ def note(db_name: str, check: str, page: str, found: Iterable[object], *, all_se
             f"FALSE, FALSE, 'reimport', {_text(detail or 'repaired')}, FALSE"
             + ("" if items else f" WHERE {last} = FALSE"),
             database="___ops",
-            timeout_seconds=20,
+            timeout_seconds=timeout_seconds,
             max_retries=2 if items else 1,
         )
         if items:
@@ -82,7 +84,7 @@ def open_entries() -> list[dict]:
 
     return FlyReader().query(
         f"SELECT db_name, check_name, fail_count, run_timestamp, description FROM {TABLE} "
-        f"WHERE check_name IN ({_text(ONE_SIDED)}, {_text(FETCH_GAPS)}) "
+        f"WHERE check_name IN ({_text(ONE_SIDED)}, {_text(FETCH_GAPS)}, {_text(REFRESH_GAPS)}) "
         "QUALIFY ROW_NUMBER() OVER (PARTITION BY db_name, check_name ORDER BY run_timestamp DESC) = 1 AND NOT passed "
         "ORDER BY run_timestamp DESC",
         database="___ops",

@@ -203,3 +203,39 @@ def test_a_full_season_refresh_resolves_bye_rows_through_the_refetched_identitie
     bye = resolved.loc[resolved["week"].eq(15) & resolved["manager"].eq("Baker")].iloc[0]
     assert bye["franchise_id"] == "yh-nick-baker"
     assert bye["opponent"] == "BYE"
+
+
+def test_with_a_ledger_an_unknown_opponent_week_is_left_out_and_the_rest_is_saved():
+    from multi_league.core.refresh_gaps import RefreshGaps
+
+    schedule, db = captured_schedule()
+    fresh = schedule.copy()
+    fresh["opponent"] = ["Somebody Else", "Somebody New"]
+    fresh["opponent_franchise_id"] = pd.NA
+    second = schedule.assign(week=2, manager=["Alex", "Blair"], opponent=["Blair", "Alex"], opponent_franchise_id=pd.NA)
+    db.identities = pd.concat([db.identities, db.identities.assign(week=2)], ignore_index=True)
+    db.identities["manager"] = ["Alex", "Blair"] * 2
+    db.identities["opponent"] = ["Blair", "Alex"] * 2
+    gaps = RefreshGaps()
+
+    result = resolve_active_schedule_franchise_ids(
+        db, pd.concat([fresh, second], ignore_index=True), active_year=2026, gaps=gaps,
+    )
+
+    assert set(result["week"]) == {2}
+    assert result["opponent_franchise_id"].tolist() == ["new-b", "new-a"]
+    assert len(gaps) == 1 and "weeks [1]" in gaps[0]
+
+
+def test_with_a_ledger_a_captured_week_keeps_its_teams_after_enrichment():
+    from multi_league.core.refresh_gaps import RefreshGaps
+
+    schedule, db = captured_schedule()
+    gaps = RefreshGaps()
+
+    result = resolve_active_schedule_franchise_ids(
+        db, schedule.iloc[:1].copy(), active_year=2026, rebind_captured_opponents=True, gaps=gaps,
+    )
+
+    assert len(result) == 1 and result["franchise_id"].notna().all() and result["opponent_franchise_id"].notna().all()
+    assert len(gaps) == 1

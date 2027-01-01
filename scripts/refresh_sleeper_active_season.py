@@ -545,9 +545,16 @@ def _merge_active_payloads(
     finalized_ops: pd.DataFrame,
     player_cache: Any = None,
     persisted_plan: Any = None,
+    gaps: Any = None,
 ) -> dict[str, int]:
-    """Fetch narrow Sleeper state while preserving earlier active-season rows."""
+    """Fetch narrow Sleeper state while preserving earlier active-season rows.
+
+    What Sleeper does not give is noted in ``gaps`` and keeps its stored rows.
+    """
     from multi_league.core.canonical_settings import flatten_settings
+    from multi_league.core.refresh_gaps import RefreshGaps
+
+    gaps = RefreshGaps() if gaps is None else gaps
     from multi_league.core.league_refresh import (
         assert_provider_roster_merge,
         filter_rosters_to_finalized_games,
@@ -597,7 +604,10 @@ def _merge_active_payloads(
         active_year, weeks=full_schedule_weeks
     )
     if final_matchup_weeks:
-        matchups = SleeperMatchupFetcher(ctx, client).fetch_matchups_for_year(active_year, weeks=final_matchup_weeks)
+        matchups = gaps.usable_rows(
+            SleeperMatchupFetcher(ctx, client).fetch_matchups_for_year(active_year, weeks=final_matchup_weeks),
+            season=active_year, keys=("team_key",), what="Sleeper games",
+        )
         if not matchups.empty:
             merge_provider_refresh_table(
                 local_db, "matchup", matchups, platform="sleeper", league_id=league_id
@@ -613,16 +623,24 @@ def _merge_active_payloads(
         rosters = SleeperRosterFetcher(ctx, client, player_cache).fetch_season_rosters(
             active_year, weeks=roster_weeks, db=local_db
         )
-        rosters = _active_sleeper_roster_scope(rosters)
+        rosters = gaps.usable_rows(
+            _active_sleeper_roster_scope(rosters),
+            season=active_year, keys=("team_key", "sleeper_player_id"), what="Sleeper rosters",
+        )
     else:
         rosters = pd.DataFrame()
     roster_rows = 0
     pending_nfl_teams: set[str] = set()
     for week in roster_weeks:
         source = rosters.loc[rosters["week"].astype(int) == int(week)].copy() if not rosters.empty else pd.DataFrame()
-        pending_nfl_teams.update(pending_provider_nfl_teams(
+        if source.empty:
+            gaps.note(f"Sleeper gave no rosters for week {week}", fetch_again=True)
+            continue
+        pending_nfl_teams.update(gaps.check(
+            pending_provider_nfl_teams,
             source,
             finalized_ops.loc[finalized_ops["week"].astype(int) == int(week)],
+            otherwise=(),
         ))
         safe_rows = filter_rosters_to_finalized_games(
             source,
@@ -668,13 +686,16 @@ def _merge_active_payloads(
     if retained_draft is not None:
         draft_manifest, draft_held_incomplete = retained_draft, False
     else:
-        draft_manifest, draft_held_incomplete = _sleeper_draft_manifest_or_hold(
+        draft_manifest, draft_held_incomplete = gaps.check(
+            _sleeper_draft_manifest_or_hold,
             draft_fetcher,
             active_year=active_year,
             expected_primary_draft_id=str(active_league.get("draft_id") or "").strip(),
+            otherwise=(None, True),
         )
     if draft_manifest is not None:
-        draft_rows = refresh_authoritative_draft_partition(
+        draft_rows = gaps.check(
+            refresh_authoritative_draft_partition,
             local_db,
             provider_manifest=draft_manifest,
             key_columns=("draft_id", "pick"),
@@ -684,6 +705,8 @@ def _merge_active_payloads(
             league_id=league_id,
             confirmed_no_draft=_sleeper_confirmed_no_draft(active_league, draft_manifest),
         )
+        if draft_rows is None:
+            draft_rows, draft_held_incomplete = 0, True
     from multi_league.core.league_update_validation import (
         IncompleteSourceError,
         validate_tabular_active_scope,
@@ -694,12 +717,13 @@ def _merge_active_payloads(
         str(roster.get("roster_id") or "").strip()
         for roster in provider_rosters
     )
+    if gaps and roster_weeks and not roster_rows and not matchup_rows:
+        raise IncompleteSourceError(f"Sleeper gave nothing to save for weeks {roster_weeks}")
     if len(expected_ids) != int(active_league.get("total_rosters") or 0):
-        raise IncompleteSourceError(
-            "Sleeper roster identity count disagrees with active league settings"
-        )
-    schedule = resolve_active_schedule_franchise_ids(
-        local_db, schedule, active_year=active_year,
+        gaps.note("Sleeper roster identity count disagrees with active league settings")
+    schedule = gaps.check(
+        resolve_active_schedule_franchise_ids,
+        local_db, schedule, active_year=active_year, gaps=gaps,
         allow_provider_guid_initialization=True,
         future_weeks=_sleeper_future_schedule_weeks(
             active_league, regular_season_end=playoff_start_week - 1,
@@ -712,6 +736,10 @@ def _merge_active_payloads(
              "manager": ctx.get_manager_name(int(roster["roster_id"]))}
             for roster in provider_rosters
         ]),
+        otherwise=pd.DataFrame(),
+    )
+    schedule = gaps.fuller_schedule_weeks(
+        local_db, schedule, season=active_year, teams=len(expected_ids), last_week=playoff_start_week - 1,
     )
     if schedule is not None and not schedule.empty:
         merge_provider_refresh_table(
@@ -723,7 +751,8 @@ def _merge_active_payloads(
         client, league_id, weeks=final_matchup_weeks, playoff_start_week=playoff_start_week,
     )
     if roster_weeks:
-        validation = validate_tabular_active_scope(
+        validation = gaps.check(
+            validate_tabular_active_scope,
             provider="sleeper",
             league_id=league_id,
             season=active_year,
@@ -829,8 +858,10 @@ def main(argv: list[str] | None = None) -> int:
     from multi_league.core.league_update_timing import PhaseTimer
     from multi_league.core.readers.fly_reader import FlyReader
     from multi_league.core.targets.fly_target import FlyTarget
+    from multi_league.core.refresh_gaps import RefreshGaps
     from scripts.league_update_workflow_receipt import (
         record_publication_commit,
+        should_run_post_publish_verification,
         verify_post_publication_counts,
     )
     from scripts.refresh_yahoo_active_season import (
@@ -1062,6 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
             source_frames, active_year=active_year,
         )
         local_db = LocalLeagueDB(work_dir, args.db)
+        gaps = RefreshGaps()
         try:
             receipt["hydrated_rows"] = hydrate_local_refresh_sources(
                 local_db,
@@ -1112,15 +1144,17 @@ def main(argv: list[str] | None = None) -> int:
                     finalized_ops=finalized_ops,
                     player_cache=player_cache,
                     persisted_plan=persisted_plan,
+                    gaps=gaps,
                 )
-                receipt["source_manifest_complete"] = sleeper_source_manifest_complete(
+                receipt["source_manifest_complete"] = not gaps.fetch_again and sleeper_source_manifest_complete(
                     refresh_weeks=refresh_weeks,
                     fetch_rows=receipt["fetch_rows"],
                     plan=persisted_plan, year=active_year,
                 )
                 from multi_league.core.league_update_plan import active_publication_covers_plan
                 receipt["source_manifest_scope_complete"] = (
-                    active_publication_covers_plan(
+                    not gaps.fetch_again
+                    and active_publication_covers_plan(
                         persisted_plan, year=active_year, weeks=refresh_weeks,
                     )
                     and receipt["fetch_rows"].get("draft_validated") is True
@@ -1148,12 +1182,14 @@ def main(argv: list[str] | None = None) -> int:
                 capture_active_final_matchup_scope,
                 capture_active_provider_player_scope,
             )
-            expected_player_keys = capture_active_provider_player_scope(
+            expected_player_keys = gaps.check(
+                capture_active_provider_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
-                weeks=refresh_weeks, provider_id_column="sleeper_player_id",
+                weeks=refresh_weeks, provider_id_column="sleeper_player_id", otherwise=set(),
             )
-            expected_matchup_scores = capture_active_final_matchup_scope(
-                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks,
+            expected_matchup_scores = gaps.check(
+                capture_active_final_matchup_scope,
+                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks, otherwise={},
             )
 
             active_connection = local_db.connect()
@@ -1197,14 +1233,17 @@ def main(argv: list[str] | None = None) -> int:
                 historical_source_rows=historical_source_rows,
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
+                gaps=gaps,
             )
             timer.mark("shared_transformations")
-            receipt["transformed_player_scope"] = assert_transformed_active_player_scope(
+            receipt["transformed_player_scope"] = gaps.check(
+                assert_transformed_active_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="sleeper_player_id",
                 expected_keys=expected_player_keys,
             )
-            receipt["transformed_matchup_scope"] = assert_transformed_active_matchup_scope(
+            receipt["transformed_matchup_scope"] = gaps.check(
+                assert_transformed_active_matchup_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, expected_scores=expected_matchup_scores,
             )
@@ -1240,6 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
                 preservation_after,
                 active_year=active_year,
                 finalized_ops_player_weeks=finalized_ops_player_weeks(finalized_ops, year=active_year),
+                gaps=gaps,
             )
             stage_timer.mark("preservation_validation")
             publish_tables = active_refresh_publish_tables(
@@ -1249,7 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             from multi_league.core.league_update_validation import assert_refresh_derived_output_health
 
-            receipt["derived_health"] = assert_refresh_derived_output_health(
+            receipt["derived_health"] = gaps.check(
+                assert_refresh_derived_output_health,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="sleeper_player_id",
                 published_tables=publish_tables,
@@ -1263,6 +1304,8 @@ def main(argv: list[str] | None = None) -> int:
             from multi_league.core.league_update_ownership import assert_publish_table_ownership
 
             receipt["ownership"] = assert_publish_table_ownership(publish_tables)
+            gaps.one_sided_games(local_db.connect(), args.db)
+            receipt["gaps"] = list(gaps)
             stage_timer.mark("derived_output_validation")
             receipt["publish_tables"] = list(publish_tables)
             if repair_season is not None and not args.execute:
@@ -1334,6 +1377,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             ):
                 timer.mark("post_publish_verification")
+            if should_run_post_publish_verification(reserve_seconds=30):
+                gaps.write(args.db)
         finally:
             local_db.close()
 

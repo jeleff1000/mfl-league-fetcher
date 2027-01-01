@@ -655,10 +655,18 @@ def _merge_active_payloads(
     refresh_weeks: list[int],
     finalized_ops: pd.DataFrame,
     persisted_plan: Any = None,
+    gaps: Any = None,
 ) -> dict[str, Any]:
-    """Fetch ESPN state without letting a provider adapter replace old weeks."""
+    """Fetch ESPN state without letting a provider adapter replace old weeks.
+
+    What ESPN does not give is noted in ``gaps`` and keeps its stored rows.
+    """
     from multi_league.core.canonical_settings import flatten_settings
+    from multi_league.core.refresh_gaps import RefreshGaps
+
+    gaps = RefreshGaps() if gaps is None else gaps
     from multi_league.core.league_update_validation import (
+        IncompleteSourceError,
         validate_active_roster_frame,
         validate_espn_final_matchup_frame,
         validate_provider_team_inventory,
@@ -685,10 +693,13 @@ def _merge_active_payloads(
     if not raw_settings:
         raise RuntimeError(f"ESPN returned no settings for {active_year} ({league_id})")
     settings = pd.DataFrame([flatten_settings(raw_settings, "espn", active_year, league_id)])
-    expected_team_ids = validate_provider_team_inventory(
+    expected_team_ids = tuple(str(int(team.team_id)) for team in league.teams)
+    expected_team_ids = gaps.check(
+        validate_provider_team_inventory,
         provider="espn",
         settings_team_count=settings.iloc[0]["num_teams"],
-        team_ids=tuple(str(int(team.team_id)) for team in league.teams),
+        team_ids=expected_team_ids,
+        otherwise=tuple(dict.fromkeys(expected_team_ids)),
     )
     settings["db_name"] = local_db.league_name
     merge_provider_refresh_table(
@@ -701,6 +712,11 @@ def _merge_active_payloads(
         raise RuntimeError(f"ESPN returned an invalid playoff start week for {active_year}")
     current_matchup_period = _espn_current_matchup_period(league)
     matchup_periods = getattr(getattr(league, "settings", None), "matchup_periods", None)
+    # A week ESPN's own calendar does not place cannot be read; the others can.
+    matchup_weeks = [
+        week for week in refresh_weeks
+        if gaps.check(_espn_matchup_periods_for_weeks, matchup_periods, [week])
+    ]
 
     def fetch_secondary_payloads():
         secondary_client = ESPNAPIClient(ctx.league_id, ctx.espn_s2, ctx.swid)
@@ -715,12 +731,13 @@ def _merge_active_payloads(
             expected_team_ids=expected_team_ids,
             current_matchup_period=current_matchup_period,
             matchup_periods=matchup_periods,
+            gaps=gaps,
         )
         schedules: dict[int, list[dict[str, Any]]] = {}
         final_weeks = _finalized_espn_matchup_weeks(
             secondary_client,
             year=active_year,
-            weeks=refresh_weeks,
+            weeks=matchup_weeks,
             expected_team_ids=expected_team_ids,
             current_matchup_period=current_matchup_period,
             schedule_out=schedules,
@@ -756,13 +773,18 @@ def _merge_active_payloads(
             league=league,
             box_scores_out=box_scores_by_week,
         )
-        provider_roster_team_weeks = validate_active_roster_frame(
+        provider_roster_team_weeks = gaps.check(
+            validate_active_roster_frame,
             provider="espn",
             season=active_year,
             expected_team_ids=expected_team_ids,
             requested_weeks=tuple(roster_weeks),
             player_id_column="espn_player_id",
             rosters=rosters,
+            otherwise=0,
+        )
+        rosters = gaps.usable_rows(
+            rosters, season=active_year, keys=("team_key", "espn_player_id"), what="ESPN rosters",
         )
     else:
         rosters = pd.DataFrame()
@@ -771,9 +793,12 @@ def _merge_active_payloads(
     roster_rows = 0
     pending_nfl_teams: set[str] = set()
     for week in roster_weeks:
-        source = rosters.loc[rosters["week"].astype(int) == int(week)].copy() if rosters is not None else pd.DataFrame()
+        source = rosters.loc[rosters["week"].astype(int) == int(week)].copy() if not rosters.empty else pd.DataFrame()
+        if source.empty:
+            gaps.note(f"ESPN gave no rosters for week {week}", fetch_again=True)
+            continue
         ops_week = finalized_ops.loc[finalized_ops["week"].astype(int) == int(week)]
-        pending_nfl_teams.update(pending_provider_nfl_teams(source, ops_week))
+        pending_nfl_teams.update(gaps.check(pending_provider_nfl_teams, source, ops_week, otherwise=()))
         safe_rows = filter_rosters_to_finalized_games(
             source,
             ops_week,
@@ -804,17 +829,30 @@ def _merge_active_payloads(
         platform="espn",
         league_id=league_id,
     )
-    _hydrate_zero_espn_schedule_scores(final_schedule_graphs, rosters)
-    assert_espn_closed_matchup_weeks(
-        refresh_weeks=refresh_weeks,
-        finalized_matchup_weeks=final_matchup_weeks,
-        current_matchup_period=current_matchup_period,
-        matchup_periods=matchup_periods,
-    )
+    def closed_week(week: int) -> bool:
+        assert_espn_closed_matchup_weeks(
+            refresh_weeks=[week],
+            finalized_matchup_weeks=final_matchup_weeks,
+            current_matchup_period=current_matchup_period,
+            matchup_periods=matchup_periods,
+        )
+        return True
+
+    def scored_week(week: int) -> bool:
+        _hydrate_zero_espn_schedule_scores({week: final_schedule_graphs[week]}, rosters)
+        return True
+
+    # A finished week whose games or scores ESPN does not give completely keeps
+    # its stored games; only a week that is still being played is taken off.
+    held_weeks = {week for week in matchup_weeks if not gaps.check(closed_week, week, fetch_again=True)}
+    for week in list(final_matchup_weeks):
+        if not gaps.check(scored_week, week, fetch_again=True):
+            held_weeks.add(week)
+            final_matchup_weeks.remove(week)
     stale_matchup_rows_removed = prune_unfinalized_provider_matchups(
         local_db,
         year=active_year,
-        requested_weeks=refresh_weeks,
+        requested_weeks=[week for week in matchup_weeks if week not in held_weeks],
         finalized_weeks=final_matchup_weeks,
         platform="espn",
         league_id=league_id,
@@ -836,14 +874,17 @@ def _merge_active_payloads(
                 matchups.loc[matchups["week"].astype(int) == int(week)].copy()
                 if isinstance(matchups, pd.DataFrame) and "week" in matchups else pd.DataFrame()
             )
-            validate_espn_final_matchup_frame(
+            gaps.check(
+                validate_espn_final_matchup_frame,
                 season=active_year,
                 week=week,
                 expected_team_ids=expected_team_ids,
                 raw_schedule=final_schedule_graphs[week],
                 matchups=weekly_matchups,
                 period_complete=True,
+                fetch_again=weekly_matchups.empty,
             )
+        matchups = gaps.usable_rows(matchups, season=active_year, keys=("team_key",), what="ESPN games")
         merge_provider_refresh_table(
             local_db,
             "matchup",
@@ -852,6 +893,8 @@ def _merge_active_payloads(
             league_id=league_id,
         )
         matchup_rows = len(matchups)
+    if gaps and roster_weeks and not roster_rows and not matchup_rows:
+        raise IncompleteSourceError(f"ESPN gave nothing to save for weeks {roster_weeks}")
 
     if transactions is not None and not transactions.empty:
         merge_provider_refresh_table(
@@ -869,17 +912,22 @@ def _merge_active_payloads(
     if retained_draft is not None:
         draft_manifest, confirmed_no_draft = retained_draft, False
     else:
-        draft_manifest, confirmed_no_draft = _espn_draft_manifest(client, league, active_year)
+        draft_manifest, confirmed_no_draft = gaps.check(
+            _espn_draft_manifest, client, league, active_year, otherwise=(None, False),
+        )
     placeholder_draft_rows_removed = (
-        _discard_espn_placeholder_draft(
+        gaps.check(
+            _discard_espn_placeholder_draft,
             local_db,
             db_name=local_db.league_name,
             year=active_year,
             league_id=league_id,
+            otherwise=0,
         )
         if confirmed_no_draft else 0
     )
-    draft_rows = refresh_authoritative_draft_partition(
+    draft_rows = None if draft_manifest is None else gaps.check(
+        refresh_authoritative_draft_partition,
         local_db,
         provider_manifest=draft_manifest,
         key_columns=("pick", "espn_player_id", "player"),
@@ -903,12 +951,17 @@ def _merge_active_payloads(
         "final_matchup_weeks": len(final_matchup_weeks),
         "schedule_rows": int(len(full_schedule)),
         "schedule_weeks": int(regular_season_weeks),
-        "unassigned_schedule_weeks": sorted(full_schedule.loc[full_schedule["opponent"].eq("TBD"), "week"].unique().tolist()),
+        "unassigned_schedule_weeks": (
+            [] if full_schedule.empty
+            else sorted(full_schedule.loc[full_schedule["opponent"].eq("TBD"), "week"].unique().tolist())
+        ),
         "transaction_rows": int(len(transactions) if transactions is not None else 0),
-        "draft_rows": draft_rows,
-        "draft_status": "retained_verified" if retained_draft is not None else "refreshed",
+        "draft_rows": draft_rows or 0,
+        "draft_status": "held_incomplete" if draft_rows is None else (
+            "retained_verified" if retained_draft is not None else "refreshed"
+        ),
         "placeholder_draft_rows_removed": placeholder_draft_rows_removed,
-        "draft_validated": True,
+        "draft_validated": draft_rows is not None,
         "pending_nfl_teams": sorted(pending_nfl_teams),
     }
 
@@ -959,8 +1012,10 @@ def main(argv: list[str] | None = None) -> int:
     from multi_league.core.league_update_timing import PhaseTimer
     from multi_league.core.readers.fly_reader import FlyReader
     from multi_league.core.targets.fly_target import FlyTarget
+    from multi_league.core.refresh_gaps import RefreshGaps
     from scripts.league_update_workflow_receipt import (
         record_publication_commit,
+        should_run_post_publish_verification,
         verify_post_publication_counts,
     )
     from scripts.refresh_yahoo_active_season import (
@@ -1161,6 +1216,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         local_db = LocalLeagueDB(work_dir, args.db)
+        gaps = RefreshGaps()
         try:
             receipt["hydrated_rows"] = hydrate_local_refresh_sources(
                 local_db,
@@ -1220,6 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
                         refresh_weeks=refresh_weeks,
                         finalized_ops=finalized_ops,
                         persisted_plan=persisted_plan,
+                        gaps=gaps,
                     )
                 except (RefreshScopeError, IncompleteSourceError) as exc:
                     receipt["status"] = "INCOMPLETE_SOURCE"
@@ -1228,14 +1285,15 @@ def main(argv: list[str] | None = None) -> int:
                     receipt["phase_seconds"] = timer.finish()
                     _write_receipt(receipt, args.json_out)
                     raise
-                receipt["source_manifest_complete"] = espn_source_manifest_complete(
+                receipt["source_manifest_complete"] = not gaps.fetch_again and espn_source_manifest_complete(
                     refresh_weeks=refresh_weeks,
                     fetch_rows=receipt["fetch_rows"],
                     plan=persisted_plan, year=active_year,
                 )
                 from multi_league.core.league_update_plan import active_publication_covers_plan
                 receipt["source_manifest_scope_complete"] = (
-                    active_publication_covers_plan(
+                    not gaps.fetch_again
+                    and active_publication_covers_plan(
                         persisted_plan, year=active_year, weeks=refresh_weeks,
                     )
                     and receipt["fetch_rows"].get("draft_validated") is True
@@ -1263,12 +1321,14 @@ def main(argv: list[str] | None = None) -> int:
                 capture_active_final_matchup_scope,
                 capture_active_provider_player_scope,
             )
-            expected_player_keys = capture_active_provider_player_scope(
+            expected_player_keys = gaps.check(
+                capture_active_provider_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
-                weeks=refresh_weeks, provider_id_column="espn_player_id",
+                weeks=refresh_weeks, provider_id_column="espn_player_id", otherwise=set(),
             )
-            expected_matchup_scores = capture_active_final_matchup_scope(
-                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks,
+            expected_matchup_scores = gaps.check(
+                capture_active_final_matchup_scope,
+                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks, otherwise={},
             )
 
             active_connection = local_db.connect()
@@ -1316,14 +1376,17 @@ def main(argv: list[str] | None = None) -> int:
                 historical_source_rows=historical_source_rows,
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
+                gaps=gaps,
             )
             timer.mark("shared_transformations")
-            receipt["transformed_player_scope"] = assert_transformed_active_player_scope(
+            receipt["transformed_player_scope"] = gaps.check(
+                assert_transformed_active_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="espn_player_id",
                 expected_keys=expected_player_keys,
             )
-            receipt["transformed_matchup_scope"] = assert_transformed_active_matchup_scope(
+            receipt["transformed_matchup_scope"] = gaps.check(
+                assert_transformed_active_matchup_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, expected_scores=expected_matchup_scores,
             )
@@ -1357,6 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
                 preservation_after,
                 active_year=active_year,
                 finalized_ops_player_weeks=finalized_ops_player_weeks(finalized_ops, year=active_year),
+                gaps=gaps,
             )
             stage_timer.mark("preservation_validation")
             publish_tables = active_refresh_publish_tables(
@@ -1366,7 +1430,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             from multi_league.core.league_update_validation import assert_refresh_derived_output_health
 
-            receipt["derived_health"] = assert_refresh_derived_output_health(
+            receipt["derived_health"] = gaps.check(
+                assert_refresh_derived_output_health,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="espn_player_id",
                 published_tables=publish_tables,
@@ -1376,6 +1441,8 @@ def main(argv: list[str] | None = None) -> int:
             from multi_league.core.league_update_ownership import assert_publish_table_ownership
 
             receipt["ownership"] = assert_publish_table_ownership(publish_tables)
+            gaps.one_sided_games(local_db.connect(), args.db)
+            receipt["gaps"] = list(gaps)
             stage_timer.mark("derived_output_validation")
             stage = stage_refresh_partitions(
                 local_db.connect(),
@@ -1438,6 +1505,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             ):
                 timer.mark("post_publish_verification")
+            if should_run_post_publish_verification(reserve_seconds=30):
+                gaps.write(args.db)
         finally:
             local_db.close()
 

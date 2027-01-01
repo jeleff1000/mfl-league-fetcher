@@ -22,6 +22,10 @@ class PreservationError(RuntimeError):
     """A refresh would erase history or user-owned configuration."""
 
 
+class ValueErasedError(PreservationError):
+    """A recomputed value is blank or smaller than before: noted, the refresh goes on."""
+
+
 @dataclass(frozen=True, slots=True)
 class TableOwnership:
     table_name: str
@@ -609,9 +613,10 @@ def _assert_rows_and_values_preserved(
     new_index = new.set_index(identity, drop=False)
     if old_index.index.has_duplicates or new_index.index.has_duplicates:
         raise PreservationError(f"duplicate preservation identity in {table_name}: {identity}")
-    for key, old_row in old_index.iterrows():
+    for key in old_index.index:  # every row first: a lost row outweighs a blank value
         if key not in new_index.index:
             raise PreservationError(f"preserved output disappeared in {table_name}: {key}")
+    for key, old_row in old_index.iterrows():
         new_row = new_index.loc[key]
         for column in monotonic_columns:
             if column not in old.columns or column not in new.columns:
@@ -619,14 +624,14 @@ def _assert_rows_and_values_preserved(
             old_value = pd.to_numeric(pd.Series([old_row[column]]), errors="coerce").iloc[0]
             new_value = pd.to_numeric(pd.Series([new_row[column]]), errors="coerce").iloc[0]
             if pd.notna(old_value) and (pd.isna(new_value) or new_value < old_value):
-                raise PreservationError(
+                raise ValueErasedError(
                     f"career history shrank in {table_name}.{column} for {key}"
                 )
         for column, old_value in old_row.items():
             if column == "last_updated" or column not in new_row.index:
                 continue
             if not _is_null_preservation_value(old_value) and _is_null_preservation_value(new_row[column]):
-                raise PreservationError(f"preserved value became null in {table_name}.{column} for {key}")
+                raise ValueErasedError(f"preserved value became null in {table_name}.{column} for {key}")
 
 
 def _historical_source_witness(frame: pd.DataFrame, table_name: str, active_year: int) -> pd.DataFrame:
@@ -699,7 +704,7 @@ def _assert_derived_values_not_erased(
         new_flags = pd.to_numeric(new["league_wide_optimal_player"], errors="coerce").eq(1)
         new_labels = new["league_wide_optimal_position"].fillna("").astype(str).str.strip().ne("")
         if (new_flags & ~new_labels).any():
-            raise PreservationError("selected league-wide optimal player has no recomputed slot label")
+            raise ValueErasedError("selected league-wide optimal player has no recomputed slot label")
         old_selected = old.loc[
             pd.to_numeric(old["league_wide_optimal_player"], errors="coerce").eq(1),
             ["db_name", "year", "week"],
@@ -708,7 +713,7 @@ def _assert_derived_values_not_erased(
             map(tuple, new.loc[new_flags, ["db_name", "year", "week"]].itertuples(index=False, name=None))
         )
         if any(tuple(scope) not in new_selected for scope in old_selected.itertuples(index=False, name=None)):
-            raise PreservationError("league-wide optimal recomputation removed every selected player in a week")
+            raise ValueErasedError("league-wide optimal recomputation removed every selected player in a week")
     # Active provider corrections may legitimately remove or re-key a source
     # row. Completeness validation owns row-loss decisions; this gate protects
     # enrichment only when the canonical key remains. Reindex both sides once
@@ -762,7 +767,7 @@ def _assert_derived_values_not_erased(
             if not missing.any():
                 continue
         key = missing.index[missing.to_numpy().nonzero()[0][0]]
-        raise PreservationError(
+        raise ValueErasedError(
             f"derived value became null in {table_name}.{column} for {key}"
         )
     return optimal_deselections, ops_rank_deselections
@@ -774,8 +779,22 @@ def assert_refresh_preservation(
     *,
     active_year: int,
     finalized_ops_player_weeks: set[str] | None = None,
+    gaps: Any = None,
 ) -> dict[str, Any]:
-    """Fail closed when an active refresh erases history or user configuration."""
+    """Stop a refresh that erases history or user configuration.
+
+    With ``gaps`` (``refresh_gaps.RefreshGaps``) a blank or smaller recomputed value is
+    noted there instead; lost rows, changed past seasons and changed settings still stop.
+    """
+    def noted(step: Any, *args: Any, otherwise: Any = None, **kwargs: Any) -> Any:
+        try:
+            return step(*args, **kwargs)
+        except ValueErasedError as exc:
+            if gaps is None:
+                raise
+            gaps.note(exc)
+            return otherwise
+
     started_at = perf_counter()
     timing: dict[str, float] = {}
     for table_name in sorted(_USER_TABLES & before.keys()):
@@ -807,11 +826,13 @@ def assert_refresh_preservation(
         ):
             raise PreservationError(f"historical source rows changed in {table_name}")
         historical_fingerprint_at = perf_counter()
-        optimal_deselections, ops_rank_deselections = _assert_derived_values_not_erased(
+        optimal_deselections, ops_rank_deselections = noted(
+            _assert_derived_values_not_erased,
             table_name,
             before[table_name],
             after[table_name],
             finalized_ops_player_weeks=finalized_ops_player_weeks,
+            otherwise=(0, 0),
         )
         semantic_optimal_deselections += optimal_deselections
         semantic_ops_rank_deselections += ops_rank_deselections
@@ -831,7 +852,8 @@ def assert_refresh_preservation(
             continue
         if new is None or new.empty:
             raise PreservationError(f"career history shrank in {table_name}")
-        _assert_rows_and_values_preserved(
+        noted(
+            _assert_rows_and_values_preserved,
             table_name,
             old,
             new,
@@ -848,7 +870,8 @@ def assert_refresh_preservation(
             continue
         if new is None:
             raise PreservationError(f"homepage output disappeared in {table_name}")
-        _assert_rows_and_values_preserved(
+        noted(
+            _assert_rows_and_values_preserved,
             table_name,
             old,
             new,

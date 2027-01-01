@@ -37,17 +37,34 @@ def full_espn_schedule_frame(
     expected_team_ids: tuple[str, ...],
     current_matchup_period: int | None = None,
     matchup_periods: Any = None,
+    gaps: Any = None,
 ) -> pd.DataFrame:
-    """Expand ESPN's one-call season schedule into canonical team-week rows."""
+    """Expand ESPN's one-call season schedule into canonical team-week rows.
+
+    With ``gaps`` (``refresh_gaps.RefreshGaps``) a week ESPN does not give completely is
+    noted and left out, so its stored rows stay; without it such a week raises.
+    """
     from multi_league.core.league_update_validation import IncompleteSourceError
     from multi_league.core.league_refresh import espn_regular_season_bye_team_ids
 
     expected = {str(team_id) for team_id in expected_team_ids}
     rows: list[dict[str, Any]] = []
     teams_by_week: dict[int, list[str]] = {}
-    period_by_week = espn_matchup_periods_for_weeks(
-        matchup_periods, list(range(1, int(regular_season_weeks) + 1))
-    )
+    left_out: set[int] = set()
+
+    def incomplete(week: int, message: str, cause: Exception | None = None) -> None:
+        if gaps is None:
+            raise IncompleteSourceError(message) from cause
+        gaps.note(message)
+        left_out.add(week)
+
+    season_weeks = list(range(1, int(regular_season_weeks) + 1))
+    if gaps is None:
+        period_by_week = espn_matchup_periods_for_weeks(matchup_periods, season_weeks)
+    else:
+        period_by_week = {}
+        for week in season_weeks:
+            period_by_week.update(gaps.check(espn_matchup_periods_for_weeks, matchup_periods, [week], otherwise={}))
     expanded: list[tuple[int, int, dict[str, Any]]] = []
     native_rows: dict[int, list[dict[str, Any]]] = {}
     for matchup in raw_schedule or []:
@@ -83,12 +100,14 @@ def full_espn_schedule_frame(
             and str(matchup.get("winner") or "").strip().upper() == "UNDECIDED"
         )
         if not isinstance(home, dict) or (not isinstance(away, dict) and not (unassigned or is_bye)):
-            raise IncompleteSourceError(f"ESPN schedule week {week} has a missing matchup side")
+            incomplete(week, f"ESPN schedule week {week} has a missing matchup side")
+            continue
         try:
             home_id = int(home.get("teamId"))
             away_id = None if unassigned or is_bye else int(away.get("teamId"))
         except (TypeError, ValueError) as exc:
-            raise IncompleteSourceError(f"ESPN schedule week {week} has an invalid team identity") from exc
+            incomplete(week, f"ESPN schedule week {week} has an invalid team identity", exc)
+            continue
         tier = str(matchup.get("playoffTierType") or "NONE").strip().upper()
         is_playoffs = int(tier == "WINNERS_BRACKET")
         is_consolation = int(tier != "NONE" and not is_playoffs)
@@ -128,22 +147,21 @@ def full_espn_schedule_frame(
             teams_by_week.setdefault(week, []).append(str(team_id))
 
     missing_weeks = [
-        week for week in range(1, int(regular_season_weeks) + 1)
-        if week not in teams_by_week
+        week for week in season_weeks
+        if week not in teams_by_week and week not in left_out
     ]
     if missing_weeks:
-        raise IncompleteSourceError(
-            f"ESPN full schedule is missing regular-season weeks {missing_weeks}"
-        )
+        incomplete(missing_weeks[0], f"ESPN full schedule is missing regular-season weeks {missing_weeks}")
     for week, team_ids in sorted(teams_by_week.items()):
         observed = set(team_ids)
-        if observed != expected or len(team_ids) != len(expected):
-            raise IncompleteSourceError(
+        if week not in left_out and (observed != expected or len(team_ids) != len(expected)):
+            incomplete(
+                week,
                 f"ESPN full schedule week {week} team coverage mismatch: "
                 f"missing={sorted(expected - observed)}, extra={sorted(observed - expected)}, "
-                f"rows={len(team_ids)}, expected={len(expected)}"
+                f"rows={len(team_ids)}, expected={len(expected)}",
             )
-    return pd.DataFrame(rows)
+    return pd.DataFrame([row for row in rows if row["week"] not in left_out])
 
 
 def fetch_espn_schedule(ctx: "ESPNContext", year: int) -> pd.DataFrame | None:

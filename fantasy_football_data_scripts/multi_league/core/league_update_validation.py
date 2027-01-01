@@ -11,7 +11,18 @@ import pandas as pd
 
 
 class IncompleteSourceError(RuntimeError):
-    """A provider response cannot prove the requested snapshot is complete."""
+    """A provider response cannot prove the requested snapshot is complete.
+
+    A refresh notes this and goes on (``refresh_gaps``): what is missing keeps its stored value.
+    """
+
+
+class StoredDataAtRisk(IncompleteSourceError):
+    """Saving would take rows off the site that are already there; the refresh stops."""
+
+
+class DoubledGameError(IncompleteSourceError):
+    """One team has two scored games in the same week."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,8 +383,8 @@ def capture_active_provider_player_scope(
     return keys
 
 
-# Unlinked scored rows tolerated before an update fails closed. Above this a
-# missing bio sync or broken identity join is far more likely than rookies.
+# Unlinked scored rows that need no note. Above this a missing bio sync or
+# broken identity join is far more likely than rookies.
 UNMAPPED_SCORED_TOLERANCE_ROWS = 5
 UNMAPPED_SCORED_TOLERANCE_SHARE = 0.05
 
@@ -382,7 +393,7 @@ def assert_transformed_active_player_scope(
     conn: Any, *, db_name: str, year: int, weeks: tuple[int, ...],
     provider_id_column: str, expected_keys: set[tuple[int, str]],
 ) -> dict[str, int]:
-    """Fail before staging if shared transforms lose provider IDs or scored mappings."""
+    """Compare provider IDs and scored mappings before and after the shared transforms."""
     rows = _active_player_rows(
         conn, db_name=db_name, year=year, weeks=weeks,
         provider_id_column=provider_id_column, require_mappings=True,
@@ -390,7 +401,7 @@ def assert_transformed_active_player_scope(
     observed = {_provider_player_key(week, player_id) for week, player_id, _, _ in rows}
     missing = expected_keys - observed
     if missing:
-        raise IncompleteSourceError(
+        raise StoredDataAtRisk(
             f"provider player IDs disappeared after transformations: "
             f"{len(expected_keys) - len(missing)}/{len(expected_keys)} preserved"
         )
@@ -419,7 +430,7 @@ def assert_transformed_active_player_scope(
         # A few not-yet-linked players (typically rookies no public directory
         # has cross-referenced yet) publish as pending rows with their provider
         # points intact; they link on a later update once the bio has them.
-        # Only a share large enough to mean a broken bio/identity input blocks.
+        # Only a share large enough to mean a broken bio/identity input is reported.
         scored = mapped_scored + unmapped_scored
         if unmapped_scored > max(
             UNMAPPED_SCORED_TOLERANCE_ROWS, UNMAPPED_SCORED_TOLERANCE_SHARE * scored,
@@ -473,7 +484,7 @@ def _active_matchup_scores(
             raise IncompleteSourceError("scored matchup has no provider team identity")
         key = (int(week), team)
         if key in result:
-            raise IncompleteSourceError(f"duplicate scored matchup team-week: {key}")
+            raise DoubledGameError(f"duplicate scored matchup team-week: {key}")
 
         def score(value: Any) -> float | None:
             if value is None:
@@ -502,10 +513,15 @@ def assert_transformed_active_matchup_scope(
     expected_scores: dict[tuple[int, str], tuple[float | None, float | None]],
 ) -> dict[str, int]:
     """A late provider correction cannot be dropped by enrichment/staging."""
-    observed = _active_matchup_scores(conn, db_name=db_name, year=year, weeks=weeks)
+    try:
+        observed = _active_matchup_scores(conn, db_name=db_name, year=year, weeks=weeks)
+    except DoubledGameError as exc:
+        if expected_scores:  # single before the transforms: this run would count the game twice
+            raise StoredDataAtRisk(str(exc)) from exc
+        raise
     missing = expected_scores.keys() - observed.keys()
     if missing:
-        raise IncompleteSourceError(
+        raise StoredDataAtRisk(
             f"scored team-weeks disappeared after transformations: {len(missing)}"
         )
     if observed.keys() != expected_scores.keys():
@@ -889,6 +905,11 @@ def assert_refresh_derived_output_health(
     if server_rebuilds_homepage_rollups and not server_rebuilds_career_rollups:
         raise IncompleteSourceError("server homepage rebuilding requires server career rebuilding")
     atomic_homepage = server_rebuilds_homepage_rollups
+    # The scratch copies hold the active season only: uploaded, they would replace whole careers.
+    if server_rebuilds_career_rollups and set(published_tables) & set(CAREER_ROLLUP_TABLES):
+        raise StoredDataAtRisk("server-owned careers must not be uploaded from scratch")
+    if atomic_homepage and set(published_tables) & set(HOMEPAGE_ROLLUP_TABLES):
+        raise StoredDataAtRisk("server-owned homepages must not be uploaded from scratch")
     if provider_id_column not in _ACTIVE_PROVIDER_PLAYER_COLUMNS:
         raise IncompleteSourceError("unsupported provider player identity column")
     selected_weeks = tuple(sorted({int(week) for week in weeks}))
@@ -942,12 +963,8 @@ def assert_refresh_derived_output_health(
             "homepage_manager_rankings", "homepage_current_standings",
         }
     if server_rebuilds_career_rollups:
-        if set(published_tables) & set(CAREER_ROLLUP_TABLES):
-            raise IncompleteSourceError("server-owned careers must not be uploaded from scratch")
         required_publish -= set(CAREER_ROLLUP_TABLES)
     if atomic_homepage:
-        if set(published_tables) & set(HOMEPAGE_ROLLUP_TABLES):
-            raise IncompleteSourceError("server-owned homepages must not be uploaded from scratch")
         required_publish -= set(HOMEPAGE_ROLLUP_TABLES)
         if active_players:
             required_publish.add("player_fantasy")

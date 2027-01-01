@@ -1731,8 +1731,15 @@ def _merge_refresh_payloads(
     finalized_ops: pd.DataFrame,
     raw_settings: dict[str, Any] | None = None,
     persisted_plan: Any = None,
+    gaps: Any = None,
 ) -> dict[str, int]:
-    """Fetch provider state and merge only safe active-season rows locally."""
+    """Fetch provider state and merge only safe active-season rows locally.
+
+    What Yahoo does not give is noted in ``gaps`` and keeps its stored rows.
+    """
+    from multi_league.core.refresh_gaps import RefreshGaps
+
+    gaps = RefreshGaps() if gaps is None else gaps
     # Snapshot the published team -> franchise map before provider rows
     # replace it: provider ids cannot tell apart two teams run by one owner.
     published_team_franchises = _published_team_franchises(local_db, year=year)
@@ -1791,11 +1798,18 @@ def _merge_refresh_payloads(
         concurrent_weeks=YAHOO_REFRESH_CONCURRENT_ROSTER_WEEKS,
     )
     if roster_failures:
-        raise YahooIncompleteSourceError(f"Yahoo roster fetch failed for weeks: {roster_failures}")
-    expected_team_keys = validate_provider_team_inventory(
+        gaps.note(f"Yahoo roster fetch failed for weeks: {roster_failures}", fetch_again=True)
+    if roster_failures and rosters.empty:
+        raise YahooIncompleteSourceError(f"Yahoo gave no rosters at all: {roster_failures}")
+    named_teams = tuple(rosters.attrs.get("expected_team_keys") or ())
+    expected_team_keys = gaps.check(
+        validate_provider_team_inventory,
         provider="yahoo",
         settings_team_count=settings_row.iloc[0]["num_teams"],
-        team_ids=tuple(rosters.attrs.get("expected_team_keys") or ()),
+        team_ids=named_teams,
+        otherwise=tuple(dict.fromkeys(
+            key for key in map(str.strip, map(str, named_teams or rosters.get("team_key", ()))) if key
+        )),
     )
     rosters = normalize_yahoo_roster_provider_identity(rosters)
     survivor_scoreboards: dict[int, tuple[pd.DataFrame, list]] = {}
@@ -1805,10 +1819,12 @@ def _merge_refresh_payloads(
             scoreboards, failures = weekly_matchup_data(
                 ctx=ctx, year=year, week=requested_week, league_settings=raw_settings,
             )
-            if failures:
-                raise YahooIncompleteSourceError(f"Yahoo matchup fetch failed for {year} week {requested_week}: {failures}")
             raw_graph = scoreboards.attrs.get("schedule_df")
-            validate_yahoo_week_matchup_scope(
+            if failures or raw_graph is None or raw_graph.empty:
+                gaps.note(f"Yahoo matchup fetch failed for {year} week {requested_week}: {failures}", fetch_again=True)
+                continue
+            gaps.check(
+                validate_yahoo_week_matchup_scope,
                 raw_schedule=raw_graph, final_matchups=filter_matchups_to_final_results(scoreboards),
                 season=year, week=requested_week, expected_team_keys=expected_team_keys,
                 playoff_start_week=settings_row.iloc[0].get("playoff_start_week"),
@@ -1826,24 +1842,32 @@ def _merge_refresh_payloads(
         ].copy()
     if roster_weeks:
         provider_roster_team_weeks = sum(
-            validate_active_roster_frame(
+            gaps.check(
+                validate_active_roster_frame,
                 provider="yahoo", season=year,
                 expected_team_ids=survivor_team_keys.get(week, expected_team_keys),
                 requested_weeks=(week,), player_id_column="yahoo_player_id",
                 rosters=rosters.loc[pd.to_numeric(rosters["week"], errors="coerce").eq(week)].copy(),
+                otherwise=0,
             ) for week in roster_weeks
+        )
+        rosters = gaps.usable_rows(
+            rosters, season=year, keys=("team_key", "yahoo_player_id"), what="Yahoo rosters",
         )
     else:
         provider_roster_team_weeks = 0
     roster_rows = 0
     pending_nfl_teams: set[str] = set()
     for week in roster_weeks:
-        source = rosters[rosters["week"].astype(int) == int(week)].copy()
+        source = rosters[rosters["week"].astype(int) == int(week)].copy() if not rosters.empty else pd.DataFrame()
         ops_slice = finalized_ops[finalized_ops["week"].astype(int) == int(week)]
-        pending_nfl_teams.update(pending_provider_nfl_teams(source, ops_slice))
-        safe_rows = filter_rosters_to_finalized_games(source, ops_slice)
+        if not source.empty:
+            pending_nfl_teams.update(gaps.check(pending_provider_nfl_teams, source, ops_slice, otherwise=()))
+            source = filter_rosters_to_finalized_games(source, ops_slice)
+        safe_rows = source
         if safe_rows.empty:
-            raise RuntimeError(f"No roster rows intersect finalized NFL games for {year} week {week}")
+            gaps.note(f"No roster rows intersect finalized NFL games for {year} week {week}", fetch_again=True)
+            continue
         merge_provider_refresh_table(
             local_db,
             "player_fantasy",
@@ -1868,12 +1892,16 @@ def _merge_refresh_payloads(
     if pd.isna(playoff_start_week):
         playoff_start_week = None
     for week in refresh_weeks:
+        if is_guillotine and week not in survivor_scoreboards:
+            continue
         scoreboards, failures = survivor_scoreboards[week] if is_guillotine else weekly_matchup_data(ctx=ctx, year=year, week=week)
-        if failures:
-            raise RuntimeError(f"Yahoo matchup fetch failed for {year} week {week}: {failures}")
         raw_schedule = scoreboards.attrs.get("schedule_df")
+        if failures or raw_schedule is None:
+            gaps.note(f"Yahoo matchup fetch failed for {year} week {week}: {failures}", fetch_again=True)
+            continue
         final_matchups = filter_matchups_to_final_results(scoreboards)
-        week_final = validate_yahoo_week_matchup_scope(
+        week_final = gaps.check(
+            validate_yahoo_week_matchup_scope,
             raw_schedule=raw_schedule,
             final_matchups=final_matchups,
             season=year,
@@ -1882,9 +1910,14 @@ def _merge_refresh_payloads(
             playoff_start_week=playoff_start_week,
             is_guillotine=is_guillotine,
             league_start_week=int(settings_row.iloc[0].get("start_week") or 1),
+            otherwise=False,
         )
         if week_final:
             final_matchup_weeks += 1
+        final_matchups = gaps.usable_rows(
+            final_matchups, season=year, keys=("team_key",), what=f"Yahoo games of week {week}",
+            unique=not is_guillotine,
+        )
         if not final_matchups.empty:
             if is_guillotine:
                 final_matchups = canonicalize_provider_matchup_rows(
@@ -1904,14 +1937,24 @@ def _merge_refresh_payloads(
     future_schedule_weeks = _yahoo_future_schedule_weeks(
         raw_settings, regular_season_end=int(playoff_start_week or 1) - 1,
     )
+    if gaps and roster_weeks and not roster_rows and not matchup_rows:
+        raise YahooIncompleteSourceError(f"Yahoo gave nothing to save for weeks {roster_weeks}")
     if (schedule is None or schedule.empty) and not future_schedule_weeks:
-        raise YahooIncompleteSourceError(f"Yahoo returned no full schedule for {year}")
-    schedule = resolve_active_schedule_franchise_ids(
-        local_db, schedule, active_year=year,
+        gaps.note(f"Yahoo returned no full schedule for {year}", fetch_again=True)
+    schedule = gaps.check(
+        resolve_active_schedule_franchise_ids,
+        local_db, schedule, active_year=year, gaps=gaps,
         future_weeks=() if is_guillotine else future_schedule_weeks, expected_team_keys=expected_team_keys,
         fetched_weeks=refresh_weeks,
         published_team_franchises=published_team_franchises,
     )
+    if schedule is None:
+        schedule = pd.DataFrame()
+    if not is_guillotine:
+        schedule = gaps.fuller_schedule_weeks(
+            local_db, schedule, season=year, teams=len(expected_team_keys),
+            last_week=int(playoff_start_week or 1) - 1,
+        )
     merge_provider_refresh_table(
         local_db,
         "schedule",
@@ -1927,8 +1970,9 @@ def _merge_refresh_payloads(
         # NFL game. Fetch its native dates, not partial matchup outcomes.
         calendar_payload, failures = weekly_matchup_data(ctx=ctx, year=year, week=calendar_week)
         if failures:
-            raise YahooIncompleteSourceError(f"Yahoo live calendar fetch failed for week {calendar_week}")
-        current_schedule_frames.append(calendar_payload.attrs.get("schedule_df"))
+            gaps.note(f"Yahoo live calendar fetch failed for week {calendar_week}", fetch_again=True)
+        else:
+            current_schedule_frames.append(calendar_payload.attrs.get("schedule_df"))
 
     transaction_windows = _transaction_matchup_windows(
         local_db,
@@ -2235,6 +2279,7 @@ def _run_active_local_pipeline(
     historical_source_rows: dict[str, pd.DataFrame] | None = None,
     frontend_configuration_rows: dict[str, pd.DataFrame] | None = None,
     active_derived_source_frames: dict[str, pd.DataFrame] | None = None,
+    gaps: Any = None,
 ) -> dict[str, dict[str, int]]:
     from multi_league.core.import_pipeline import (
         require_sql_enrichment_success,
@@ -2326,9 +2371,13 @@ def _run_active_local_pipeline(
         # saved merges. Align every captured graph with the transformed team
         # identities before excluding finalized rows or restoring live weeks.
         if has_finalized_matchups and not provider_schedule.empty:
-            provider_schedule = resolve_active_schedule_franchise_ids(
+            from multi_league.core.refresh_gaps import RefreshGaps
+
+            gaps = RefreshGaps() if gaps is None else gaps
+            provider_schedule = gaps.check(
+                resolve_active_schedule_franchise_ids,
                 local_db, provider_schedule, active_year=active_year,
-                rebind_captured_opponents=True,
+                rebind_captured_opponents=True, gaps=gaps, otherwise=provider_schedule,
             )
         provider_schedule = _unresolved_provider_schedule_rows(
             provider_schedule,
@@ -2625,8 +2674,10 @@ def main(argv: list[str] | None = None) -> int:
     from multi_league.core.league_update_timing import PhaseTimer
     from multi_league.core.readers.fly_reader import FlyReader
     from multi_league.core.targets.fly_target import FlyTarget
+    from multi_league.core.refresh_gaps import RefreshGaps
     from scripts.league_update_workflow_receipt import (
         record_publication_commit,
+        should_run_post_publish_verification,
         verify_post_publication_counts,
         write_refresh_receipt,
     )
@@ -2915,6 +2966,7 @@ def main(argv: list[str] | None = None) -> int:
         ) if args.execute else None
         homepage_source_frames: dict[str, pd.DataFrame] | None = None
         local_db = LocalLeagueDB(work_dir, args.db)
+        gaps = RefreshGaps()
         try:
             receipt["hydrated_rows"] = hydrate_local_refresh_sources(
                 local_db,
@@ -2962,6 +3014,7 @@ def main(argv: list[str] | None = None) -> int:
                         finalized_ops=finalized_ops,
                         raw_settings=active_raw_settings,
                         persisted_plan=persisted_plan,
+                        gaps=gaps,
                     )
                 except YahooIncompleteSourceError as exc:
                     receipt["status"] = "INCOMPLETE_SOURCE"
@@ -2970,13 +3023,14 @@ def main(argv: list[str] | None = None) -> int:
                     receipt["phase_seconds"] = timer.finish()
                     write_refresh_receipt(receipt, args.json_out)
                     raise
-                receipt["source_manifest_complete"] = yahoo_source_manifest_complete(
+                receipt["source_manifest_complete"] = not gaps.fetch_again and yahoo_source_manifest_complete(
                     refresh_weeks=refresh_weeks, fetch_rows=receipt["fetch_rows"],
                     plan=persisted_plan, year=active_year,
                 )
                 from multi_league.core.league_update_plan import active_publication_covers_plan
                 receipt["source_manifest_scope_complete"] = (
-                    active_publication_covers_plan(
+                    not gaps.fetch_again
+                    and active_publication_covers_plan(
                         persisted_plan, year=active_year, weeks=refresh_weeks,
                     )
                     and receipt["fetch_rows"].get("draft_validated") is True
@@ -3031,12 +3085,14 @@ def main(argv: list[str] | None = None) -> int:
                 capture_active_final_matchup_scope,
                 capture_active_provider_player_scope,
             )
-            expected_player_keys = capture_active_provider_player_scope(
+            expected_player_keys = gaps.check(
+                capture_active_provider_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
-                weeks=refresh_weeks, provider_id_column="yahoo_player_id",
+                weeks=refresh_weeks, provider_id_column="yahoo_player_id", otherwise=set(),
             )
-            expected_matchup_scores = capture_active_final_matchup_scope(
-                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks,
+            expected_matchup_scores = gaps.check(
+                capture_active_final_matchup_scope,
+                local_db.connect(), db_name=args.db, year=active_year, weeks=refresh_weeks, otherwise={},
             )
 
             from multi_league.core.league_refresh import (
@@ -3083,14 +3139,17 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 frontend_configuration_rows=preservation_witnesses,
                 active_derived_source_frames=transform_source_frames,
+                gaps=gaps,
             )
             timer.mark("shared_transformations")
-            receipt["transformed_player_scope"] = assert_transformed_active_player_scope(
+            receipt["transformed_player_scope"] = gaps.check(
+                assert_transformed_active_player_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="yahoo_player_id",
                 expected_keys=expected_player_keys,
             )
-            receipt["transformed_matchup_scope"] = assert_transformed_active_matchup_scope(
+            receipt["transformed_matchup_scope"] = gaps.check(
+                assert_transformed_active_matchup_scope,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, expected_scores=expected_matchup_scores,
             )
@@ -3124,6 +3183,7 @@ def main(argv: list[str] | None = None) -> int:
                 preservation_after,
                 active_year=active_year,
                 finalized_ops_player_weeks=finalized_ops_player_weeks(finalized_ops, year=active_year),
+                gaps=gaps,
             )
             # Persist only the provider-native chain discovered for a legacy
             # context that never saved one. Do this after the preservation
@@ -3148,7 +3208,8 @@ def main(argv: list[str] | None = None) -> int:
             publish_tables = sorted(set(publish_tables))
             from multi_league.core.league_update_validation import assert_refresh_derived_output_health
 
-            receipt["derived_health"] = assert_refresh_derived_output_health(
+            receipt["derived_health"] = gaps.check(
+                assert_refresh_derived_output_health,
                 local_db.connect(), db_name=args.db, year=active_year,
                 weeks=refresh_weeks, provider_id_column="yahoo_player_id",
                 published_tables=publish_tables,
@@ -3158,6 +3219,8 @@ def main(argv: list[str] | None = None) -> int:
             from multi_league.core.league_update_ownership import assert_publish_table_ownership
 
             receipt["ownership"] = assert_publish_table_ownership(publish_tables)
+            gaps.one_sided_games(local_db.connect(), args.db)
+            receipt["gaps"] = list(gaps)
             stage_timer.mark("derived_output_validation")
             stage = stage_refresh_partitions(
                 local_db.connect(),
@@ -3223,6 +3286,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             ):
                 timer.mark("post_publish_verification")
+            if should_run_post_publish_verification(reserve_seconds=30):
+                gaps.write(args.db)
         finally:
             local_db.close()
 
